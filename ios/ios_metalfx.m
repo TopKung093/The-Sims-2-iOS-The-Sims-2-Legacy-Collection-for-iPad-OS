@@ -1,0 +1,370 @@
+#import <Metal/Metal.h>
+#import <IOSurface/IOSurface.h>
+#if __has_include(<MetalFX/MetalFX.h>)
+#import <MetalFX/MetalFX.h>
+#define S2_HAS_METALFX_SDK 1
+#else
+#define S2_HAS_METALFX_SDK 0
+#endif
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl32.h>
+#include <stdint.h>
+
+/* ANGLE Metal / IOSurface interop constants (EGL_ANGLE_iosurface_client_buffer, EGL_ANGLE_device_metal). */
+#ifndef EGL_IOSURFACE_ANGLE
+#define EGL_IOSURFACE_ANGLE 0x3454
+#endif
+#ifndef EGL_IOSURFACE_PLANE_ANGLE
+#define EGL_IOSURFACE_PLANE_ANGLE 0x345A
+#endif
+#ifndef EGL_TEXTURE_TYPE_ANGLE
+#define EGL_TEXTURE_TYPE_ANGLE 0x345C
+#endif
+#ifndef EGL_TEXTURE_INTERNAL_FORMAT_ANGLE
+#define EGL_TEXTURE_INTERNAL_FORMAT_ANGLE 0x345D
+#endif
+#ifndef EGL_IOSURFACE_USAGE_HINT_ANGLE
+#define EGL_IOSURFACE_USAGE_HINT_ANGLE 0x348A
+#endif
+#ifndef EGL_IOSURFACE_READ_HINT_ANGLE
+#define EGL_IOSURFACE_READ_HINT_ANGLE 0x0001
+#endif
+#ifndef EGL_IOSURFACE_WRITE_HINT_ANGLE
+#define EGL_IOSURFACE_WRITE_HINT_ANGLE 0x0002
+#endif
+#ifndef EGL_METAL_DEVICE_ANGLE
+#define EGL_METAL_DEVICE_ANGLE 0x34A6
+#endif
+#ifndef GL_BGRA_EXT
+#define GL_BGRA_EXT 0x80E1
+#endif
+
+typedef struct {
+    int probed;
+    int available;
+    int disabled_runtime;
+    uint32_t in_w, in_h, out_w, out_h;
+    EGLDisplay dpy;
+    EGLConfig pbuf_cfg;
+    IOSurfaceRef in_surf;
+    IOSurfaceRef out_surf;
+    EGLSurface in_pbuf;
+    EGLSurface out_pbuf;
+    GLuint in_tex;
+    GLuint out_tex;
+    GLuint in_fbo;
+    GLuint src_fbo;
+} s2_metalfx_gl_state;
+
+static s2_metalfx_gl_state g_mfx = {0};
+static id<MTLDevice> g_mfx_device = nil;
+static id<MTLCommandQueue> g_mfx_queue = nil;
+static id<MTLTexture> g_mfx_in_mtl = nil;
+static id<MTLTexture> g_mfx_out_mtl = nil;
+#if S2_HAS_METALFX_SDK
+static id g_mfx_scaler = nil; /* id<MTLFXSpatialScaler> on iOS 16+ */
+#endif
+
+static IOSurfaceRef s2_mfx_create_iosurface(uint32_t w, uint32_t h) {
+    uint32_t bpp = 4u;
+    uint32_t bpr = (w * bpp + 15u) & ~15u;
+    size_t alloc_size = (size_t)bpr * (size_t)h;
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @(w),
+        (id)kIOSurfaceHeight: @(h),
+        (id)kIOSurfaceBytesPerElement: @(bpp),
+        (id)kIOSurfaceBytesPerRow: @(bpr),
+        (id)kIOSurfaceAllocSize: @(alloc_size),
+        (id)kIOSurfacePixelFormat: @((uint32_t)0x42475241u), /* 'BGRA' / kCVPixelFormatType_32BGRA */
+    };
+    return IOSurfaceCreate((__bridge CFDictionaryRef)props);
+}
+
+static void s2_mfx_release_targets(void) {
+    if (g_mfx.in_fbo) { glDeleteFramebuffers(1, &g_mfx.in_fbo); g_mfx.in_fbo = 0; }
+    if (g_mfx.src_fbo) { glDeleteFramebuffers(1, &g_mfx.src_fbo); g_mfx.src_fbo = 0; }
+    if (g_mfx.dpy != EGL_NO_DISPLAY) {
+        if (g_mfx.in_pbuf != EGL_NO_SURFACE) {
+            eglReleaseTexImage(g_mfx.dpy, g_mfx.in_pbuf, EGL_BACK_BUFFER);
+            eglDestroySurface(g_mfx.dpy, g_mfx.in_pbuf);
+            g_mfx.in_pbuf = EGL_NO_SURFACE;
+        }
+        if (g_mfx.out_pbuf != EGL_NO_SURFACE) {
+            eglReleaseTexImage(g_mfx.dpy, g_mfx.out_pbuf, EGL_BACK_BUFFER);
+            eglDestroySurface(g_mfx.dpy, g_mfx.out_pbuf);
+            g_mfx.out_pbuf = EGL_NO_SURFACE;
+        }
+    }
+    if (g_mfx.in_tex) { glDeleteTextures(1, &g_mfx.in_tex); g_mfx.in_tex = 0; }
+    if (g_mfx.out_tex) { glDeleteTextures(1, &g_mfx.out_tex); g_mfx.out_tex = 0; }
+    if (g_mfx.in_surf) { CFRelease(g_mfx.in_surf); g_mfx.in_surf = NULL; }
+    if (g_mfx.out_surf) { CFRelease(g_mfx.out_surf); g_mfx.out_surf = NULL; }
+    g_mfx_in_mtl = nil;
+    g_mfx_out_mtl = nil;
+#if S2_HAS_METALFX_SDK
+    g_mfx_scaler = nil;
+#endif
+    g_mfx.in_w = g_mfx.in_h = g_mfx.out_w = g_mfx.out_h = 0;
+}
+
+void s2_ios_metalfx_reset(void) {
+    s2_mfx_release_targets();
+    g_mfx.dpy = EGL_NO_DISPLAY;
+    g_mfx.pbuf_cfg = NULL;
+    g_mfx.disabled_runtime = 0;
+    g_mfx.probed = 0;
+    g_mfx.available = 0;
+}
+
+static id<MTLDevice> s2_mfx_query_device(EGLDisplay dpy) {
+    if (dpy != EGL_NO_DISPLAY) {
+        PFNEGLQUERYDISPLAYATTRIBEXTPROC qDpy =
+            (PFNEGLQUERYDISPLAYATTRIBEXTPROC)eglGetProcAddress("eglQueryDisplayAttribEXT");
+        PFNEGLQUERYDEVICEATTRIBEXTPROC qDev =
+            (PFNEGLQUERYDEVICEATTRIBEXTPROC)eglGetProcAddress("eglQueryDeviceAttribEXT");
+        if (qDpy && qDev) {
+            EGLAttrib eglDev = 0;
+            if (qDpy(dpy, EGL_DEVICE_EXT, &eglDev) && eglDev) {
+                EGLAttrib mtlPtr = 0;
+                if (qDev((EGLDeviceEXT)eglDev, EGL_METAL_DEVICE_ANGLE, &mtlPtr) && mtlPtr) {
+                    return (__bridge id<MTLDevice>)(void *)mtlPtr;
+                }
+            }
+        }
+    }
+    return MTLCreateSystemDefaultDevice();
+}
+
+static int s2_mfx_probe(EGLDisplay dpy) {
+    if (g_mfx.probed) return g_mfx.available;
+    g_mfx.probed = 1;
+    g_mfx.available = 0;
+#if S2_HAS_METALFX_SDK
+    if (@available(iOS 16.0, *)) {
+        if (![MTLFXSpatialScalerDescriptor class]) {
+            void_log("[metalfx] framework unavailable -> CAS/FSR1 sharpening fallback");
+            return 0;
+        }
+        const char *exts = (dpy != EGL_NO_DISPLAY) ? eglQueryString(dpy, EGL_EXTENSIONS) : NULL;
+        if (!exts || !strstr(exts, "EGL_ANGLE_iosurface_client_buffer")) {
+            void_log("[metalfx] EGL_ANGLE_iosurface_client_buffer absent -> CAS/FSR1 sharpening fallback");
+            return 0;
+        }
+        id<MTLDevice> dev = s2_mfx_query_device(dpy);
+        if (!dev || ![MTLFXSpatialScalerDescriptor supportsDevice:dev]) {
+            void_log("[metalfx] GPU does not support MTLFXSpatialScaler -> CAS/FSR1 sharpening fallback");
+            return 0;
+        }
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        if (!q) {
+            void_log("[metalfx] failed creating MTLCommandQueue -> CAS/FSR1 sharpening fallback");
+            return 0;
+        }
+        g_mfx_device = dev;
+        g_mfx_queue = q;
+        g_mfx.available = 1;
+        void_log("[metalfx] Apple MetalFX Spatial Scaler ready on %s", dev.name.UTF8String);
+        return 1;
+    }
+#endif
+    void_log("[metalfx] requires iOS 16+ -> CAS/FSR1 sharpening fallback");
+    return 0;
+}
+
+int s2_ios_metalfx_available(void) {
+    if (g_mfx.disabled_runtime) return 0;
+    if (g_mfx.probed) return g_mfx.available;
+#if S2_HAS_METALFX_SDK
+    if (@available(iOS 16.0, *)) {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        return ([MTLFXSpatialScalerDescriptor class] && dev && [MTLFXSpatialScalerDescriptor supportsDevice:dev]) ? 1 : 0;
+    }
+#endif
+    return 0;
+}
+
+static EGLSurface s2_mfx_wrap_iosurface(EGLDisplay dpy, EGLConfig cfg, IOSurfaceRef surf,
+                                        uint32_t w, uint32_t h, EGLint usageHint) {
+    const EGLint attrs[] = {
+        EGL_WIDTH, (EGLint)w,
+        EGL_HEIGHT, (EGLint)h,
+        EGL_IOSURFACE_PLANE_ANGLE, 0,
+        EGL_TEXTURE_TARGET, EGL_TEXTURE_2D,
+        EGL_TEXTURE_INTERNAL_FORMAT_ANGLE, GL_BGRA_EXT,
+        EGL_TEXTURE_FORMAT, EGL_TEXTURE_RGBA,
+        EGL_TEXTURE_TYPE_ANGLE, GL_UNSIGNED_BYTE,
+        EGL_IOSURFACE_USAGE_HINT_ANGLE, usageHint,
+        EGL_NONE,
+    };
+    EGLSurface s = eglCreatePbufferFromClientBuffer(dpy, EGL_IOSURFACE_ANGLE, (EGLClientBuffer)surf, cfg, attrs);
+    if (s != EGL_NO_SURFACE) return s;
+    /* Retry without usage hint in case the ANGLE build omits EGL_IOSURFACE_USAGE_HINT_ANGLE. */
+    const EGLint attrs_simple[] = {
+        EGL_WIDTH, (EGLint)w,
+        EGL_HEIGHT, (EGLint)h,
+        EGL_IOSURFACE_PLANE_ANGLE, 0,
+        EGL_TEXTURE_TARGET, EGL_TEXTURE_2D,
+        EGL_TEXTURE_INTERNAL_FORMAT_ANGLE, GL_BGRA_EXT,
+        EGL_TEXTURE_FORMAT, EGL_TEXTURE_RGBA,
+        EGL_TEXTURE_TYPE_ANGLE, GL_UNSIGNED_BYTE,
+        EGL_NONE,
+    };
+    return eglCreatePbufferFromClientBuffer(dpy, EGL_IOSURFACE_ANGLE, (EGLClientBuffer)surf, cfg, attrs_simple);
+}
+
+static int s2_mfx_setup(EGLDisplay dpy, EGLConfig cfg, uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h) {
+#if S2_HAS_METALFX_SDK
+    if (@available(iOS 16.0, *)) {
+        s2_mfx_release_targets();
+        g_mfx.dpy = dpy;
+
+        MTLFXSpatialScalerDescriptor *sd = [[MTLFXSpatialScalerDescriptor alloc] init];
+        sd.inputWidth = in_w;
+        sd.inputHeight = in_h;
+        sd.outputWidth = out_w;
+        sd.outputHeight = out_h;
+        sd.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
+        sd.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+        sd.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+        id<MTLFXSpatialScaler> scaler = [sd newSpatialScalerWithDevice:g_mfx_device];
+        if (!scaler) {
+            void_log("[metalfx] scaler unsupported for %ux%u -> %ux%u -> CAS/FSR1 fallback", in_w, in_h, out_w, out_h);
+            goto fail_soft;
+        }
+
+        /* Prefer an EGLConfig that explicitly advertises EGL_BIND_TO_TEXTURE_RGBA. */
+        EGLConfig use_cfg = cfg;
+        const EGLint cfg_attrs[] = {
+            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT_KHR,
+            EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+            EGL_BIND_TO_TEXTURE_RGBA, EGL_TRUE,
+            EGL_NONE,
+        };
+        EGLConfig picked = NULL;
+        EGLint n = 0;
+        if (eglChooseConfig(dpy, cfg_attrs, &picked, 1, &n) && n >= 1 && picked) {
+            use_cfg = picked;
+        }
+        g_mfx.pbuf_cfg = use_cfg;
+
+        g_mfx.in_surf = s2_mfx_create_iosurface(in_w, in_h);
+        g_mfx.out_surf = s2_mfx_create_iosurface(out_w, out_h);
+        if (!g_mfx.in_surf || !g_mfx.out_surf) goto fail;
+
+        g_mfx.in_pbuf = s2_mfx_wrap_iosurface(dpy, use_cfg, g_mfx.in_surf, in_w, in_h,
+                                              EGL_IOSURFACE_WRITE_HINT_ANGLE | EGL_IOSURFACE_READ_HINT_ANGLE);
+        g_mfx.out_pbuf = s2_mfx_wrap_iosurface(dpy, use_cfg, g_mfx.out_surf, out_w, out_h,
+                                               EGL_IOSURFACE_READ_HINT_ANGLE);
+        if (g_mfx.in_pbuf == EGL_NO_SURFACE || g_mfx.out_pbuf == EGL_NO_SURFACE) {
+            void_log("[metalfx] IOSurface EGL pbuffer creation failed (0x%04X) -> CAS/FSR1 fallback", eglGetError());
+            goto fail;
+        }
+
+        glActiveTexture(GL_TEXTURE31);
+        glGenTextures(1, &g_mfx.in_tex);
+        glBindTexture(GL_TEXTURE_2D, g_mfx.in_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        if (!eglBindTexImage(dpy, g_mfx.in_pbuf, EGL_BACK_BUFFER)) goto fail;
+
+        glGenTextures(1, &g_mfx.out_tex);
+        glBindTexture(GL_TEXTURE_2D, g_mfx.out_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        if (!eglBindTexImage(dpy, g_mfx.out_pbuf, EGL_BACK_BUFFER)) goto fail;
+        glBindTexture(GL_TEXTURE_2D, 0);
+
+        glGenFramebuffers(1, &g_mfx.in_fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, g_mfx.in_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_mfx.in_tex, 0);
+        GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (st != GL_FRAMEBUFFER_COMPLETE) {
+            void_log("[metalfx] IOSurface FBO incomplete (0x%04X) -> CAS/FSR1 fallback", st);
+            goto fail;
+        }
+        glGenFramebuffers(1, &g_mfx.src_fbo);
+
+        MTLTextureDescriptor *inDesc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:in_w
+                                                              height:in_h
+                                                           mipmapped:NO];
+        inDesc.usage = scaler.colorTextureUsage | MTLTextureUsageShaderRead;
+        inDesc.storageMode = MTLStorageModeShared;
+        g_mfx_in_mtl = [g_mfx_device newTextureWithDescriptor:inDesc iosurface:g_mfx.in_surf plane:0];
+
+        MTLTextureDescriptor *outDesc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:out_w
+                                                              height:out_h
+                                                           mipmapped:NO];
+        outDesc.usage = scaler.outputTextureUsage | MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        outDesc.storageMode = MTLStorageModeShared;
+        g_mfx_out_mtl = [g_mfx_device newTextureWithDescriptor:outDesc iosurface:g_mfx.out_surf plane:0];
+        if (!g_mfx_in_mtl || !g_mfx_out_mtl) goto fail;
+
+        g_mfx_scaler = scaler;
+        g_mfx.in_w = in_w; g_mfx.in_h = in_h;
+        g_mfx.out_w = out_w; g_mfx.out_h = out_h;
+        while (glGetError() != GL_NO_ERROR) {}
+        void_log("[metalfx] active %ux%u -> %ux%u (MTLFXSpatialScaler)", in_w, in_h, out_w, out_h);
+        return 1;
+    }
+#else
+    (void)dpy; (void)cfg; (void)in_w; (void)in_h; (void)out_w; (void)out_h;
+#endif
+fail:
+    g_mfx.disabled_runtime = 1;
+fail_soft:
+    s2_mfx_release_targets();
+    while (glGetError() != GL_NO_ERROR) {}
+    return 0;
+}
+
+GLuint s2_ios_metalfx_upscale(EGLDisplay dpy, EGLConfig cfg, GLuint src_tex,
+                              uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h) {
+    if (!src_tex || !in_w || !in_h || !out_w || !out_h) return 0;
+    if (in_w > out_w || in_h > out_h || (in_w == out_w && in_h == out_h)) return 0;
+    if (g_mfx.disabled_runtime) return 0;
+    if (!s2_mfx_probe(dpy)) return 0;
+    if (g_mfx.in_w != in_w || g_mfx.in_h != in_h || g_mfx.out_w != out_w || g_mfx.out_h != out_h ||
+        g_mfx.dpy != dpy || !g_mfx.out_tex) {
+        if (!s2_mfx_setup(dpy, cfg, in_w, in_h, out_w, out_h)) return 0;
+    }
+#if S2_HAS_METALFX_SDK
+    if (@available(iOS 16.0, *)) {
+        id<MTLFXSpatialScaler> scaler = (id<MTLFXSpatialScaler>)g_mfx_scaler;
+        if (!scaler || !g_mfx_in_mtl || !g_mfx_out_mtl) return 0;
+
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, g_mfx.src_fbo);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src_tex, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_mfx.in_fbo);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glBlitFramebuffer(0, 0, (GLint)in_w, (GLint)in_h, 0, 0, (GLint)in_w, (GLint)in_h,
+                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glFinish();
+
+        @autoreleasepool {
+            scaler.colorTexture = g_mfx_in_mtl;
+            scaler.outputTexture = g_mfx_out_mtl;
+            id<MTLCommandBuffer> cb = [g_mfx_queue commandBuffer];
+            if (!cb) return 0;
+            [scaler encodeToCommandBuffer:cb];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+        return g_mfx.out_tex;
+    }
+#endif
+    return 0;
+}

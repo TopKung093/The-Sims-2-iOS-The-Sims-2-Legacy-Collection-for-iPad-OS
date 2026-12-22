@@ -89,7 +89,8 @@ def main():
         "-Wl,-dead_strip", "-Wl,-force_load", str(OUT / "libsims2_ios.a"),
         "-F" + str(app_dir / "Frameworks"), "-framework", "libEGL", "-framework", "libGLESv2",
         "-framework", "UIKit", "-framework", "Foundation", "-framework", "QuartzCore",
-        "-framework", "Metal", "-framework", "AudioToolbox", "-framework", "CoreGraphics",
+        "-framework", "Metal", "-framework", "IOSurface", "-weak_framework", "MetalFX",
+        "-framework", "AudioToolbox", "-framework", "CoreGraphics",
         "-Wl,-rpath,@executable_path/Frameworks", "-lz", "-lm", "-lpthread", "-o", str(exe),
     ]
     res = subprocess.run(link_cmd, capture_output=True, text=True)

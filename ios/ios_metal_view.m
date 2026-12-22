@@ -221,19 +221,12 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     nh &= ~1;
 
     int pct = res_scale_to_pct(self.renderScaleMultiplier);
-    CGFloat targetScale = (self.renderScaleMultiplier > 0.0)
-        ? MIN((CGFloat)self.renderScaleMultiplier, nativeScale)
-        : nativeScale;
 
-    int dw = MAX(640, (int)lround((double)nw * pct / 100.0));
-    int dh = MAX(480, (int)lround((double)nh * pct / 100.0));
-    dw &= ~1;
-    dh &= ~1;
-
-    self.contentScaleFactor = targetScale;
+    /* Keep CAMetalLayer at native pixel resolution so MetalFX / CAS upscales lower render scales crisply to full Retina pixels. */
+    self.contentScaleFactor = nativeScale;
     CAMetalLayer *ml = (CAMetalLayer *)self.layer;
-    ml.contentsScale = targetScale;
-    ml.drawableSize = CGSizeMake(dw, dh);
+    ml.contentsScale = nativeScale;
+    ml.drawableSize = CGSizeMake(nw, nh);
 
     BOOL nativeChanged = NO;
     pthread_mutex_lock(&g_win_lock);
@@ -242,9 +235,9 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         g_native_h = nh;
         nativeChanged = YES;
     }
-    if (dw != g_win_w || dh != g_win_h) {
-        g_win_w = dw;
-        g_win_h = dh;
+    if (nw != g_win_w || nh != g_win_h) {
+        g_win_w = nw;
+        g_win_h = nh;
         g_window_serial++;
     }
     pthread_mutex_unlock(&g_win_lock);

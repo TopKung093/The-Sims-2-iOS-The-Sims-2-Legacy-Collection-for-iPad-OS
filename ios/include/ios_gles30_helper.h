@@ -12,6 +12,73 @@
 #include <unistd.h>
 
 extern const char *void_app_cache_dir(void);
+extern int s2_render_upscaler(void);
+extern GLuint s2_ios_metalfx_upscale(EGLDisplay dpy, EGLConfig cfg, GLuint src_tex,
+                                     uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h);
+extern void s2_ios_metalfx_reset(void);
+
+/* Cached 1x GL_DEPTH24_STENCIL8 renderbuffers for small offscreen UI thumbnail/preview
+ * render targets whose bound depth surface is missing, mismatched in size, or MSAA. */
+typedef struct {
+    uint32_t w, h;
+    GLuint rb;
+} s2_ios_offscreen_depth_entry;
+
+static s2_ios_offscreen_depth_entry s2_ios_offscreen_depths[16];
+static int s2_ios_offscreen_depth_count = 0;
+
+static inline void s2_ios_offscreen_depth_reset(void) {
+    for (int i = 0; i < s2_ios_offscreen_depth_count; ++i) {
+        if (s2_ios_offscreen_depths[i].rb) glDeleteRenderbuffers(1, &s2_ios_offscreen_depths[i].rb);
+    }
+    s2_ios_offscreen_depth_count = 0;
+}
+
+static inline GLuint s2_ios_offscreen_depth_rb(uint32_t w, uint32_t h, GLuint *evicted_out) {
+    if (evicted_out) *evicted_out = 0;
+    if (!w || !h) return 0;
+    for (int i = 0; i < s2_ios_offscreen_depth_count; ++i) {
+        if (s2_ios_offscreen_depths[i].w == w && s2_ios_offscreen_depths[i].h == h) {
+            return s2_ios_offscreen_depths[i].rb;
+        }
+    }
+    if (s2_ios_offscreen_depth_count == 16) {
+        if (evicted_out) *evicted_out = s2_ios_offscreen_depths[0].rb;
+        if (s2_ios_offscreen_depths[0].rb) glDeleteRenderbuffers(1, &s2_ios_offscreen_depths[0].rb);
+        memmove(&s2_ios_offscreen_depths[0], &s2_ios_offscreen_depths[1],
+                15u * sizeof s2_ios_offscreen_depths[0]);
+        s2_ios_offscreen_depth_count = 15;
+    }
+    GLuint rb = 0;
+    glGenRenderbuffers(1, &rb);
+    if (!rb) return 0;
+    glBindRenderbuffer(GL_RENDERBUFFER, rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, (GLsizei)w, (GLsizei)h);
+    GLuint fb = 0;
+    glGenFramebuffers(1, &fb);
+    if (fb) {
+        glBindFramebuffer(GL_FRAMEBUFFER, fb);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb);
+        GLenum none = GL_NONE;
+        glDrawBuffers(1, &none);
+        glDisable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE);
+        glStencilMask(0xFF);
+        glClearDepthf(1.0f);
+        glClearStencil(0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+            glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fb);
+    }
+    while (glGetError() != GL_NO_ERROR) {}
+    s2_ios_offscreen_depths[s2_ios_offscreen_depth_count].w = w;
+    s2_ios_offscreen_depths[s2_ios_offscreen_depth_count].h = h;
+    s2_ios_offscreen_depths[s2_ios_offscreen_depth_count].rb = rb;
+    s2_ios_offscreen_depth_count++;
+    return rb;
+}
 
 static inline char *s2_ios_rewrite_glsl300(const char *src) {
     if (!src) return NULL;

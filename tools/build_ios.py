@@ -91,6 +91,11 @@ def patch_darwin_text(name: str, text: str) -> str:
             1
         )
         text = text.replace(
+            "static int ui_fsr,render_aa,render_upscaler;",
+            "static _Atomic int ui_fsr;\nstatic int render_aa;\nstatic _Atomic int render_upscaler;",
+            1
+        )
+        text = text.replace(
             "    /* UI magnification uses the game's own layout/drawing transform, never D3D Reset. */\n"
             "    *w = phys_w & ~1;\n"
             "    *h = phys_h & ~1;",
@@ -113,7 +118,11 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    if (render_override) render_scale = clamp(atoi(render_override), 25, 200);",
             "    if (render_override) render_scale = clamp(atoi(render_override), 25, 200);\n"
             "    const char *aspect_override = getenv(\"S2_ASPECT_MODE\");\n"
-            "    if (aspect_override) { int am = atoi(aspect_override); atomic_store(&ios_aspect_mode, am >= 0 && am <= 2 ? am : 0); }",
+            "    if (aspect_override) { int am = atoi(aspect_override); atomic_store(&ios_aspect_mode, am >= 0 && am <= 2 ? am : 0); }\n"
+            "    const char *upscaler_override = getenv(\"S2_UPSCALER\");\n"
+            "    if (upscaler_override) { int up = atoi(upscaler_override) != 0 ? 1 : 0; atomic_store(&render_upscaler, up); atomic_store(&ui_fsr, up); }\n"
+            "    const char *msaa_override = getenv(\"S2_MSAA\");\n"
+            "    if (msaa_override) { int ms = atoi(msaa_override); atomic_store(&render_msaa, (ms == 2 || ms == 4) ? ms : 0); }",
             1
         )
         text += (
@@ -126,6 +135,17 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    int v = pct < 25 ? 25 : (pct > 200 ? 200 : pct);\n"
             "    atomic_store(&render_scale, v);\n"
             "    void_log(\"[ios-gfx] render_scale=%d%%\", v);\n"
+            "}\n"
+            "void s2_ios_set_upscaler(int enabled) {\n"
+            "    int v = enabled ? 1 : 0;\n"
+            "    atomic_store(&render_upscaler, v);\n"
+            "    atomic_store(&ui_fsr, v);\n"
+            "    void_log(\"[ios-gfx] upscaler=%d (ui_fsr=%d)\", v, v);\n"
+            "}\n"
+            "void s2_ios_set_msaa(int samples) {\n"
+            "    int v = (samples == 2 || samples == 4) ? samples : 0;\n"
+            "    atomic_store(&render_msaa, v);\n"
+            "    void_log(\"[ios-gfx] msaa=%dx\", v);\n"
             "}\n"
             "int s2_ios_get_aspect_mode(void) { return atomic_load(&ios_aspect_mode); }\n"
             "void s2_ios_set_aspect_mode(int mode) {\n"
@@ -156,17 +176,96 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    }",
             1
         )
+    if name == "s2r_internal.h":
+        text = text.replace(
+            "uint32_t s2r_ff_sampler_mask(const s2r_ff_key *key);",
+            "uint32_t s2r_ff_sampler_mask(const s2r_ff_key *key);\n"
+            "int s2r_ff_stage_kind(const s2r_ff_key *key, uint32_t stage);",
+            1
+        )
+    if name == "s2r_ff.c":
+        text = text.replace(
+            "    return mask;\n}",
+            "    return mask;\n}\n"
+            "int s2r_ff_stage_kind(const s2r_ff_key *key, uint32_t stage)\n"
+            "{\n"
+            "    const ff_pkey *k = (const ff_pkey *)key->ps;\n"
+            "    return (stage < 8 && stage < k->stages) ? (int)k->st[stage].sampler : 0;\n"
+            "}",
+            1
+        )
+    if name == "s2r_filter.c":
+        text = text.replace(
+            "    if (upscaler) { passes[n++] = S2R_FILTER_EASU; passes[n++] = S2R_FILTER_RCAS; }",
+            "    if (upscaler) {\n"
+            "        if (in_w != out_w || in_h != out_h) passes[n++] = S2R_FILTER_EASU;\n"
+            "        passes[n++] = S2R_FILTER_RCAS;\n"
+            "    }",
+            1
+        )
     if name == "s2r_gles.c":
         text = "#include \"ios_gles30_helper.h\"\n" + text
         text = text.replace("minor >= 1 && !G.context", "minor >= 0 && !G.context")
         text = text.replace(
             "    int compressed, depth;",
-            "    int compressed, depth, has_stencil, mips_dirty;",
+            "    int compressed, depth, has_stencil, mips_dirty, ms_dirty, ms_stale;",
+            1
+        )
+        text = text.replace(
+            "    GLuint ms_rb;                 /* a screen-sized depth surface's multisampled twin (scene MSAA) */\n"
+            "    uint32_t ms_samples;",
+            "    GLuint ms_rb, color_ms_rb;    /* multisampled depth/color twins (scene MSAA) */\n"
+            "    uint32_t ms_samples, color_ms_samples;",
             1
         )
         text = text.replace(
             "    GLuint depth_rb;\n    uint32_t samples;",
-            "    GLuint depth_rb;\n    uint32_t samples;\n    uint8_t depth_stencil;",
+            "    GLuint depth_rb;\n    uint32_t samples;\n    uint8_t depth_stencil, core_msaa;",
+            1
+        )
+        text = text.replace(
+            "    uint32_t raster_cache[48];",
+            "    uint32_t raster_cache[64];",
+            1
+        )
+        text = text.replace(
+            "    uint32_t target_colors;       /* colour attachments bound (MRT) */",
+            "    uint32_t target_colors;       /* colour attachments bound (MRT) */\n"
+            "    int target_offscreen_rt, target_has_depth;\n"
+            "    uint32_t target_d3dfmt;",
+            1
+        )
+        text = text.replace(
+            "    uint32_t msaa_samples, msaa_limit;",
+            "    uint32_t msaa_samples, msaa_limit;\n"
+            "    int msaa_core;\n"
+            "    GLuint seed_prog;\n"
+            "    GLint seed_image_loc;",
+            1
+        )
+        text = text.replace(
+            "    G.msaa_limit = G.msaa_samples;\n"
+            "    G.msaa_samples = (uint32_t)s2r_msaa_samples();\n"
+            "    if (G.msaa_samples > G.msaa_limit) G.msaa_samples = G.msaa_limit;\n"
+            "    LOGGL(\"scene MSAA supported %ux, selected %ux\", G.msaa_limit, G.msaa_samples);",
+            "    if (!G.msaa_samples && want) {\n"
+            "        GLint limit = 0;\n"
+            "        glGetIntegerv(GL_MAX_SAMPLES, &limit);\n"
+            "        if (limit >= 2) { G.msaa_core = 1; G.msaa_samples = want <= (uint32_t)limit ? want : 2; }\n"
+            "    }\n"
+            "    G.msaa_limit = G.msaa_samples;\n"
+            "    G.msaa_samples = (uint32_t)s2r_msaa_samples();\n"
+            "    if (G.msaa_samples > G.msaa_limit) G.msaa_samples = G.msaa_limit;\n"
+            "    LOGGL(\"scene MSAA supported %ux (%s), selected %ux\", G.msaa_limit, G.msaa_core ? \"core-resolve\" : \"ext-tile\", G.msaa_samples);",
+            1
+        )
+        text = text.replace(
+            "    if (G.display == EGL_NO_DISPLAY) return;\n    linkers_stop();",
+            "    if (G.display == EGL_NO_DISPLAY) return;\n"
+            "    if (G.seed_prog) { glDeleteProgram(G.seed_prog); G.seed_prog = 0; }\n"
+            "    s2_ios_metalfx_reset();\n"
+            "    s2_ios_offscreen_depth_reset();\n"
+            "    linkers_stop();",
             1
         )
         text = text.replace(
@@ -185,50 +284,343 @@ def patch_darwin_text(name: str, text: str) -> str:
             1
         )
         text = text.replace(
+            "    for (int u = 0; u < 32; ++u) if (name && G.tex_unit[u] == name) G.tex_unit[u] = 0;\n}",
+            "    for (int u = 0; u < 32; ++u) if (name && G.tex_unit[u] == name) G.tex_unit[u] = 0;\n"
+            "}\n"
+            "static void forget_color_rb(GLuint rb)\n"
+            "{\n"
+            "    if (!rb) return;\n"
+            "    for (int i = 0; i < G.fbo_count; ++i) {\n"
+            "        if (G.fbos[i].key.core_msaa && G.fbos[i].key.color[0] == rb) {\n"
+            "            if (G.cur_fbo == G.fbos[i].fbo) { glBindFramebuffer(GL_FRAMEBUFFER, 0); G.cur_fbo = (GLuint)-1; }\n"
+            "            glDeleteFramebuffers(1, &G.fbos[i].fbo);\n"
+            "            G.fbos[i] = G.fbos[--G.fbo_count];\n"
+            "            --i;\n"
+            "        }\n"
+            "    }\n"
+            "}",
+            1
+        )
+        text = text.replace(
+            "    if (t->ms_rb) { forget_texture(0, t->ms_rb); glDeleteRenderbuffers(1, &t->ms_rb); }",
+            "    if (t->ms_rb) { forget_texture(0, t->ms_rb); glDeleteRenderbuffers(1, &t->ms_rb); }\n"
+            "    if (t->color_ms_rb) { forget_color_rb(t->color_ms_rb); glDeleteRenderbuffers(1, &t->color_ms_rb); }",
+            1
+        )
+        text = text.replace(
+            "        if (i == 0 && k->samples)\n"
+            "            G.msaa_texture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, k->color[0], (GLint)k->level[0], (GLsizei)k->samples);\n"
+            "        else glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + (GLenum)i, target, k->color[i], (GLint)k->level[i]);",
+            "        if (i == 0 && k->samples) {\n"
+            "            if (k->core_msaa) glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, k->color[0]);\n"
+            "            else G.msaa_texture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, k->color[0], (GLint)k->level[0], (GLsizei)k->samples);\n"
+            "        } else glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + (GLenum)i, target, k->color[i], (GLint)k->level[i]);",
+            1
+        )
+        text = text.replace(
             "    if (k->depth_rb) glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, k->depth_rb);",
             "    if (k->depth_rb) glFramebufferRenderbuffer(GL_FRAMEBUFFER, k->depth_stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, k->depth_rb);",
             1
         )
         text = text.replace(
+            "    G.msaa_storage(GL_RENDERBUFFER, (GLsizei)samples, t->internal, (GLsizei)t->width, (GLsizei)t->height);\n"
+            "    t->ms_samples = samples;\n"
+            "    return t->ms_rb;\n}",
+            "    if (G.msaa_core) glRenderbufferStorageMultisample(GL_RENDERBUFFER, (GLsizei)samples, t->internal, (GLsizei)t->width, (GLsizei)t->height);\n"
+            "    else G.msaa_storage(GL_RENDERBUFFER, (GLsizei)samples, t->internal, (GLsizei)t->width, (GLsizei)t->height);\n"
+            "    t->ms_samples = samples;\n"
+            "    return t->ms_rb;\n"
+            "}\n"
+            "static GLuint link_program(const char *vs_src, const char *fs_src);\n"
+            "static GLuint color_ms(gl_tex *t, uint32_t samples)\n"
+            "{\n"
+            "    if (t->color_ms_rb && t->color_ms_samples == samples) return t->color_ms_rb;\n"
+            "    if (t->color_ms_rb) { forget_color_rb(t->color_ms_rb); glDeleteRenderbuffers(1, &t->color_ms_rb); }\n"
+            "    glGenRenderbuffers(1, &t->color_ms_rb);\n"
+            "    glBindRenderbuffer(GL_RENDERBUFFER, t->color_ms_rb);\n"
+            "    glRenderbufferStorageMultisample(GL_RENDERBUFFER, (GLsizei)samples, t->internal, (GLsizei)t->width, (GLsizei)t->height);\n"
+            "    t->color_ms_samples = samples;\n"
+            "    if (t->write_serial > 0) t->ms_stale = 1;\n"
+            "    return t->color_ms_rb;\n"
+            "}\n"
+            "static void resolve_core_msaa(gl_tex *t)\n"
+            "{\n"
+            "    if (!G.msaa_core || !t || !t->ms_dirty || !t->color_ms_rb || !t->name) return;\n"
+            "    gl_fbo_key rk, dk;\n"
+            "    memset(&rk, 0, sizeof rk); memset(&dk, 0, sizeof dk);\n"
+            "    rk.color[0] = t->color_ms_rb; rk.samples = t->color_ms_samples; rk.core_msaa = 1;\n"
+            "    dk.color[0] = t->name; dk.ctarget[0] = GL_TEXTURE_2D;\n"
+            "    GLuint rf = fbo_for(&rk, NULL), df = fbo_for(&dk, NULL);\n"
+            "    glBindFramebuffer(GL_READ_FRAMEBUFFER, rf);\n"
+            "    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, df);\n"
+            "    glDisable(GL_SCISSOR_TEST);\n"
+            "    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);\n"
+            "    glBlitFramebuffer(0, 0, (GLint)t->width, (GLint)t->height, 0, 0, (GLint)t->width, (GLint)t->height,\n"
+            "        GL_COLOR_BUFFER_BIT, GL_NEAREST);\n"
+            "    glBindFramebuffer(GL_FRAMEBUFFER, 0);\n"
+            "    t->ms_dirty = 0;\n"
+            "    t->ms_stale = 0;\n"
+            "    G.cur_fbo = (GLuint)-1;\n"
+            "    G.raster_valid = 0;\n"
+            "}\n"
+            "static void seed_core_msaa(gl_tex *t)\n"
+            "{\n"
+            "    if (!G.msaa_core || !t || !t->ms_stale || !t->color_ms_rb || !t->name) return;\n"
+            "    if (!G.seed_prog) {\n"
+            "        static const char *svs = \"#version 300 es\\nvoid main(){vec2 p=vec2(gl_VertexID&1,gl_VertexID>>1);gl_Position=vec4(p*2.0-1.0,0,1);}\";\n"
+            "        static const char *sfs = \"#version 300 es\\nprecision highp float;\\nuniform highp sampler2D image;layout(location=0)out vec4 color;\\nvoid main(){color=texelFetch(image,ivec2(gl_FragCoord.xy),0);}\";\n"
+            "        G.seed_prog = link_program(svs, sfs);\n"
+            "        if (G.seed_prog) G.seed_image_loc = glGetUniformLocation(G.seed_prog, \"image\");\n"
+            "    }\n"
+            "    if (!G.seed_prog) { t->ms_stale = 0; return; }\n"
+            "    if (!G.present_vao) glGenVertexArrays(1, &G.present_vao);\n"
+            "    gl_fbo_key dk;\n"
+            "    memset(&dk, 0, sizeof dk);\n"
+            "    dk.color[0] = t->color_ms_rb; dk.samples = t->color_ms_samples; dk.core_msaa = 1;\n"
+            "    GLuint df = fbo_for(&dk, NULL);\n"
+            "    glBindFramebuffer(GL_FRAMEBUFFER, df);\n"
+            "    glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST); glDisable(GL_CULL_FACE);\n"
+            "    glDisable(GL_SCISSOR_TEST); glDisable(GL_POLYGON_OFFSET_FILL);\n"
+            "    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);\n"
+            "    glViewport(0, 0, (GLsizei)t->width, (GLsizei)t->height);\n"
+            "    bind_unit_texture(31, GL_TEXTURE_2D, t->name);\n"
+            "    if (G.sampler_unit[31]) { glBindSampler(31, 0); G.sampler_unit[31] = 0; }\n"
+            "    glUseProgram(G.seed_prog);\n"
+            "    G.cur_program = G.seed_prog;\n"
+            "    glUniform1i(G.seed_image_loc, 31);\n"
+            "    glBindVertexArray(G.present_vao);\n"
+            "    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);\n"
+            "    glBindVertexArray(G.vao);\n"
+            "    glBindFramebuffer(GL_FRAMEBUFFER, 0);\n"
+            "    t->ms_stale = 0;\n"
+            "    t->ms_dirty = 1;\n"
+            "    G.cur_fbo = (GLuint)-1;\n"
+            "    G.raster_valid = 0;\n"
+            "}",
+            1
+        )
+        text = text.replace(
             "    if (!zt && have && held_z && held_img && held_z->width >= tw && held_z->height >= th && held_z->rb) {",
+            "    int offscreen_rt = have && c[0].img && !c[0].img->screen_sized && !c[0].img->is_backbuffer && !c[0].img->depth_stencil;\n"
             "    if (!zt && have && c[0].img && c[0].img->screen_sized && held_z && held_img && held_img->screen_sized && held_z->width == tw && held_z->height == th && held_z->rb) {",
             1
         )
         text = text.replace(
-            "    if (zt) k.depth_rb = samples ? depth_ms(zt, samples) : zt->rb;",
-            "    if (zt) { k.depth_rb = samples ? depth_ms(zt, samples) : zt->rb; k.depth_stencil = (uint8_t)(zt->has_stencil != 0); }",
+            "    if (selected != G.msaa_samples) {\n"
+            "        LOGGL(\"scene MSAA requested %ux, using %ux\", requested, selected);\n"
+            "        G.msaa_samples = selected;\n"
+            "    }\n"
+            "    /* Same rule as Vulkan target_of: one 2D colour, matching the depth's live sample count. */\n"
+            "    int depth_live = zt && zt->ms_rb && zt->ms_samples > 1;",
+            "    if (selected != G.msaa_samples) {\n"
+            "        LOGGL(\"scene MSAA requested %ux, using %ux\", requested, selected);\n"
+            "        if (c[0].img && c[0].img->backend) resolve_core_msaa((gl_tex *)c[0].img->backend);\n"
+            "        G.msaa_samples = selected;\n"
+            "    }\n"
+            "    if (zt && zt->ms_rb && zt->ms_samples != G.msaa_samples) {\n"
+            "        forget_texture(0, zt->ms_rb); glDeleteRenderbuffers(1, &zt->ms_rb);\n"
+            "        zt->ms_rb = 0; zt->ms_samples = 0;\n"
+            "    }\n"
+            "    if (held_z && held_z != zt && held_z->ms_rb && held_z->ms_samples != G.msaa_samples) {\n"
+            "        forget_texture(0, held_z->ms_rb); glDeleteRenderbuffers(1, &held_z->ms_rb);\n"
+            "        held_z->ms_rb = 0; held_z->ms_samples = 0;\n"
+            "    }\n"
+            "    if (c[0].img && c[0].img->backend) {\n"
+            "        gl_tex *_ct0 = (gl_tex *)c[0].img->backend;\n"
+            "        if (_ct0->color_ms_rb && _ct0->color_ms_samples != G.msaa_samples) {\n"
+            "            resolve_core_msaa(_ct0);\n"
+            "            forget_color_rb(_ct0->color_ms_rb); glDeleteRenderbuffers(1, &_ct0->color_ms_rb);\n"
+            "            _ct0->color_ms_rb = 0; _ct0->color_ms_samples = 0; _ct0->ms_stale = 0;\n"
+            "        }\n"
+            "    }\n"
+            "    /* Same rule as Vulkan target_of: one 2D colour, matching the depth's live sample count. */\n"
+            "    int depth_live = !offscreen_rt && zt && zt->ms_rb && zt->ms_samples > 1;",
             1
         )
         text = text.replace(
+            "    } else if (want && one_color && depth_join && (scene || depth_live)) samples = want;",
+            "    } else if (!offscreen_rt && want && one_color && depth_join && (scene || depth_live)) samples = want;",
+            1
+        )
+        text = text.replace(
+            "    k.samples = samples;\n"
+            "    if (zt) k.depth_rb = samples ? depth_ms(zt, samples) : zt->rb;",
+            "    k.samples = samples;\n"
+            "    if (samples && G.msaa_core && c[0].img && c[0].img->backend) {\n"
+            "        gl_tex *_ct0 = (gl_tex *)c[0].img->backend;\n"
+            "        k.color[0] = color_ms(_ct0, samples);\n"
+            "        k.core_msaa = 1;\n"
+            "        if (_ct0->ms_stale) seed_core_msaa(_ct0);\n"
+            "    } else if (!samples && G.msaa_core && c[0].img && c[0].img->backend) {\n"
+            "        resolve_core_msaa((gl_tex *)c[0].img->backend);\n"
+            "    }\n"
+            "    if (offscreen_rt) {\n"
+            "        if (zt && zt->width == tw && zt->height == th && zt->ms_samples <= 1) {\n"
+            "            k.depth_rb = zt->rb; k.depth_stencil = (uint8_t)(zt->has_stencil != 0);\n"
+            "        } else if (zt || d->dev->st.rs[7]) {\n"
+            "            GLuint _ev = 0;\n"
+            "            GLuint _orb = s2_ios_offscreen_depth_rb(tw, th, &_ev);\n"
+            "            if (_ev) forget_texture(0, _ev);\n"
+            "            if (_orb) { k.depth_rb = _orb; k.depth_stencil = 1; }\n"
+            "        }\n"
+            "    } else if (zt) {\n"
+            "        k.depth_rb = samples ? depth_ms(zt, samples) : zt->rb;\n"
+            "        k.depth_stencil = (uint8_t)(zt->has_stencil != 0);\n"
+            "    }",
+            1
+        )
+        text = text.replace(
+            "        k.samples = 0;\n"
+            "        samples = 0;\n"
+            "        /* The old multisampled depth is not a 1x attachment. Leave it for a later matching pass. */\n"
             "        if (zt && zt->ms_samples > 1) { k.depth_rb = 0; zt = NULL; }\n"
             "        else if (zt) k.depth_rb = zt->rb;",
+            "        k.samples = 0;\n"
+            "        k.core_msaa = 0;\n"
+            "        if (c[0].img && c[0].img->backend) k.color[0] = ((gl_tex *)c[0].img->backend)->name;\n"
+            "        samples = 0;\n"
+            "        /* The old multisampled depth is not a 1x attachment. Leave it for a later matching pass. */\n"
             "        if (zt && zt->ms_samples > 1) { k.depth_rb = 0; k.depth_stencil = 0; zt = NULL; }\n"
             "        else if (zt) { k.depth_rb = zt->rb; k.depth_stencil = (uint8_t)(zt->has_stencil != 0); }",
             1
         )
         text = text.replace(
+            "    G.target_w = tw; G.target_h = th;\n"
+            "    G.target_scale = scale;\n"
+            "    G.target_colors = colors;",
+            "    G.target_w = tw; G.target_h = th;\n"
+            "    G.target_scale = offscreen_rt ? 1.0f : scale;\n"
+            "    G.target_colors = colors;\n"
+            "    G.target_offscreen_rt = offscreen_rt;\n"
+            "    G.target_d3dfmt = (have && c[0].img) ? c[0].img->d3dfmt : 0;\n"
+            "    G.target_has_depth = (k.depth_rb != 0);",
+            1
+        )
+        text = text.replace(
+            "        else want_kind = img ? (uint32_t)img->kind : 0u;",
+            "        else if (pixel && !draw->ps && i < 8) want_kind = (uint32_t)s2r_ff_stage_kind(&draw->ff, i);\n"
+            "        else want_kind = img ? (uint32_t)img->kind : 0u;",
+            1
+        )
+        text = text.replace(
+            "        if (sample_resolved) {\n"
+            "            if (!ms_finished) { finish_ms_target(); ms_finished = 1; }",
+            "        if (sample_resolved) {\n"
+            "            if (G.msaa_core) { resolve_core_msaa(g); bind_targets(d); }\n"
+            "            else if (!ms_finished) { finish_ms_target(); ms_finished = 1; }",
+            1
+        )
+        text = text.replace(
+            "        if (!g || !g->name || g->target != want || bound) {\n"
+            "            bind_unit_texture(unit, want, G.dummy[want_kind > 2 ? 0 : want_kind]);\n"
+            "            continue;\n"
+            "        }",
+            "        if (!g || !g->name || g->target != want || bound) {\n"
+            "            bind_unit_texture(unit, want, G.dummy[want_kind > 2 ? 0 : want_kind]);\n"
+            "            if (G.sampler_unit[unit]) { glBindSampler(unit, 0); G.sampler_unit[unit] = 0; }\n"
+            "            continue;\n"
+            "        }",
+            1
+        )
+        text = text.replace(
             "        bind_unit_texture(unit, g->target, g->name);",
+            "        if (g->ms_dirty) { resolve_core_msaa(g); bind_targets(d); }\n"
             "        if (g->mips_dirty && !g->compressed && g->levels > 1) { g->mips_dirty = 0; gl_image_mips(d, img); }\n"
             "        bind_unit_texture(unit, g->target, g->name);",
             1
         )
         text = text.replace(
+            "    uint32_t key[48];",
+            "    uint32_t key[64];",
+            1
+        )
+        text = text.replace(
+            "    float raster_scale = G.target_scale * (d->dev->ui_scale > 0.0f ? d->dev->ui_scale : 1.0f);\n"
+            "    memcpy(&key[n++], &raster_scale, 4);\n"
+            "    key[n++] = G.target_colors;",
+            "    float raster_scale = G.target_offscreen_rt ? 1.0f : (G.target_scale * (d->dev->ui_scale > 0.0f ? d->dev->ui_scale : 1.0f));\n"
+            "    int offscreen_alpha_rt = G.target_offscreen_rt && (G.target_d3dfmt == 21);\n"
+            "    memcpy(&key[n++], &raster_scale, 4);\n"
+            "    key[n++] = G.target_colors;\n"
+            "    key[n++] = (uint32_t)offscreen_alpha_rt;",
+            1
+        )
+        text = text.replace(
+            "        } else {\n"
+            "            glBlendFunc(gl_blend(rs[19]), gl_blend(rs[20]));\n"
+            "            glBlendEquation(gl_blend_op(rs[171]));\n"
+            "        }",
+            "        } else if (offscreen_alpha_rt) {\n"
+            "            GLenum srgb = gl_blend(rs[19]), drgb = gl_blend(rs[20]);\n"
+            "            GLenum ceq = gl_blend_op(rs[171]), aeq = ceq;\n"
+            "            GLenum sa = GL_ONE, da = GL_ONE_MINUS_SRC_ALPHA;\n"
+            "            if (rs[19] == 5 && rs[20] == 6) { sa = GL_ONE; da = GL_ONE_MINUS_SRC_ALPHA; }\n"
+            "            else if (rs[20] == 2) { sa = GL_ONE; da = GL_ONE; }\n"
+            "            else if (rs[19] == 1 || rs[20] == 1 || rs[19] == 9 || rs[19] == 10 || rs[20] == 3 || rs[20] == 4) { sa = GL_ZERO; da = GL_ONE; }\n"
+            "            if (rs[171] == 2 || rs[171] == 3) { sa = GL_ZERO; da = GL_ONE; aeq = GL_FUNC_ADD; }\n"
+            "            glBlendFuncSeparate(srgb, drgb, sa, da);\n"
+            "            glBlendEquationSeparate(ceq, aeq);\n"
+            "        } else {\n"
+            "            glBlendFunc(gl_blend(rs[19]), gl_blend(rs[20]));\n"
+            "            glBlendEquation(gl_blend_op(rs[171]));\n"
+            "        }",
+            1
+        )
+        text = text.replace(
+            "    own_thread();\n    bind_targets(d);\n    const d3d_state *ds = &d->dev->st;",
+            "    own_thread();\n"
+            "    const d3d_state *ds = &d->dev->st;\n"
+            "    if (G.msaa_core && !count && (flags & 1u) && !ds->rs[174] && ds->viewport[0] == 0 && ds->viewport[1] == 0) {\n"
+            "        s2r_target _cc[4], _cz;\n"
+            "        if (s2r_targets(d, _cc, &_cz) > 0 && _cc[0].img && _cc[0].img->backend &&\n"
+            "            ds->viewport[2] >= _cc[0].img->d3d_width && ds->viewport[3] >= _cc[0].img->d3d_height) {\n"
+            "            ((gl_tex *)_cc[0].img->backend)->ms_stale = 0;\n"
+            "        }\n"
+            "    }\n"
+            "    bind_targets(d);",
+            1
+        )
+        text = text.replace(
+            "    clear_rects(flags, clipped, n, color, z, stencil, G.target_colors != 0, zt.img != NULL);",
+            "    clear_rects(flags, clipped, n, color, z, stencil, G.target_colors != 0, zt.img != NULL || G.target_has_depth);",
+            1
+        )
+        text = text.replace(
             "        if (written) ++written->write_serial;",
-            "        if (written) { ++written->write_serial; if (!written->depth && !written->compressed && written->levels > 1) written->mips_dirty = 1; }",
+            "        if (written) { ++written->write_serial; if (G.msaa_core && current_pass_samples() > 1) { written->ms_dirty = 1; written->ms_stale = 0; } else if (G.msaa_core && written->color_ms_rb) written->ms_stale = 1; if (!written->depth && !written->compressed && written->levels > 1) written->mips_dirty = 1; }",
+            1
+        )
+        text = text.replace(
+            "    GLuint fbo = target_fbo(dst, &w, &h);",
+            "    if (dst && dst->img && dst->img->backend) resolve_core_msaa((gl_tex *)dst->img->backend);\n"
+            "    GLuint fbo = target_fbo(dst, &w, &h);",
             1
         )
         text = text.replace(
             "    if (written) ++written->write_serial;\n    if (s2r_tilesafe) glFinish();",
-            "    if (written) { ++written->write_serial; if (!written->depth && !written->compressed && written->levels > 1) written->mips_dirty = 1; }\n    if (s2r_tilesafe) glFinish();",
+            "    if (written) { ++written->write_serial; if (G.msaa_core && written->color_ms_rb) written->ms_stale = 1; if (!written->depth && !written->compressed && written->levels > 1) written->mips_dirty = 1; }\n    if (s2r_tilesafe) glFinish();",
+            1
+        )
+        text = text.replace(
+            "    apply_raster(d, zt_gl != NULL);",
+            "    apply_raster(d, zt_gl != NULL || G.target_has_depth);",
             1
         )
         text = text.replace(
             "    gl_tex *written = c[0].img ? (gl_tex *)c[0].img->backend : NULL;\n"
             "    if (written) ++written->write_serial;",
+            "    int _ms_pass = G.msaa_core && current_pass_samples() > 1;\n"
             "    for (int _ci = 0; _ci < 4; ++_ci) {\n"
             "        gl_tex *written = c[_ci].img ? (gl_tex *)c[_ci].img->backend : NULL;\n"
-            "        if (written) { ++written->write_serial; if (!written->depth && !written->compressed && written->levels > 1) written->mips_dirty = 1; }\n"
+            "        if (written) { ++written->write_serial; if (_ci == 0 && _ms_pass) { written->ms_dirty = 1; written->ms_stale = 0; } else if (G.msaa_core && written->color_ms_rb) written->ms_stale = 1; if (!written->depth && !written->compressed && written->levels > 1) written->mips_dirty = 1; }\n"
             "    }",
+            1
+        )
+        text = text.replace(
+            "    if (!s || !t || s->compressed || t->compressed || s->depth != t->depth) return 0;",
+            "    if (!s || !t || s->compressed || t->compressed || s->depth != t->depth) return 0;\n"
+            "    resolve_core_msaa(s);\n"
+            "    resolve_core_msaa(t);",
             1
         )
         text = text.replace(
@@ -256,12 +648,18 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    if (s2r_tilesafe) glFinish();\n"
             "    gl_check(\"StretchRect\");",
             "    ++t->write_serial;\n"
+            "    if (G.msaa_core && t->color_ms_rb) t->ms_stale = 1;\n"
             "    if (!t->depth && !t->compressed && t->levels > 1) t->mips_dirty = 1;\n"
             "    glBindFramebuffer(GL_FRAMEBUFFER, 0);\n"
             "    G.cur_fbo = (GLuint)-1;\n"
             "    G.raster_valid = 0;\n"
             "    if (s2r_tilesafe) glFinish();\n"
             "    gl_check(\"StretchRect\");",
+            1
+        )
+        text = text.replace(
+            "    if (!t || !t->name || t->compressed || t->depth) return 0;\n    own_thread();",
+            "    if (!t || !t->name || t->compressed || t->depth) return 0;\n    own_thread();\n    resolve_core_msaa(t);",
             1
         )
         text = text.replace(
@@ -272,6 +670,30 @@ def patch_darwin_text(name: str, text: str) -> str:
             "        glPixelStorei(GL_PACK_ROW_LENGTH, 0);",
             "        uint32_t bpp = s2r_gpu_texel_bytes(img->gpu);\n"
             "        s2_ios_read_pixels(t->internal, t->format, t->type, bpp, (GLint)rect[0], (GLint)rect[1], (GLsizei)(rect[2] - rect[0]), (GLsizei)(rect[3] - rect[1]), out, pitch);",
+            1
+        )
+        text = text.replace(
+            "    gl_tex *bb = (gl_tex *)shown->backend;\n"
+            "    gl_fbo_key fk;",
+            "    gl_tex *bb = (gl_tex *)shown->backend;\n"
+            "    resolve_core_msaa(bb);\n"
+            "    gl_fbo_key fk;",
+            1
+        )
+        text = text.replace(
+            "    int passes[3];\n"
+            "    int count = w > 0 && h > 0 ? s2r_filter_chain(bb->width, bb->height, (uint32_t)w, (uint32_t)h, passes) : 0;",
+            "    int used_metalfx = 0;\n"
+            "    if (!G.present_failed && w > 0 && h > 0 && s2_render_upscaler() && bb->width <= (uint32_t)w && bb->height <= (uint32_t)h && (bb->width < (uint32_t)w || bb->height < (uint32_t)h)) {\n"
+            "        GLuint mfx_tex = s2_ios_metalfx_upscale(G.display, G.config, bb->name, bb->width, bb->height, (uint32_t)w, (uint32_t)h);\n"
+            "        G.cur_fbo = (GLuint)-1; G.raster_valid = 0; G.tex_unit[31] = 0; G.active_unit = (GLuint)-1;\n"
+            "        if (mfx_tex) {\n"
+            "            image = mfx_tex; image_w = (uint32_t)w; image_h = (uint32_t)h;\n"
+            "            used_metalfx = 1;\n"
+            "        }\n"
+            "    }\n"
+            "    int passes[3];\n"
+            "    int count = (!used_metalfx && w > 0 && h > 0) ? s2r_filter_chain(bb->width, bb->height, (uint32_t)w, (uint32_t)h, passes) : 0;",
             1
         )
         text = text.replace(
@@ -306,6 +728,13 @@ def patch_darwin_text(name: str, text: str) -> str:
         )
     if name == "d3d9_gl.c":
         text = text.replace("EGL_CONTEXT_MINOR_VERSION_KHR, 2", "EGL_CONTEXT_MINOR_VERSION_KHR, 0")
+        text = text.replace(
+            "    float k = (float)sw / (float)(gw > 0 ? gw : sw) * (float)s2_render_scale() / 100.0f;",
+            "    float kx = (float)sw / (float)(gw > 0 ? gw : sw);\n"
+            "    float ky = (float)sh / (float)(gh > 0 ? gh : sh);\n"
+            "    float k = (kx < ky ? kx : ky) * (float)s2_render_scale() / 100.0f;",
+            1
+        )
     if name == "threads.c":
         text = text.replace("#define HOLD_SAMPLE_SIGNAL (SIGRTMIN + 8)", "#define HOLD_SAMPLE_SIGNAL SIGUSR1")
         text = text.replace("syscall(SYS_tgkill, getpid(), tid, HOLD_SAMPLE_SIGNAL)", "kill(getpid(), HOLD_SAMPLE_SIGNAL)")
@@ -396,6 +825,20 @@ def main():
     objc_flags = host_flags + ["-fobjc-arc"]
 
     builtins = B.render_builtins()
+    btxt = builtins.read_text(encoding="utf-8")
+    btxt = btxt.replace(
+        "float m = 2.0 * sqrt(r.x * r.x + r.y * r.y + (r.z + 1.0) * (r.z + 1.0));",
+        "float m = max(2.0 * sqrt(r.x * r.x + r.y * r.y + (r.z + 1.0) * (r.z + 1.0)), 1e-6);",
+    )
+    btxt = btxt.replace(
+        "else if (mode == 3) v = vec4(reflect(normalize(ec), nrm), 1.0);",
+        "else if (mode == 3) { vec3 _ed = length(ec) > 1e-6 ? normalize(ec) : vec3(0.0, 0.0, 1.0); vec3 _rn = length(nrm) > 1e-6 ? normalize(nrm) : vec3(0.0, 0.0, 1.0); v = vec4(reflect(_ed, _rn), 1.0); }",
+    )
+    btxt = btxt.replace(
+        "else if (mode == 4) v = ff_sphere(reflect(normalize(ec), nrm));",
+        "else if (mode == 4) { vec3 _ed = length(ec) > 1e-6 ? normalize(ec) : vec3(0.0, 0.0, 1.0); vec3 _rn = length(nrm) > 1e-6 ? normalize(nrm) : vec3(0.0, 0.0, 1.0); v = ff_sphere(reflect(_ed, _rn)); }",
+    )
+    builtins.write_text(btxt, encoding="utf-8")
     headers = (
         list((B.ROOT / "ios/include").rglob("*.h"))
         + list((stage_dir / "android").rglob("*.h"))
