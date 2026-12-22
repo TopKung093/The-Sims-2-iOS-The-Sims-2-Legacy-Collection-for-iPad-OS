@@ -1,74 +1,12 @@
 name: Build iOS IPA
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  # Validates the iOS Objective-C/C layer (including ios_metal_view.m imported by
-  # ios_platform.m) on macos-latest without requiring copyrighted game binaries.
-  syntax-check:
-    name: iOS Syntax Check (arm64-apple-ios15.0)
-    if: github.event_name != 'workflow_dispatch'
-    runs-on: macos-latest
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Fetch pinned mojoshader dependency for header check
-        run: |
-          python3 - <<'PY'
-          import json, subprocess
-          from pathlib import Path
-
-          deps = json.loads(Path("dependencies.json").read_text(encoding="utf-8"))
-          spec = deps["mojoshader"]
-          folder = Path(spec["directory"])
-          folder.mkdir(parents=True, exist_ok=True)
-          subprocess.run(["git", "init", str(folder)], check=True)
-          subprocess.run(["git", "-C", str(folder), "remote", "add", "origin", spec["url"]], check=True)
-          if subprocess.run(["git", "-C", str(folder), "fetch", "--depth", "1", "origin", spec["revision"]]).returncode != 0:
-              subprocess.run(["git", "-C", str(folder), "fetch", "origin"], check=True)
-          subprocess.run(["git", "-C", str(folder), "checkout", "--detach", spec["revision"]], check=True)
-          PY
-
-      - name: Syntax-check iOS host and UI files
-        run: |
-          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
-          COMMON_FLAGS=(
-            -target arm64-apple-ios15.0
-            -isysroot "$SDK_PATH"
-            -D_DARWIN_C_SOURCE
-            -DVOID_GUEST_BASE=0x7000000000ull
-            -D_XOPEN_SOURCE
-            -fno-strict-aliasing
-            -fwrapv
-            -ffp-contract=off
-            -fno-math-errno
-            -fvisibility=hidden
-            -ffunction-sections
-            -fdata-sections
-            -include ios/include/ios_compat.h
-            -Iios/include
-            -Iandroid/host
-            -Iandroid/runtime
-            -Iandroid/render
-            -O2
-            -std=gnu11
-            -Wno-macro-redefined
-            -Wno-unused-function
-            -Wno-unused-variable
-            -DVOID_ANDROID_APP
-          )
-          xcrun --sdk iphoneos clang -fsyntax-only -fobjc-arc "${COMMON_FLAGS[@]}" ios/ios_platform.m
-          xcrun --sdk iphoneos clang -fsyntax-only "${COMMON_FLAGS[@]}" ios/ios_audio.c
-
   # This repository has no Xcode project (*.xcodeproj/*.xcworkspace).
   # Full IPA builds use the Python/xcrun pipeline documented in BUILD.md:
   #   fetch_angle_ios.sh -> lift_sims2.py -> build_ios.py -> package_ios.py
@@ -79,8 +17,7 @@ jobs:
   # Developer certificate or provisioning profile is required.
   build-ipa:
     name: Build Unsigned/Ad-Hoc IPA
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -115,6 +52,37 @@ jobs:
               subprocess.run(["git", "-C", str(folder), "checkout", "--detach", spec["revision"]], check=True)
           PY
           python3 -X utf8 -B tools/prepare_dependencies.py pcrecomp mojoshader dlmalloc
+
+      - name: Syntax-check iOS host and UI files
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          COMMON_FLAGS=(
+            -target arm64-apple-ios15.0
+            -isysroot "$SDK_PATH"
+            -D_DARWIN_C_SOURCE
+            -DVOID_GUEST_BASE=0x7000000000ull
+            -D_XOPEN_SOURCE
+            -fno-strict-aliasing
+            -fwrapv
+            -ffp-contract=off
+            -fno-math-errno
+            -fvisibility=hidden
+            -ffunction-sections
+            -fdata-sections
+            -include ios/include/ios_compat.h
+            -Iios/include
+            -Iandroid/host
+            -Iandroid/runtime
+            -Iandroid/render
+            -O2
+            -std=gnu11
+            -Wno-macro-redefined
+            -Wno-unused-function
+            -Wno-unused-variable
+            -DVOID_ANDROID_APP
+          )
+          xcrun --sdk iphoneos clang -fsyntax-only -fobjc-arc "${COMMON_FLAGS[@]}" ios/ios_platform.m
+          xcrun --sdk iphoneos clang -fsyntax-only "${COMMON_FLAGS[@]}" ios/ios_audio.c
 
       - name: Download user-provided game binaries from secrets
         env:
