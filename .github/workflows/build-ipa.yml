@@ -2,6 +2,20 @@ name: Build iOS IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner (macos-14 M1 default; choose macos-15-intel or macos-15 if congested)"
+        required: false
+        default: "macos-14"
+        type: choice
+        options:
+          - macos-14
+          - macos-15-intel
+          - macos-15
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -17,7 +31,8 @@ jobs:
   # Developer certificate or provisioning profile is required.
   build-ipa:
     name: Build Unsigned/Ad-Hoc IPA
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-14' }}
+    timeout-minutes: 180
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -29,8 +44,29 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Cache Python packages (pip)
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/pip
+          key: pip-${{ runner.os }}-${{ runner.arch }}-py312-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            pip-${{ runner.os }}-${{ runner.arch }}-py312-
+
       - name: Install Python dependencies
-        run: python3 -m pip install --upgrade pip && python3 -m pip install -r requirements.txt
+        run: python3 -m pip install -r requirements.txt
+
+      - name: Cache pinned dependencies and ANGLE for iOS
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            reference/pcrecomp
+            reference/mojoshader
+            reference/dlmalloc
+            ios/third_party/angle/prebuilt
+          key: deps-${{ runner.os }}-${{ hashFiles('dependencies.json', 'patches/**', 'tools/prepare_dependencies.py', 'tools/fetch_angle_ios.sh') }}
+          restore-keys: |
+            deps-${{ runner.os }}-
 
       - name: Fetch pinned dependencies and apply port patches
         run: |
@@ -167,8 +203,62 @@ jobs:
       - name: Fetch ANGLE for iOS (Metal)
         run: ./tools/fetch_angle_ios.sh
 
+      - name: Cache lifted C sources
+        id: cache-lifted
+        uses: actions/cache@v4
+        with:
+          path: |
+            generated/sims2-x86
+            generated/ijl15-x86
+            generated/dispatch
+          key: lifted-c-${{ hashFiles('port.example.json', 'tools/lift_sims2.py', 'tools/liftlib.py', 'patches/pcrecomp.patch', 'dependencies.json', 'config/**', 'research/**') }}
+
       - name: Lift x86 binaries to C
-        run: python3 -X utf8 -B tools/lift_sims2.py --jobs "$(sysctl -n hw.ncpu)"
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, shutil, subprocess, sys
+          from pathlib import Path
+
+          def cache_valid():
+              dispatch = Path("generated/dispatch/recomp_dispatch.c")
+              if not dispatch.is_file():
+                  return False
+              cfg = json.loads(Path("port.json").read_text(encoding="utf-8"))
+              for mod in cfg["modules"]:
+                  rep_path = Path(f"generated/{mod['prefix']}-x86/report.json")
+                  bin_path = Path(mod["file"])
+                  if not rep_path.is_file() or not bin_path.is_file():
+                      return False
+                  rep = json.loads(rep_path.read_text(encoding="utf-8"))
+                  actual = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+                  if rep.get("sha256") != actual or mod.get("sha256") != actual:
+                      return False
+              return True
+
+          if cache_valid():
+              print("Using cached lifted C sources; staging verified binaries in generated/input/", flush=True)
+              out_dir = Path("generated/input")
+              out_dir.mkdir(parents=True, exist_ok=True)
+              cfg = json.loads(Path("port.json").read_text(encoding="utf-8"))
+              for mod in cfg["modules"]:
+                  src = Path(mod["file"])
+                  shutil.copy2(src, out_dir / src.name)
+          else:
+              jobs = subprocess.check_output(["sysctl", "-n", "hw.ncpu"], text=True).strip()
+              subprocess.run([sys.executable, "-X", "utf8", "-B", "tools/lift_sims2.py", "--jobs", jobs], check=True)
+          PY
+
+      - name: Cache compiled ARM64 objects
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/ios-arm64/obj
+            build/ios-arm64/objects.json
+            build/ios-arm64/overrides
+            build/ios-arm64/native-generated
+          key: ios-obj-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ios/**', 'android/**', 'tools/build_ios.py', 'tools/build_android.py', 'dependencies.json', 'patches/**') }}
+          restore-keys: |
+            ios-obj-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Build static ARM64 library
         run: python3 -X utf8 -B tools/build_ios.py --jobs "$(sysctl -n hw.ncpu)"
