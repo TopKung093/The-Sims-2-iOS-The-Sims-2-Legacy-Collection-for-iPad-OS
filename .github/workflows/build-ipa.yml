@@ -15,10 +15,14 @@ jobs:
   # ios_platform.m) on macos-latest without requiring copyrighted game binaries.
   syntax-check:
     name: iOS Syntax Check (arm64-apple-ios15.0)
+    if: github.event_name != 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+
+      - name: Initialize mojoshader submodule for header check
+        run: git submodule update --init reference/mojoshader
 
       - name: Syntax-check iOS host and UI files
         run: |
