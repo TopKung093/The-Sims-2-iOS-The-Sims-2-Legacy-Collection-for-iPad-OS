@@ -120,6 +120,13 @@ def patch_darwin_text(name: str, text: str) -> str:
             'int fd = (int)syscall(__NR_memfd_create, "sims2-zip-view", MFD_CLOEXEC);',
             'FILE *_tf = tmpfile(); int fd = _tf ? dup(fileno(_tf)) : -1; if (_tf) fclose(_tf);'
         )
+    # 6. Do not emit printable WM_CHAR while VK_CONTROL is held (e.g. Ctrl+Shift+C cheat console)
+    if name == "input.c":
+        text = text.replace(
+            "int shift = vk_down[0x10] != 0;",
+            "if (vk_down[0x11]) return 0;\n    int shift = vk_down[0x10] != 0;",
+            1
+        )
     return text
 
 def stage_all_host_headers(stage_dir: Path):

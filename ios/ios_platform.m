@@ -209,24 +209,27 @@ static void start_game_once(void) {
     UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
     cfg.title = @"Cheats";
     cfg.image = [UIImage systemImageNamed:@"chevron.left.forwardslash.chevron.right"];
-    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIImageSymbolWeightSemibold];
-    cfg.imagePadding = 5;
+    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
+    cfg.imagePadding = 6;
     cfg.baseForegroundColor = [UIColor whiteColor];
-    cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 10, 0, 10);
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 12, 0, 12);
     cfg.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
         NSMutableDictionary<NSAttributedStringKey, id> *attrs = incoming ? [incoming mutableCopy] : [NSMutableDictionary dictionary];
-        attrs[NSFontAttributeName] = [UIFont boldSystemFontOfSize:13];
+        attrs[NSFontAttributeName] = [UIFont boldSystemFontOfSize:14];
         return attrs;
     };
-    cfg.background.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
-    cfg.background.cornerRadius = 10;
-    cfg.background.strokeWidth = 1;
-    cfg.background.strokeColor = [[UIColor whiteColor] colorWithAlphaComponent:0.25];
+    cfg.background.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.72];
+    cfg.background.cornerRadius = 12;
+    cfg.background.strokeWidth = 1.25;
+    cfg.background.strokeColor = [[UIColor whiteColor] colorWithAlphaComponent:0.45];
     UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    b.layer.zPosition = 999;
     b.tag = tag;
     [b addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
-    [b.heightAnchor constraintEqualToConstant:34].active = YES;
+    [b.widthAnchor constraintGreaterThanOrEqualToConstant:96].active = YES;
+    [b.heightAnchor constraintEqualToConstant:36].active = YES;
     return b;
 }
 
@@ -237,22 +240,33 @@ static void start_game_once(void) {
 
 
     self.orbitBtn = [self makeHudBtn:@"🎥" tag:9];
-    self.cheatsBtn = [self makeCheatsBtnWithTag:10];
     NSArray *items = @[
         self.orbitBtn,
         [self makeHudBtn:@"🧱" tag:1], [self makeHudBtn:@"↻" tag:2], [self makeHudBtn:@"⏸" tag:3],
         [self makeHudBtn:@"1x" tag:4], [self makeHudBtn:@"2x" tag:5], [self makeHudBtn:@"3x" tag:6],
-        self.cheatsBtn, [self makeHudBtn:@"⌨️" tag:7], [self makeHudBtn:@"👁" tag:8],
+        [self makeHudBtn:@"⌨️" tag:7], [self makeHudBtn:@"👁" tag:8],
     ];
     self.toolbar = [[UIStackView alloc] initWithArrangedSubviews:items];
     self.toolbar.axis = UILayoutConstraintAxisHorizontal;
     self.toolbar.spacing = 6;
     self.toolbar.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.toolbar];
+
+    self.cheatsBtn = [self makeCheatsBtnWithTag:10];
+    [self.view addSubview:self.cheatsBtn];
+
     [NSLayoutConstraint activateConstraints:@[
         [self.toolbar.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
         [self.toolbar.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-12],
+        [self.cheatsBtn.topAnchor constraintEqualToAnchor:self.toolbar.bottomAnchor constant:12],
+        [self.cheatsBtn.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-12],
     ]];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self.view bringSubviewToFront:self.toolbar];
+    [self.view bringSubviewToFront:self.cheatsBtn];
 }
 
 - (void)onHudBtn:(UIButton *)sender {

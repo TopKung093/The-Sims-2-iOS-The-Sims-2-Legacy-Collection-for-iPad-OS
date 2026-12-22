@@ -1,3 +1,19 @@
+static BOOL is_buy_or_build_mode(void) {
+    unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
+    return ctx == S2_TOUCH_BUY || ctx == S2_TOUCH_BUILD;
+}
+
+static BOOL is_holding_object(void) {
+    return is_buy_or_build_mode() && s2_touch_tool() == 2;
+}
+
+static void unfreeze_held_object(void) {
+    uint64_t tok = s2_touch_tool_token();
+    if ((uint32_t)tok == 2) {
+        s2_touch_object_preview(tok);
+    }
+}
+
 static void pulse_key(uint32_t vk) {
     void_input_key(vk, 1);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
@@ -22,6 +38,56 @@ static void pulse_cheat_console(void) {
     });
 }
 
+static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
+    if (code >= UIKeyboardHIDUsageKeyboardA && code <= UIKeyboardHIDUsageKeyboardZ)
+        return (uint32_t)('A' + (code - UIKeyboardHIDUsageKeyboardA));
+    if (code >= UIKeyboardHIDUsageKeyboard1 && code <= UIKeyboardHIDUsageKeyboard9)
+        return (uint32_t)('1' + (code - UIKeyboardHIDUsageKeyboard1));
+    if (code == UIKeyboardHIDUsageKeyboard0) return '0';
+    if (code >= UIKeyboardHIDUsageKeyboardF1 && code <= UIKeyboardHIDUsageKeyboardF12)
+        return (uint32_t)(0x70 + (code - UIKeyboardHIDUsageKeyboardF1));
+    switch (code) {
+        case UIKeyboardHIDUsageKeyboardReturnOrEnter:
+        case UIKeyboardHIDUsageKeypadEnter:          return 0x0D;
+        case UIKeyboardHIDUsageKeyboardEscape:       return 0x1B;
+        case UIKeyboardHIDUsageKeyboardDeleteOrBackspace: return 0x08;
+        case UIKeyboardHIDUsageKeyboardTab:          return 0x09;
+        case UIKeyboardHIDUsageKeyboardSpacebar:     return 0x20;
+        case UIKeyboardHIDUsageKeyboardHyphen:       return 0xBD;
+        case UIKeyboardHIDUsageKeyboardEqualSign:    return 0xBB;
+        case UIKeyboardHIDUsageKeyboardOpenBracket:  return 0xDB;
+        case UIKeyboardHIDUsageKeyboardCloseBracket: return 0xDD;
+        case UIKeyboardHIDUsageKeyboardBackslash:    return 0xDC;
+        case UIKeyboardHIDUsageKeyboardSemicolon:    return 0xBA;
+        case UIKeyboardHIDUsageKeyboardQuote:        return 0xDE;
+        case UIKeyboardHIDUsageKeyboardGraveAccentAndTilde: return 0xC0;
+        case UIKeyboardHIDUsageKeyboardComma:        return 0xBC;
+        case UIKeyboardHIDUsageKeyboardPeriod:       return 0xBE;
+        case UIKeyboardHIDUsageKeyboardSlash:        return 0xBF;
+        case UIKeyboardHIDUsageKeyboardCapsLock:     return 0x14;
+        case UIKeyboardHIDUsageKeyboardPause:        return 0x13;
+        case UIKeyboardHIDUsageKeyboardInsert:       return 0x2D;
+        case UIKeyboardHIDUsageKeyboardHome:         return 0x24;
+        case UIKeyboardHIDUsageKeyboardPageUp:       return 0x21;
+        case UIKeyboardHIDUsageKeyboardDeleteForward: return 0x2E;
+        case UIKeyboardHIDUsageKeyboardEnd:          return 0x23;
+        case UIKeyboardHIDUsageKeyboardPageDown:     return 0x22;
+        case UIKeyboardHIDUsageKeyboardRightArrow:   return 0x27;
+        case UIKeyboardHIDUsageKeyboardLeftArrow:    return 0x25;
+        case UIKeyboardHIDUsageKeyboardDownArrow:    return 0x28;
+        case UIKeyboardHIDUsageKeyboardUpArrow:      return 0x26;
+        case UIKeyboardHIDUsageKeyboardLeftControl:
+        case UIKeyboardHIDUsageKeyboardRightControl: return 0x11;
+        case UIKeyboardHIDUsageKeyboardLeftShift:
+        case UIKeyboardHIDUsageKeyboardRightShift:   return 0x10;
+        case UIKeyboardHIDUsageKeyboardLeftAlt:
+        case UIKeyboardHIDUsageKeyboardRightAlt:     return 0x12;
+        case UIKeyboardHIDUsageKeypadPlus:           return 0x6B;
+        case UIKeyboardHIDUsageKeypadHyphen:         return 0x6D;
+        default: return 0;
+    }
+}
+
 @interface Sims2MetalView : UIView <UIKeyInput>
 @property (nonatomic, assign) BOOL multiTouchActive;
 @property (nonatomic, assign) BOOL pan2Engaged;
@@ -29,6 +95,13 @@ static void pulse_cheat_console(void) {
 @property (nonatomic, assign) BOOL orbit3Locked;
 @property (nonatomic, assign) BOOL draggingLeft;
 @property (nonatomic, assign) BOOL cameraOrbitMode;
+@property (nonatomic, assign) BOOL pointerButtonDown;
+@property (nonatomic, assign) int pointerButtonIndex;
+@property (nonatomic, strong) UITouch *buyAnchorTouch;
+@property (nonatomic, assign) uint64_t buyAnchorStartNs;
+@property (nonatomic, assign) BOOL buyRotateLocked;
+@property (nonatomic, assign) BOOL buyCancelled;
+@property (nonatomic, assign) CGPoint lastBuyPt;
 @property (nonatomic, assign) uint32_t touchSeq;
 @property (nonatomic, assign) uint64_t twoFingerStartNs;
 @property (nonatomic, assign) CGPoint startPt;
@@ -64,6 +137,14 @@ static void pulse_cheat_console(void) {
         self.multipleTouchEnabled = YES;
         self.contentScaleFactor = [UIScreen mainScreen].nativeScale;
         self.touchPrevPts = [NSMutableDictionary dictionary];
+        if (@available(iOS 13.4, *)) {
+            UIHoverGestureRecognizer *hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(onPointerHover:)];
+            [self addGestureRecognizer:hover];
+            UIPanGestureRecognizer *scroll = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onTrackpadScroll:)];
+            scroll.allowedTouchTypes = @[];
+            scroll.allowedScrollTypesMask = UIScrollTypeMaskAll;
+            [self addGestureRecognizer:scroll];
+        }
         CAMetalLayer *ml = (CAMetalLayer *)self.layer;
         ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
         ml.framebufferOnly = YES;
@@ -115,13 +196,79 @@ static void pulse_cheat_console(void) {
     self.orbit3Locked = NO;
     [self.touchPrevPts removeAllObjects];
 }
+- (void)onPointerHover:(UIHoverGestureRecognizer *)gr API_AVAILABLE(ios(13.4)) {
+    if (gr.state == UIGestureRecognizerStateBegan || gr.state == UIGestureRecognizerStateChanged) {
+        if (is_holding_object()) unfreeze_held_object();
+        [self moveCursorTo:[gr locationInView:self]];
+    }
+}
+- (void)onTrackpadScroll:(UIPanGestureRecognizer *)gr API_AVAILABLE(ios(13.4)) {
+    if (gr.state == UIGestureRecognizerStateChanged) {
+        CGPoint t = [gr translationInView:self];
+        if (fabs(t.y) >= 2.0) {
+            void_input_mouse_wheel((int)(t.y * 4.0));
+            [gr setTranslation:CGPointZero inView:self];
+        }
+    }
+}
+- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    BOOL handled = NO;
+    if (@available(iOS 13.4, *)) {
+        for (UIPress *pr in presses) {
+            if (!pr.key) continue;
+            uint32_t vk = hid_to_vk(pr.key.keyCode);
+            if (vk) {
+                void_input_key(vk, 1);
+                handled = YES;
+            }
+        }
+    }
+    if (!handled) [super pressesBegan:presses withEvent:event];
+}
+- (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    BOOL handled = NO;
+    if (@available(iOS 13.4, *)) {
+        for (UIPress *pr in presses) {
+            if (!pr.key) continue;
+            uint32_t vk = hid_to_vk(pr.key.keyCode);
+            if (vk) {
+                void_input_key(vk, 0);
+                handled = YES;
+            }
+        }
+    }
+    if (!handled) [super pressesEnded:presses withEvent:event];
+}
+- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    [self pressesEnded:presses withEvent:event];
+}
 - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     atomic_store(&g_preview_touch_state, (void_monotonic_ns() & ~UINT64_C(1)) | 1u);
     self.touchSeq++;
+    if (@available(iOS 13.4, *)) {
+        UITouch *ptTouch = [ts anyObject];
+        if (ptTouch && ptTouch.type == UITouchTypeIndirectPointer) {
+            if (is_holding_object()) unfreeze_held_object();
+            CGPoint pt = [ptTouch locationInView:self];
+            [self moveCursorTo:pt];
+            int btn = (e.buttonMask & UIEventButtonMaskSecondary) ? 1 : 0;
+            self.pointerButtonIndex = btn;
+            self.pointerButtonDown = YES;
+            void_input_mouse_button(btn, 1);
+            return;
+        }
+    }
     NSArray<UITouch *> *all = e.allTouches.allObjects;
     for (UITouch *item in all) {
         self.touchPrevPts[[NSValue valueWithPointer:(__bridge const void *)item]] =
             [NSValue valueWithCGPoint:[item locationInView:self]];
+    }
+    if (self.buyAnchorTouch && all.count >= 3) {
+        self.buyCancelled = YES;
+        if (self.buyRotateLocked) { void_input_mouse_button(0, 0); self.buyRotateLocked = NO; }
+        pulse_key(0x1B); /* Esc to cancel placement */
+        ilog("[buy] 3-finger cancel");
+        return;
     }
     if (all.count >= 3) {
         self.multiTouchActive = YES;
@@ -136,6 +283,19 @@ static void pulse_cheat_console(void) {
         return;
     }
     if (self.orbit3Locked) return;
+    if (all.count == 2 && self.buyAnchorTouch && !self.buyCancelled) {
+        uint64_t heldMs = (void_monotonic_ns() - self.buyAnchorStartNs) / 1000000ull;
+        CGPoint cur = [self.buyAnchorTouch locationInView:self];
+        CGFloat moved = hypot(cur.x - self.startPt.x, cur.y - self.startPt.y);
+        if (heldMs >= 150 || moved >= 15.0) {
+            unfreeze_held_object();
+            [self moveCursorTo:cur];
+            pulse_key(0xBE); /* '.' rotates furniture 90 deg clockwise */
+            return;
+        }
+        /* Both fingers landed together: fall through to normal 2-finger camera pan/zoom */
+        self.buyAnchorTouch = nil;
+    }
     if (all.count == 2) {
         self.multiTouchActive = YES;
         self.pan2Engaged = NO;
@@ -160,7 +320,17 @@ static void pulse_cheat_console(void) {
     self.multiTouchActive = NO;
     self.draggingLeft = NO;
     self.startPt = pt;
+    if (is_holding_object()) {
+        unfreeze_held_object();
+        [self moveCursorTo:pt];
+        self.buyAnchorTouch = t;
+        self.buyAnchorStartNs = void_monotonic_ns();
+        self.buyRotateLocked = NO;
+        self.buyCancelled = NO;
+        return;
+    }
     [self moveCursorTo:pt];
+    self.buyAnchorTouch = nil;
     uint32_t seq = self.touchSeq;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         if (self.touchSeq == seq && !self.multiTouchActive && !self.draggingLeft) {
@@ -170,7 +340,31 @@ static void pulse_cheat_console(void) {
     });
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+    if (self.pointerButtonDown) {
+        if (is_holding_object()) unfreeze_held_object();
+        UITouch *ptTouch = [ts anyObject];
+        if (ptTouch) [self moveCursorTo:[ptTouch locationInView:self]];
+        return;
+    }
     NSArray<UITouch *> *all = e.allTouches.allObjects;
+    if (self.buyAnchorTouch) {
+        if (!self.buyCancelled) {
+            unfreeze_held_object();
+            CGPoint cur = [self.buyAnchorTouch locationInView:self];
+            if (self.buyRotateLocked) {
+                int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+                [self mapPoint:self.lastBuyPt toX:&x0 y:&y0];
+                [self mapPoint:cur toX:&x1 y:&y1];
+                self.lastBuyPt = cur;
+                void_input_set_cursor(x1, y1);
+                void_input_mouse_warp(x1, y1);
+                if (x1 != x0 || y1 != y0) void_input_mouse_move(x1 - x0, y1 - y0);
+            } else {
+                [self moveCursorTo:cur];
+            }
+        }
+        return;
+    }
     if (self.orbit3Locked) {
         CGFloat bestMove = 0.0, bestDx = 0.0, bestDy = 0.0;
         for (UITouch *item in all) {
@@ -250,11 +444,57 @@ static void pulse_cheat_console(void) {
         if (radians != 0.0f || pitch != 0.0f) s2_touch_camera(0.0f, 0.0f, radians, 0.0f, pitch);
         return;
     }
+    if (self.draggingLeft && is_holding_object() && hypot(pt.x - self.startPt.x, pt.y - self.startPt.y) >= 10.0) {
+        /* Finish the pickup click and promote this finger to Buy-mode anchor dragging. */
+        void_input_mouse_button(0, 0);
+        self.draggingLeft = NO;
+        unfreeze_held_object();
+        self.buyAnchorTouch = t;
+        self.buyAnchorStartNs = void_monotonic_ns();
+        self.buyRotateLocked = NO;
+        self.buyCancelled = NO;
+        [self moveCursorTo:pt];
+        return;
+    }
     [self moveCursorTo:pt];
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     atomic_store(&g_preview_touch_state, void_monotonic_ns() & ~UINT64_C(1));
     self.touchSeq++;
+    if (self.pointerButtonDown) {
+        UITouch *ptTouch = [ts anyObject];
+        if (ptTouch) [self moveCursorTo:[ptTouch locationInView:self]];
+        void_input_mouse_button(self.pointerButtonIndex, 0);
+        self.pointerButtonDown = NO;
+        return;
+    }
+    if (self.buyAnchorTouch) {
+        if (![ts containsObject:self.buyAnchorTouch]) {
+            /* 2nd/3rd finger lifted while primary anchor is still down */
+            return;
+        }
+        CGPoint pt = [self.buyAnchorTouch locationInView:self];
+        BOOL wasRot = self.buyRotateLocked;
+        BOOL wasCancel = self.buyCancelled;
+        self.buyAnchorTouch = nil;
+        self.buyRotateLocked = NO;
+        self.buyCancelled = NO;
+        if (wasCancel) return;
+        unfreeze_held_object();
+        [self moveCursorTo:pt];
+        if (wasRot) {
+            void_input_mouse_button(0, 0);
+            ilog("[buy] anchor lifted -> placed after rotation");
+        } else {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                void_input_mouse_button(0, 1);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    void_input_mouse_button(0, 0);
+                });
+            });
+        }
+        return;
+    }
     if (self.cameraOrbitMode) { s2_touch_camera_contact(0); return; }
     if (self.multiTouchActive) {
         if (self.orbit3Locked && (e.allTouches.count - ts.count) >= 2) return;
@@ -281,13 +521,36 @@ static void pulse_cheat_console(void) {
         void_input_mouse_button(0, 0);
         self.draggingLeft = NO;
     } else {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        int64_t hoverMs = is_buy_or_build_mode() ? 20 : 18;
+        int64_t holdMs = is_buy_or_build_mode() ? 35 : 30;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, hoverMs * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             void_input_mouse_button(0, 1);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, holdMs * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
                 void_input_mouse_button(0, 0);
             });
         });
     }
 }
-- (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self touchesEnded:ts withEvent:e]; }
+- (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+    (void)ts; (void)e;
+    atomic_store(&g_preview_touch_state, void_monotonic_ns() & ~UINT64_C(1));
+    self.touchSeq++;
+    if (self.pointerButtonDown) {
+        void_input_mouse_button(self.pointerButtonIndex, 0);
+        self.pointerButtonDown = NO;
+    }
+    if (self.buyAnchorTouch) {
+        if (self.buyRotateLocked) void_input_mouse_button(0, 0);
+        self.buyAnchorTouch = nil;
+        self.buyRotateLocked = NO;
+        self.buyCancelled = NO;
+    }
+    if (self.draggingLeft) {
+        void_input_mouse_button(0, 0);
+        self.draggingLeft = NO;
+    }
+    if (self.cameraOrbitMode) s2_touch_camera_contact(0);
+    [self endAllCameraGestures];
+    self.multiTouchActive = NO;
+}
 @end
