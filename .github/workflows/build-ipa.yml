@@ -1,0 +1,120 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Validates the iOS Objective-C/C layer (including ios_metal_view.m imported by
+  # ios_platform.m) on macos-latest without requiring copyrighted game binaries.
+  syntax-check:
+    name: iOS Syntax Check (arm64-apple-ios15.0)
+    runs-on: macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Syntax-check iOS host and UI files
+        run: |
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          COMMON_FLAGS=(
+            -target arm64-apple-ios15.0
+            -isysroot "$SDK_PATH"
+            -D_DARWIN_C_SOURCE
+            -DVOID_GUEST_BASE=0x7000000000ull
+            -D_XOPEN_SOURCE
+            -fno-strict-aliasing
+            -fwrapv
+            -ffp-contract=off
+            -fno-math-errno
+            -fvisibility=hidden
+            -ffunction-sections
+            -fdata-sections
+            -include ios/include/ios_compat.h
+            -Iios/include
+            -Iandroid/host
+            -Iandroid/runtime
+            -Iandroid/render
+            -O2
+            -std=gnu11
+            -Wno-macro-redefined
+            -Wno-unused-function
+            -Wno-unused-variable
+            -DVOID_ANDROID_APP
+          )
+          xcrun --sdk iphoneos clang -fsyntax-only -fobjc-arc "${COMMON_FLAGS[@]}" ios/ios_platform.m
+          xcrun --sdk iphoneos clang -fsyntax-only "${COMMON_FLAGS[@]}" ios/ios_audio.c
+
+  # This repository has no Xcode project (*.xcodeproj/*.xcworkspace).
+  # Full IPA builds use the Python/xcrun pipeline documented in BUILD.md:
+  #   fetch_angle_ios.sh -> lift_sims2.py -> build_ios.py -> package_ios.py
+  # Because Sims2EP9.exe and ijl15.dll cannot be committed to git, configure
+  # private download URLs in repository secrets SIMS2_EXE_URL and IJL15_DLL_URL
+  # before triggering this workflow manually (workflow_dispatch).
+  # package_ios.py performs ad-hoc signing (`codesign --sign -`), so no Apple
+  # Developer certificate or provisioning profile is required.
+  build-ipa:
+    name: Build Unsigned/Ad-Hoc IPA
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: python3 -m pip install --upgrade pip && python3 -m pip install -r requirements.txt
+
+      - name: Verify submodules and apply port patches
+        run: python3 -X utf8 -B tools/prepare_dependencies.py
+
+      - name: Download user-provided game binaries from secrets
+        env:
+          SIMS2_EXE_URL: ${{ secrets.SIMS2_EXE_URL }}
+          IJL15_DLL_URL: ${{ secrets.IJL15_DLL_URL }}
+        run: |
+          if [ -z "$SIMS2_EXE_URL" ] || [ -z "$IJL15_DLL_URL" ]; then
+            echo "::error::Missing SIMS2_EXE_URL and/or IJL15_DLL_URL repository secrets. See BUILD.md for the required original/Sims2EP9.exe and original/ijl15.dll inputs."
+            exit 1
+          fi
+          mkdir -p original
+          curl -fsSL "$SIMS2_EXE_URL" -o original/Sims2EP9.exe
+          curl -fsSL "$IJL15_DLL_URL" -o original/ijl15.dll
+          test -s original/Sims2EP9.exe
+          test -s original/ijl15.dll
+
+      - name: Configure port.json
+        run: cp port.example.json port.json
+
+      - name: Fetch ANGLE for iOS (Metal)
+        run: ./tools/fetch_angle_ios.sh
+
+      - name: Lift x86 binaries to C
+        run: python3 -X utf8 -B tools/lift_sims2.py --jobs "$(sysctl -n hw.ncpu)"
+
+      - name: Build static ARM64 library
+        run: python3 -X utf8 -B tools/build_ios.py --jobs "$(sysctl -n hw.ncpu)"
+
+      - name: Package IPA (ad-hoc signed, no certificate required)
+        run: python3 -X utf8 -B tools/package_ios.py
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: The_Sims_2_iOS_Lite_IPA
+          path: build/ios-arm64/The_Sims_2_iOS_Lite_v1.0.0.ipa
+          if-no-files-found: error

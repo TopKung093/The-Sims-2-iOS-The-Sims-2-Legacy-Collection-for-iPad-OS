@@ -5,6 +5,23 @@ static void pulse_key(uint32_t vk) {
     });
 }
 
+static void pulse_cheat_console(void) {
+    static uint32_t cheat_seq = 0;
+    uint32_t seq = ++cheat_seq;
+    void_input_key(0x11, 1); /* VK_CONTROL down */
+    void_input_key(0x10, 1); /* VK_SHIFT down */
+    void_input_key('C', 1);  /* 'C' down */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        if (cheat_seq != seq) return;
+        void_input_key('C', 0);  /* 'C' up */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (cheat_seq != seq) return;
+            void_input_key(0x10, 0); /* VK_SHIFT up */
+            void_input_key(0x11, 0); /* VK_CONTROL up */
+        });
+    });
+}
+
 @interface Sims2MetalView : UIView <UIKeyInput>
 @property (nonatomic, assign) BOOL multiTouchActive;
 @property (nonatomic, assign) BOOL pan2Engaged;
@@ -35,6 +52,12 @@ static void pulse_key(uint32_t vk) {
     }
 }
 - (void)deleteBackward { pulse_key(0x08); }
+- (UITextAutocapitalizationType)autocapitalizationType { return UITextAutocapitalizationTypeNone; }
+- (UITextAutocorrectionType)autocorrectionType { return UITextAutocorrectionTypeNo; }
+- (UITextSpellCheckingType)spellCheckingType { return UITextSpellCheckingTypeNo; }
+- (UITextSmartQuotesType)smartQuotesType { return UITextSmartQuotesTypeNo; }
+- (UITextSmartDashesType)smartDashesType { return UITextSmartDashesTypeNo; }
+- (UITextSmartInsertDeleteType)smartInsertDeleteType { return UITextSmartInsertDeleteTypeNo; }
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {

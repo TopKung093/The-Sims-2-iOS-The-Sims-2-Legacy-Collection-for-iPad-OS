@@ -179,6 +179,7 @@ static void start_game_once(void) {
 @interface Sims2ViewController : UIViewController <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIStackView *toolbar;
 @property (nonatomic, strong) UIButton *orbitBtn;
+@property (nonatomic, strong) UIButton *cheatsBtn;
 @property (nonatomic, assign) CGPoint lastPan;
 @end
 
@@ -204,6 +205,31 @@ static void start_game_once(void) {
     return b;
 }
 
+- (UIButton *)makeCheatsBtnWithTag:(NSInteger)tag {
+    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+    cfg.title = @"Cheats";
+    cfg.image = [UIImage systemImageNamed:@"chevron.left.forwardslash.chevron.right"];
+    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIImageSymbolWeightSemibold];
+    cfg.imagePadding = 5;
+    cfg.baseForegroundColor = [UIColor whiteColor];
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 10, 0, 10);
+    cfg.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+    cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
+        NSMutableDictionary<NSAttributedStringKey, id> *attrs = incoming ? [incoming mutableCopy] : [NSMutableDictionary dictionary];
+        attrs[NSFontAttributeName] = [UIFont boldSystemFontOfSize:13];
+        return attrs;
+    };
+    cfg.background.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
+    cfg.background.cornerRadius = 10;
+    cfg.background.strokeWidth = 1;
+    cfg.background.strokeColor = [[UIColor whiteColor] colorWithAlphaComponent:0.25];
+    UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
+    b.tag = tag;
+    [b addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
+    [b.heightAnchor constraintEqualToConstant:34].active = YES;
+    return b;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
 
@@ -211,11 +237,12 @@ static void start_game_once(void) {
 
 
     self.orbitBtn = [self makeHudBtn:@"🎥" tag:9];
+    self.cheatsBtn = [self makeCheatsBtnWithTag:10];
     NSArray *items = @[
         self.orbitBtn,
         [self makeHudBtn:@"🧱" tag:1], [self makeHudBtn:@"↻" tag:2], [self makeHudBtn:@"⏸" tag:3],
         [self makeHudBtn:@"1x" tag:4], [self makeHudBtn:@"2x" tag:5], [self makeHudBtn:@"3x" tag:6],
-        [self makeHudBtn:@"⌨️" tag:7], [self makeHudBtn:@"👁" tag:8],
+        self.cheatsBtn, [self makeHudBtn:@"⌨️" tag:7], [self makeHudBtn:@"👁" tag:8],
     ];
     self.toolbar = [[UIStackView alloc] initWithArrangedSubviews:items];
     self.toolbar.axis = UILayoutConstraintAxisHorizontal;
@@ -250,6 +277,15 @@ static void start_game_once(void) {
                 ? [[UIColor systemBlueColor] colorWithAlphaComponent:0.8]
                 : [[UIColor blackColor] colorWithAlphaComponent:0.55];
             ilog("[hud] cameraOrbitMode=%d", v.cameraOrbitMode);
+            break;
+        case 10:
+            pulse_cheat_console();
+            if (![v isFirstResponder]) {
+                [v becomeFirstResponder];
+            } else {
+                [v reloadInputViews];
+            }
+            ilog("[hud] cheats console triggered");
             break;
     }
 }
