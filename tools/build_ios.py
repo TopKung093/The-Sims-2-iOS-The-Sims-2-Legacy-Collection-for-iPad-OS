@@ -84,9 +84,29 @@ def patch_darwin_text(name: str, text: str) -> str:
     # 4. Darwin threads.c signal/mcontext/stack compatibility
     if name == "s2r_core.c":
         text += "\nvoid s2r_set_cache_dir(const char *p) { if (p) snprintf(cache_dir, sizeof cache_dir, \"%s\", p); }\n"
+    if name == "sims2_settings.c":
+        text = text.replace("static int render_scale = 100;", "static _Atomic int render_scale = 100;", 1)
+        text += (
+            "\nvoid s2_ios_set_fps_limit(int fps) {\n"
+            "    int v = fps <= 0 ? 0 : (fps < 15 ? 15 : (fps > 240 ? 240 : fps));\n"
+            "    atomic_store(&fps_limit, v);\n"
+            "    void_log(\"[ios-gfx] fps_limit=%d\", v);\n"
+            "}\n"
+            "void s2_ios_set_render_scale(int pct) {\n"
+            "    int v = pct < 25 ? 25 : (pct > 200 ? 200 : pct);\n"
+            "    atomic_store(&render_scale, v);\n"
+            "    void_log(\"[ios-gfx] render_scale=%d%%\", v);\n"
+            "}\n"
+        )
     if name == "s2r_gles.c":
         text = "#include \"ios_gles30_helper.h\"\n" + text
         text = text.replace("minor >= 1 && !G.context", "minor >= 0 && !G.context")
+        text = text.replace(
+            "    /* RGBA8888 window buffers, as the Direct3D 9 layer asks (d3d9_gl.c) */",
+            "    s2_ios_install_blob_cache(G.display);\n"
+            "    /* RGBA8888 window buffers, as the Direct3D 9 layer asks (d3d9_gl.c) */",
+            1
+        )
         text = text.replace(
             "glShaderSource(sh, 1, &src, NULL);",
             "{ char *_rw = s2_ios_rewrite_glsl300(src); const char *_p = _rw ? _rw : src; glShaderSource(sh, 1, &_p, NULL); free(_rw); }"
@@ -94,6 +114,20 @@ def patch_darwin_text(name: str, text: str) -> str:
         text = text.replace(
             "glGetProgramiv(prog, GL_LINK_STATUS, &ok);",
             "glGetProgramiv(prog, GL_LINK_STATUS, &ok); if (ok) s2_ios_bind_gles30_slots(prog);"
+        )
+        text = text.replace(
+            "GLuint prog = d3d_program_cache_load(key);",
+            "GLuint prog = d3d_program_cache_load(key); if (prog) s2_ios_bind_gles30_slots(prog);",
+            1
+        )
+        text = text.replace(
+            "            uint64_t at = now + (until - now);\n"
+            "            struct timespec ts = { (time_t)(at / 1000000000ull), (long)(at % 1000000000ull) };\n"
+            "            pthread_cond_timedwait(&L.done, &L.lock, &ts);",
+            "            uint64_t rem = until - now;\n"
+            "            struct timespec ts = { (time_t)(rem / 1000000000ull), (long)(rem % 1000000000ull) };\n"
+            "            pthread_cond_timedwait_relative_np(&L.done, &L.lock, &ts);",
+            1
         )
         text = text.replace("LOGGL(\"msaa pass", "if (0) LOGGL(\"msaa pass"
         )
@@ -155,7 +189,7 @@ def stage_darwin_source(src: Path, stage_dir: Path) -> Path:
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--jobs", type=int, default=8)
-    p.add_argument("--opt", choices=("1", "2"), default="2")
+    p.add_argument("--opt", choices=("1", "2", "3"), default="3")
     p.add_argument("--host-only", action="store_true")
     a = p.parse_args()
 
@@ -185,7 +219,7 @@ def main():
         "-Iandroid/runtime", "-Iandroid/host",
     ]
     B.GENERATED_FLAGS = common_flags + ["-O" + a.opt, "-w", "-DRECOMP_GENERATED_CODE", "-DRECOMP_LOCAL_REGS"]
-    host_flags = common_flags + ["-O2", "-std=gnu11", "-Wno-macro-redefined", "-Wno-unused-function", "-Wno-unused-variable", "-DVOID_ANDROID_APP"]
+    host_flags = common_flags + ["-O" + a.opt, "-std=gnu11", "-Wno-macro-redefined", "-Wno-unused-function", "-Wno-unused-variable", "-DVOID_ANDROID_APP"]
     objc_flags = host_flags + ["-fobjc-arc"]
 
     builtins = B.render_builtins()
@@ -243,7 +277,7 @@ def main():
     
 
     mojo_defs = [f for f in B.MOJO_FLAGS if f.startswith("-D")]
-    jobs += [job(B.ROOT / B.MOJO_DIR / n, common_flags + mojo_defs + ["-O2", "-w", "-I" + B.MOJO_DIR]) for n in B.MOJO_SOURCES]
+    jobs += [job(B.ROOT / B.MOJO_DIR / n, common_flags + mojo_defs + ["-O" + a.opt, "-w", "-I" + B.MOJO_DIR]) for n in B.MOJO_SOURCES]
     jobs += [
         job(stage_darwin_source(s, stage_dir), host_flags + ["-I" + str(B.RENDER_GEN), "-I" + B.MOJO_DIR])
         for s in sorted(B.RENDER_DIR.glob("*.c"))

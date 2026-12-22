@@ -43,6 +43,7 @@ def main():
         "UIStatusBarHidden": True,
         "LSApplicationCategoryType": "public.app-category.games",
         "GCSupportsGameMode": True,
+        "CADisableMinimumFrameDurationOnPhone": True,
         "CFBundleIcons": {
             "CFBundlePrimaryIcon": {
                 "CFBundleIconFiles": ["AppIcon60x60"],

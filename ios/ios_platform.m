@@ -1,11 +1,12 @@
 #import <UIKit/UIKit.h>
-#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
 #include "host.h"
 #include "input.h"
 #include "sims2_settings.h"
 #include "../../android/render/s2r_internal.h"
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <math.h>
 #include <os/proc.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -16,9 +17,12 @@
 int void_game_main(const char *game, const char *data, const char *images, int selftest);
 void void_process_exit(uint32_t code, int run_detach);
 void s2r_set_cache_dir(const char *p);
+void s2_ios_set_fps_limit(int fps);
+void s2_ios_set_render_scale(int pct);
 extern const char *void_command_line;
 
 static CAMetalLayer *g_metal_layer = nil;
+static int g_native_w = 1280, g_native_h = 800;
 static int g_win_w = 1280, g_win_h = 800;
 static uint32_t g_window_serial = 1, g_window_acked = 0;
 static _Atomic int g_game_started = 0;
@@ -28,6 +32,37 @@ static pthread_cond_t g_win_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t g_game_thread;
 static char g_game_dir[1024], g_data_dir[1024], g_images_dir[1024];
 static FILE *g_input_log = NULL;
+
+static NSString * const kSims2PrefResScale = @"s2_ios_res_scale_v1";
+static NSString * const kSims2PrefTargetFps = @"s2_ios_target_fps_v1";
+
+static double load_saved_res_scale(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if (![ud objectForKey:kSims2PrefResScale]) return 0.0; /* Native default */
+    double v = [ud doubleForKey:kSims2PrefResScale];
+    if (fabs(v - 1.0) < 0.05) return 1.0;
+    if (fabs(v - 1.25) < 0.05) return 1.25;
+    if (fabs(v - 1.5) < 0.05) return 1.5;
+    return 0.0;
+}
+
+static int load_saved_target_fps(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSInteger v = [ud integerForKey:kSims2PrefTargetFps];
+    if (v == 30 || v == 60 || v == 120) return (int)v;
+    return 60;
+}
+
+static int res_scale_to_pct(double resScale) {
+    CGFloat nativeScale = [UIScreen mainScreen].nativeScale;
+    if (nativeScale <= 0.0) nativeScale = 2.0;
+    if (resScale <= 0.0) return 100;
+    CGFloat clamped = MIN((CGFloat)resScale, nativeScale);
+    int pct = (int)lround((clamped / nativeScale) * 100.0);
+    if (pct < 25) pct = 25;
+    if (pct > 100) pct = 100;
+    return pct;
+}
 
 static void ilog(const char *fmt, ...) {
     if (!g_input_log) return;
@@ -59,8 +94,13 @@ void *void_android_window_current(uint32_t *serial, int wait) {
 }
 void *void_android_window_acquire(uint32_t *serial) { return void_android_window_current(serial, 0); }
 void void_android_window_ack(uint32_t serial) { pthread_mutex_lock(&g_win_lock); g_window_acked = serial; pthread_mutex_unlock(&g_win_lock); }
-void void_android_screen_size(int *w, int *h) { if (w) *w = g_win_w; if (h) *h = g_win_h; }
-int void_android_display_size(int *w, int *h) { if (w) *w = g_win_w; if (h) *h = g_win_h; return 1; }
+void void_android_screen_size(int *w, int *h) {
+    pthread_mutex_lock(&g_win_lock);
+    if (w) *w = g_native_w;
+    if (h) *h = g_native_h;
+    pthread_mutex_unlock(&g_win_lock);
+}
+int void_android_display_size(int *w, int *h) { void_android_screen_size(w, h); return 1; }
 static _Atomic uint64_t g_perf_frames = 0;
 static double g_perf_peak_mb = 0.0;
 void void_android_frame_presented(void) { atomic_fetch_add_explicit(&g_perf_frames, 1, memory_order_relaxed); }
@@ -122,15 +162,25 @@ static void start_game_once(void) {
         NSString *gamePath = [baseSims stringByAppendingPathComponent:@"game"];
         NSString *dataPath = [baseSims stringByAppendingPathComponent:@"userdata"];
         NSString *extRuntime = [baseSims stringByAppendingPathComponent:@"runtime"];
-        NSString *shaderCache = [cacheBase stringByAppendingPathComponent:@"Sims2Shaders_v2"];
+        NSString *shaderCache = [cacheBase stringByAppendingPathComponent:@"Sims2Shaders_v3"];
         NSString *bundleRuntime = [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:@"runtime"];
+        (void)bundleRuntime;
 
         NSFileManager *fm = [NSFileManager defaultManager];
         [fm createDirectoryAtPath:gamePath withIntermediateDirectories:YES attributes:nil error:nil];
         [fm createDirectoryAtPath:dataPath withIntermediateDirectories:YES attributes:nil error:nil];
         [fm createDirectoryAtPath:extRuntime withIntermediateDirectories:YES attributes:nil error:nil];
         [fm createDirectoryAtPath:shaderCache withIntermediateDirectories:YES attributes:nil error:nil];
-        setenv("S2_PROGRAM_CACHE", "0", 1);
+        s2r_set_cache_dir(shaderCache.UTF8String);
+        setenv("S2_PROGRAM_CACHE", "1", 1);
+
+        int bootPct = res_scale_to_pct(load_saved_res_scale());
+        int bootFps = load_saved_target_fps();
+        char pctBuf[16], fpsBuf[16];
+        snprintf(pctBuf, sizeof pctBuf, "%d", bootPct);
+        snprintf(fpsBuf, sizeof fpsBuf, "%d", bootFps);
+        setenv("S2_RENDER_SCALE", pctBuf, 1);
+        setenv("S2_FPS_LIMIT", fpsBuf, 1);
 
         NSString *bootLogPath = [baseSims stringByAppendingPathComponent:@"boot.log"];
         freopen(bootLogPath.UTF8String, "w", stderr);
@@ -180,7 +230,13 @@ static void start_game_once(void) {
 @property (nonatomic, strong) UIStackView *toolbar;
 @property (nonatomic, strong) UIButton *orbitBtn;
 @property (nonatomic, strong) UIButton *cheatsBtn;
+@property (nonatomic, strong) UIButton *gfxBtn;
+@property (nonatomic, assign) BOOL cheatConsoleOpen;
+@property (nonatomic, assign) double currentResScale;
+@property (nonatomic, assign) int currentTargetFps;
+@property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic, assign) CGPoint lastPan;
+- (void)setDisplayLinkPaused:(BOOL)paused;
 @end
 
 @implementation Sims2ViewController
@@ -205,42 +261,145 @@ static void start_game_once(void) {
     return b;
 }
 
-- (UIButton *)makeCheatsBtnWithTag:(NSInteger)tag {
+- (UIButton *)makeToolbarPillBtn:(NSString *)title symbol:(NSString *)symbolName minWidth:(CGFloat)minWidth tag:(NSInteger)tag {
     UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
-    cfg.title = @"Cheats";
-    cfg.image = [UIImage systemImageNamed:@"chevron.left.forwardslash.chevron.right"];
-    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
-    cfg.imagePadding = 6;
+    cfg.title = title;
+    if (symbolName) {
+        cfg.image = [UIImage systemImageNamed:symbolName];
+        cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIImageSymbolWeightSemibold];
+        cfg.imagePadding = 4;
+    }
     cfg.baseForegroundColor = [UIColor whiteColor];
-    cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 12, 0, 12);
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 9, 0, 9);
     cfg.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
         NSMutableDictionary<NSAttributedStringKey, id> *attrs = incoming ? [incoming mutableCopy] : [NSMutableDictionary dictionary];
-        attrs[NSFontAttributeName] = [UIFont boldSystemFontOfSize:14];
+        attrs[NSFontAttributeName] = [UIFont boldSystemFontOfSize:13];
         return attrs;
     };
-    cfg.background.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.72];
-    cfg.background.cornerRadius = 12;
-    cfg.background.strokeWidth = 1.25;
-    cfg.background.strokeColor = [[UIColor whiteColor] colorWithAlphaComponent:0.45];
+    cfg.background.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
+    cfg.background.cornerRadius = 10;
+    cfg.background.strokeWidth = 1.0;
+    cfg.background.strokeColor = [[UIColor whiteColor] colorWithAlphaComponent:0.25];
     UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
-    b.translatesAutoresizingMaskIntoConstraints = NO;
-    b.layer.zPosition = 999;
     b.tag = tag;
-    [b addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
-    [b.widthAnchor constraintGreaterThanOrEqualToConstant:96].active = YES;
-    [b.heightAnchor constraintEqualToConstant:36].active = YES;
+    [b.widthAnchor constraintGreaterThanOrEqualToConstant:minWidth].active = YES;
+    [b.heightAnchor constraintEqualToConstant:34].active = YES;
     return b;
+}
+
+- (void)updateCheatsBtnAppearance {
+    UIButtonConfiguration *cfg = [self.cheatsBtn.configuration copy];
+    if (!cfg) return;
+    cfg.background.backgroundColor = self.cheatConsoleOpen
+        ? [[UIColor systemBlueColor] colorWithAlphaComponent:0.82]
+        : [[UIColor blackColor] colorWithAlphaComponent:0.55];
+    cfg.background.strokeColor = self.cheatConsoleOpen
+        ? [[UIColor whiteColor] colorWithAlphaComponent:0.65]
+        : [[UIColor whiteColor] colorWithAlphaComponent:0.25];
+    self.cheatsBtn.configuration = cfg;
+}
+
+- (void)onDisplayLinkTick:(CADisplayLink *)dl { (void)dl; }
+
+- (void)applyDisplayLinkFrameRate:(int)fps {
+    if (!self.displayLink) return;
+    NSInteger maxHz = [UIScreen mainScreen].maximumFramesPerSecond;
+    if (maxHz < 60) maxHz = 60;
+    float pref = (float)MIN(fps, (int)maxHz);
+    float maxR = pref;
+    float minR = (fps <= 30) ? 30.0f : ((fps >= 120 && maxHz >= 120) ? 80.0f : MIN(60.0f, pref));
+    self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(minR, maxR, pref);
+}
+
+- (void)setDisplayLinkPaused:(BOOL)paused {
+    self.displayLink.paused = paused;
+}
+
+- (void)selectResolutionScale:(double)resScale {
+    self.currentResScale = resScale;
+    [[NSUserDefaults standardUserDefaults] setDouble:resScale forKey:kSims2PrefResScale];
+    Sims2MetalView *v = (Sims2MetalView *)self.view;
+    [v applyRenderScaleMultiplier:resScale];
+    self.gfxBtn.menu = [self buildGfxMenu];
+    ilog("[hud] resolution scale=%.2f (pct=%d)", resScale, res_scale_to_pct(resScale));
+}
+
+- (void)selectTargetFps:(int)fps {
+    self.currentTargetFps = fps;
+    [[NSUserDefaults standardUserDefaults] setInteger:fps forKey:kSims2PrefTargetFps];
+    s2_ios_set_fps_limit(fps);
+    [self applyDisplayLinkFrameRate:fps];
+    self.gfxBtn.menu = [self buildGfxMenu];
+    ilog("[hud] target fps=%d", fps);
+}
+
+- (UIMenu *)buildGfxMenu {
+    __weak typeof(self) weakSelf = self;
+    NSArray<NSDictionary *> *resPresets = @[
+        @{ @"title": @"1.0x",   @"val": @(1.0) },
+        @{ @"title": @"1.25x",  @"val": @(1.25) },
+        @{ @"title": @"1.5x",   @"val": @(1.5) },
+        @{ @"title": @"Native", @"val": @(0.0) },
+    ];
+    NSMutableArray<UIAction *> *resActions = [NSMutableArray array];
+    for (NSDictionary *p in resPresets) {
+        double val = [p[@"val"] doubleValue];
+        BOOL selected = (val <= 0.0 && self.currentResScale <= 0.0) ||
+                        (val > 0.0 && fabs(self.currentResScale - val) < 0.05);
+        UIAction *act = [UIAction actionWithTitle:p[@"title"] image:nil identifier:nil handler:^(__kindof UIAction *action) {
+            (void)action;
+            [weakSelf selectResolutionScale:val];
+        }];
+        act.state = selected ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [resActions addObject:act];
+    }
+    UIMenu *resMenu = [UIMenu menuWithTitle:@"Render Resolution"
+                                      image:nil
+                                 identifier:nil
+                                    options:UIMenuOptionsDisplayInline
+                                   children:resActions];
+
+    NSInteger maxHz = [UIScreen mainScreen].maximumFramesPerSecond;
+    NSArray<NSNumber *> *fpsPresets = @[@30, @60, @120];
+    NSMutableArray<UIAction *> *fpsActions = [NSMutableArray array];
+    for (NSNumber *n in fpsPresets) {
+        int fps = n.intValue;
+        NSString *label = (fps == 120 && maxHz < 120)
+            ? [NSString stringWithFormat:@"%d FPS (Display %ldHz)", fps, (long)maxHz]
+            : [NSString stringWithFormat:@"%d FPS", fps];
+        UIAction *act = [UIAction actionWithTitle:label image:nil identifier:nil handler:^(__kindof UIAction *action) {
+            (void)action;
+            [weakSelf selectTargetFps:fps];
+        }];
+        act.state = (self.currentTargetFps == fps) ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [fpsActions addObject:act];
+    }
+    UIMenu *fpsMenu = [UIMenu menuWithTitle:@"Target FPS"
+                                      image:nil
+                                 identifier:nil
+                                    options:UIMenuOptionsDisplayInline
+                                   children:fpsActions];
+
+    return [UIMenu menuWithTitle:@"Graphics" children:@[resMenu, fpsMenu]];
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    self.currentResScale = load_saved_res_scale();
+    self.currentTargetFps = load_saved_target_fps();
 
+    self.cheatsBtn = [self makeToolbarPillBtn:@"Cheats" symbol:@"chevron.left.forwardslash.chevron.right" minWidth:84 tag:10];
+    [self.cheatsBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
 
-
+    self.gfxBtn = [self makeToolbarPillBtn:@"GFX" symbol:@"slider.horizontal.3" minWidth:64 tag:11];
+    self.gfxBtn.showsMenuAsPrimaryAction = YES;
+    self.gfxBtn.menu = [self buildGfxMenu];
 
     self.orbitBtn = [self makeHudBtn:@"🎥" tag:9];
     NSArray *items = @[
+        self.cheatsBtn,
+        self.gfxBtn,
         self.orbitBtn,
         [self makeHudBtn:@"🧱" tag:1], [self makeHudBtn:@"↻" tag:2], [self makeHudBtn:@"⏸" tag:3],
         [self makeHudBtn:@"1x" tag:4], [self makeHudBtn:@"2x" tag:5], [self makeHudBtn:@"3x" tag:6],
@@ -252,21 +411,24 @@ static void start_game_once(void) {
     self.toolbar.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.toolbar];
 
-    self.cheatsBtn = [self makeCheatsBtnWithTag:10];
-    [self.view addSubview:self.cheatsBtn];
-
     [NSLayoutConstraint activateConstraints:@[
         [self.toolbar.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
         [self.toolbar.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-12],
-        [self.cheatsBtn.topAnchor constraintEqualToAnchor:self.toolbar.bottomAnchor constant:12],
-        [self.cheatsBtn.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-12],
     ]];
+
+    self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLinkTick:)];
+    [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    [self applyDisplayLinkFrameRate:self.currentTargetFps];
+}
+
+- (void)dealloc {
+    [self.displayLink invalidate];
+    self.displayLink = nil;
 }
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     [self.view bringSubviewToFront:self.toolbar];
-    [self.view bringSubviewToFront:self.cheatsBtn];
 }
 
 - (void)onHudBtn:(UIButton *)sender {
@@ -293,19 +455,25 @@ static void start_game_once(void) {
             ilog("[hud] cameraOrbitMode=%d", v.cameraOrbitMode);
             break;
         case 10:
-            pulse_cheat_console();
-            if (![v isFirstResponder]) {
-                [v becomeFirstResponder];
+            self.cheatConsoleOpen = !self.cheatConsoleOpen;
+            if (self.cheatConsoleOpen) {
+                pulse_cheat_console();
+                if (![v isFirstResponder]) {
+                    [v becomeFirstResponder];
+                } else {
+                    [v reloadInputViews];
+                }
             } else {
-                [v reloadInputViews];
+                pulse_key(0x1B); /* Esc closes single-line or expanded cheat console cleanly */
+                if ([v isFirstResponder]) {
+                    [v resignFirstResponder];
+                }
             }
-            ilog("[hud] cheats console triggered");
+            [self updateCheatsBtnAppearance];
+            ilog("[hud] cheats console open=%d", self.cheatConsoleOpen);
             break;
     }
 }
-
-
-
 
 @end
 
@@ -320,8 +488,20 @@ static void start_game_once(void) {
     [self.window makeKeyAndVisible];
     start_game_once();
 }
-- (void)sceneWillResignActive:(UIScene *)s { (void)s; atomic_fetch_add(&g_audio_pause_state, 1); }
-- (void)sceneDidBecomeActive:(UIScene *)s { (void)s; atomic_fetch_add(&g_audio_pause_state, 1); }
+- (void)sceneWillResignActive:(UIScene *)s {
+    (void)s;
+    atomic_fetch_add(&g_audio_pause_state, 1);
+    if ([self.window.rootViewController isKindOfClass:[Sims2ViewController class]]) {
+        [(Sims2ViewController *)self.window.rootViewController setDisplayLinkPaused:YES];
+    }
+}
+- (void)sceneDidBecomeActive:(UIScene *)s {
+    (void)s;
+    atomic_fetch_add(&g_audio_pause_state, 1);
+    if ([self.window.rootViewController isKindOfClass:[Sims2ViewController class]]) {
+        [(Sims2ViewController *)self.window.rootViewController setDisplayLinkPaused:NO];
+    }
+}
 @end
 
 @interface Sims2AppDelegate : UIResponder <UIApplicationDelegate>

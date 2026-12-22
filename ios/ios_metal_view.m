@@ -7,6 +7,24 @@ static BOOL is_holding_object(void) {
     return is_buy_or_build_mode() && s2_touch_tool() == 2;
 }
 
+static BOOL is_world_camera_context(void) {
+    unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
+    return ctx == S2_TOUCH_TOWN || ctx == S2_TOUCH_LIVE || ctx == S2_TOUCH_BUY || ctx == S2_TOUCH_BUILD;
+}
+
+static BOOL is_pan1_allowed_state(void) {
+    unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
+    if (ctx == S2_TOUCH_TOWN) return YES;
+    if (ctx == S2_TOUCH_LIVE || ctx == S2_TOUCH_BUY || ctx == S2_TOUCH_BUILD) {
+        int tool = s2_touch_tool();
+        /* Allow 1-finger camera pan only with navigation/empty-hand (1) or default (0).
+         * Preserve native drag for held objects (2), walls/floors/pools/roofs (3),
+         * terrain brushes (4), sledgehammer/bulldoze (5), eyedropper/design (6), lot/inventory (7/8). */
+        return (tool == 1 || tool == 0);
+    }
+    return NO;
+}
+
 static void unfreeze_held_object(void) {
     uint64_t tok = s2_touch_tool_token();
     if ((uint32_t)tok == 2) {
@@ -88,10 +106,19 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
 }
 
-@interface Sims2MetalView : UIView <UIKeyInput>
+@interface Sims2MetalView : UIView <UIKeyInput, UIGestureRecognizerDelegate>
+@property (nonatomic, assign) double renderScaleMultiplier;
 @property (nonatomic, assign) BOOL multiTouchActive;
+@property (nonatomic, assign) BOOL pan1Engaged;
+@property (nonatomic, assign) BOOL pan1PickDone;
+@property (nonatomic, assign) int pan1PickResult;
+@property (nonatomic, assign) CGPoint pan1LastNorm;
+@property (nonatomic, strong) dispatch_queue_t pickQueue;
 @property (nonatomic, assign) BOOL pan2Engaged;
 @property (nonatomic, assign) BOOL pinch2Engaged;
+@property (nonatomic, assign) BOOL rot2Engaged;
+@property (nonatomic, assign) BOOL rot2Used;
+@property (nonatomic, assign) BOOL suppressTap2;
 @property (nonatomic, assign) BOOL orbit3Locked;
 @property (nonatomic, assign) BOOL draggingLeft;
 @property (nonatomic, assign) BOOL cameraOrbitMode;
@@ -111,6 +138,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @property (nonatomic, assign) CGFloat initialPinchDist;
 @property (nonatomic, assign) CGFloat lastPinchDist;
 @property (nonatomic, strong) NSMutableDictionary<NSValue *, NSValue *> *touchPrevPts;
+- (void)applyRenderScaleMultiplier:(double)scale;
 @end
 
 @implementation Sims2MetalView
@@ -131,12 +159,14 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 - (UITextSmartQuotesType)smartQuotesType { return UITextSmartQuotesTypeNo; }
 - (UITextSmartDashesType)smartDashesType { return UITextSmartDashesTypeNo; }
 - (UITextSmartInsertDeleteType)smartInsertDeleteType { return UITextSmartInsertDeleteTypeNo; }
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b { (void)a; (void)b; return YES; }
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.multipleTouchEnabled = YES;
-        self.contentScaleFactor = [UIScreen mainScreen].nativeScale;
+        self.renderScaleMultiplier = load_saved_res_scale();
         self.touchPrevPts = [NSMutableDictionary dictionary];
+        self.pickQueue = dispatch_queue_create("com.sims2.ios.touchpick", DISPATCH_QUEUE_SERIAL);
         if (@available(iOS 13.4, *)) {
             UIHoverGestureRecognizer *hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(onPointerHover:)];
             [self addGestureRecognizer:hover];
@@ -145,6 +175,13 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             scroll.allowedScrollTypesMask = UIScrollTypeMaskAll;
             [self addGestureRecognizer:scroll];
         }
+        UIRotationGestureRecognizer *rot = [[UIRotationGestureRecognizer alloc] initWithTarget:self action:@selector(onCameraRotate:)];
+        rot.cancelsTouchesInView = NO;
+        rot.delaysTouchesBegan = NO;
+        rot.delaysTouchesEnded = NO;
+        rot.delegate = self;
+        [self addGestureRecognizer:rot];
+
         CAMetalLayer *ml = (CAMetalLayer *)self.layer;
         ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
         ml.framebufferOnly = YES;
@@ -157,13 +194,43 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     return self;
 }
 - (void)layoutSubviews { [super layoutSubviews]; [self updateDrawableSize]; }
+- (void)applyRenderScaleMultiplier:(double)scale {
+    self.renderScaleMultiplier = scale;
+    [self updateDrawableSize];
+}
 - (void)updateDrawableSize {
-    CGFloat s = self.contentScaleFactor;
-    int w = MAX(640, (int)(self.bounds.size.width * s)), h = MAX(480, (int)(self.bounds.size.height * s));
-    ((CAMetalLayer *)self.layer).drawableSize = CGSizeMake(w, h);
+    CGFloat nativeScale = [UIScreen mainScreen].nativeScale;
+    if (nativeScale <= 0.0) nativeScale = 2.0;
+    int nw = MAX(640, (int)lround(self.bounds.size.width * nativeScale));
+    int nh = MAX(480, (int)lround(self.bounds.size.height * nativeScale));
+    nw &= ~1;
+    nh &= ~1;
+
+    int pct = res_scale_to_pct(self.renderScaleMultiplier);
+    CGFloat targetScale = (self.renderScaleMultiplier > 0.0)
+        ? MIN((CGFloat)self.renderScaleMultiplier, nativeScale)
+        : nativeScale;
+
+    int dw = MAX(640, (int)lround((double)nw * pct / 100.0));
+    int dh = MAX(480, (int)lround((double)nh * pct / 100.0));
+    dw &= ~1;
+    dh &= ~1;
+
+    self.contentScaleFactor = targetScale;
+    CAMetalLayer *ml = (CAMetalLayer *)self.layer;
+    ml.contentsScale = targetScale;
+    ml.drawableSize = CGSizeMake(dw, dh);
+
     pthread_mutex_lock(&g_win_lock);
-    if (w != g_win_w || h != g_win_h) { g_win_w = w; g_win_h = h; g_window_serial++; }
+    g_native_w = nw;
+    g_native_h = nh;
+    if (dw != g_win_w || dh != g_win_h) {
+        g_win_w = dw;
+        g_win_h = dh;
+        g_window_serial++;
+    }
     pthread_mutex_unlock(&g_win_lock);
+    s2_ios_set_render_scale(pct);
 }
 - (CGPoint)normPoint:(CGPoint)pt {
     CGSize b = self.bounds.size;
@@ -175,7 +242,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 }
 - (void)mapPoint:(CGPoint)pt toX:(int *)gx y:(int *)gy {
     int sw = 0, sh = 0; void_input_screen_size(&sw, &sh);
-    if (sw <= 0) sw = g_win_w; if (sh <= 0) sh = g_win_h;
+    if (sw <= 0) sw = g_native_w; if (sh <= 0) sh = g_native_h;
     CGSize b = self.bounds.size;
     *gx = b.width > 0 ? (int)((pt.x / b.width) * sw) : 0;
     *gy = b.height > 0 ? (int)((pt.y / b.height) * sh) : 0;
@@ -188,13 +255,70 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     void_input_mouse_move(-1, 0);
 }
 - (void)endAllCameraGestures {
-    if (self.pan2Engaged || self.orbit3Locked || self.pinch2Engaged) {
+    if (self.pan1Engaged || self.pan2Engaged || self.orbit3Locked || self.pinch2Engaged || self.rot2Engaged) {
         s2_touch_camera_contact(0);
     }
+    self.pan1Engaged = NO;
+    self.pan1PickDone = NO;
+    self.pan1PickResult = 0;
     self.pan2Engaged = NO;
     self.pinch2Engaged = NO;
+    self.rot2Engaged = NO;
+    self.rot2Used = NO;
+    self.suppressTap2 = NO;
     self.orbit3Locked = NO;
     [self.touchPrevPts removeAllObjects];
+}
+- (void)onCameraRotate:(UIRotationGestureRecognizer *)gr {
+    if (self.buyAnchorTouch || self.orbit3Locked || self.cameraOrbitMode || !is_world_camera_context()) {
+        if (self.rot2Engaged) {
+            self.rot2Engaged = NO;
+            if (!self.pan1Engaged && !self.pan2Engaged && !self.pinch2Engaged && !self.orbit3Locked) {
+                s2_touch_camera_contact(0);
+            }
+        }
+        gr.rotation = 0.0;
+        return;
+    }
+    if (gr.state == UIGestureRecognizerStateBegan) {
+        self.rot2Engaged = NO;
+        return;
+    }
+    if (gr.state == UIGestureRecognizerStateChanged) {
+        if (!self.rot2Engaged) {
+            if (fabs(gr.rotation) < 0.08) return;
+            self.rot2Engaged = YES;
+            self.rot2Used = YES;
+            self.multiTouchActive = YES;
+            self.pan1Engaged = NO;
+            if (self.draggingLeft) {
+                void_input_mouse_button(0, 0);
+                self.draggingLeft = NO;
+            }
+            s2_touch_camera_contact(1);
+            gr.rotation = 0.0;
+            ilog("[rot2] 2-finger camera rotation engaged");
+            return;
+        }
+        CGFloat delta = gr.rotation;
+        if (fabs(delta) >= 0.002) {
+            if (s2_touch_camera(0.0f, 0.0f, (float)delta, 0.0f, 0.0f)) {
+                gr.rotation = 0.0;
+            }
+        }
+        return;
+    }
+    if (gr.state == UIGestureRecognizerStateEnded ||
+        gr.state == UIGestureRecognizerStateCancelled ||
+        gr.state == UIGestureRecognizerStateFailed) {
+        if (self.rot2Engaged) {
+            self.rot2Engaged = NO;
+            if (!self.pan1Engaged && !self.pan2Engaged && !self.pinch2Engaged && !self.orbit3Locked) {
+                s2_touch_camera_contact(0);
+            }
+            ilog("[rot2] 2-finger camera rotation ended");
+        }
+    }
 }
 - (void)onPointerHover:(UIHoverGestureRecognizer *)gr API_AVAILABLE(ios(13.4)) {
     if (gr.state == UIGestureRecognizerStateBegan || gr.state == UIGestureRecognizerStateChanged) {
@@ -272,8 +396,10 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     if (all.count >= 3) {
         self.multiTouchActive = YES;
+        self.pan1Engaged = NO;
         self.pan2Engaged = NO;
         self.pinch2Engaged = NO;
+        self.rot2Engaged = NO;
         if (self.draggingLeft) { void_input_mouse_button(0, 0); self.draggingLeft = NO; }
         if (!self.orbit3Locked) {
             self.orbit3Locked = YES;
@@ -293,13 +419,18 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             pulse_key(0xBE); /* '.' rotates furniture 90 deg clockwise */
             return;
         }
-        /* Both fingers landed together: fall through to normal 2-finger camera pan/zoom */
+        /* Both fingers landed together: fall through to normal 2-finger camera pan/zoom/rotate */
         self.buyAnchorTouch = nil;
     }
     if (all.count == 2) {
+        BOOL wasPan1 = self.pan1Engaged;
+        self.pan1Engaged = NO;
         self.multiTouchActive = YES;
         self.pan2Engaged = NO;
         self.pinch2Engaged = NO;
+        self.rot2Engaged = NO;
+        self.rot2Used = NO;
+        self.suppressTap2 = wasPan1;
         self.twoFingerStartNs = void_monotonic_ns();
         if (self.draggingLeft) { void_input_mouse_button(0, 0); self.draggingLeft = NO; }
         CGPoint p0 = [all[0] locationInView:self], p1 = [all[1] locationInView:self];
@@ -319,6 +450,9 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     self.multiTouchActive = NO;
     self.draggingLeft = NO;
+    self.pan1Engaged = NO;
+    self.pan1PickDone = NO;
+    self.pan1PickResult = 0;
     self.startPt = pt;
     if (is_holding_object()) {
         unfreeze_held_object();
@@ -332,8 +466,22 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     [self moveCursorTo:pt];
     self.buyAnchorTouch = nil;
     uint32_t seq = self.touchSeq;
+    if (is_pan1_allowed_state()) {
+        int gx = 0, gy = 0;
+        [self mapPoint:pt toX:&gx y:&gy];
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(self.pickQueue, ^{
+            int kind = s2_touch_pick(gx, gy);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                Sims2MetalView *strongSelf = weakSelf;
+                if (!strongSelf || strongSelf.touchSeq != seq) return;
+                strongSelf.pan1PickResult = kind;
+                strongSelf.pan1PickDone = YES;
+            });
+        });
+    }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        if (self.touchSeq == seq && !self.multiTouchActive && !self.draggingLeft) {
+        if (self.touchSeq == seq && !self.multiTouchActive && !self.draggingLeft && !self.pan1Engaged && !self.rot2Engaged) {
             void_input_mouse_button(0, 1);
             self.draggingLeft = YES;
         }
@@ -404,7 +552,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
                     self.lastPinchDist = dist;
                     s2_touch_camera_contact(1);
                     ilog("[pinch2] zoom engaged");
-                } else if (moveDelta > 20.0) {
+                } else if (!self.rot2Engaged && moveDelta > 20.0) {
                     self.pan2Engaged = YES;
                     self.pan2LastNorm = [self normPoint:c];
                     s2_touch_camera_contact(1);
@@ -456,6 +604,35 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         [self moveCursorTo:pt];
         return;
     }
+    if (self.pan1Engaged) {
+        CGPoint curNorm = [self normPoint:pt];
+        float dx = (float)(curNorm.x - self.pan1LastNorm.x);
+        float dy = (float)(curNorm.y - self.pan1LastNorm.y);
+        if (fabsf(dx) > 0.0012f || fabsf(dy) > 0.0012f) {
+            if (s2_touch_camera(dx, dy, 0.0f, 0.0f, 0.0f)) {
+                self.pan1LastNorm = curNorm;
+            }
+        }
+        return;
+    }
+    CGFloat moved1 = hypot(pt.x - self.startPt.x, pt.y - self.startPt.y);
+    if (moved1 >= 14.0 && !is_holding_object() && is_pan1_allowed_state() && self.pan1PickDone) {
+        BOOL pickAllowsWorldPan =
+            ((self.pan1PickResult & 3) == 2) ||
+            ((self.pan1PickResult & 8192) != 0) ||
+            (self.pan1PickResult == 0 && self.startPt.y < self.bounds.size.height * 0.72);
+        if (pickAllowsWorldPan) {
+            if (self.draggingLeft) {
+                void_input_mouse_button(0, 0);
+                self.draggingLeft = NO;
+            }
+            self.pan1Engaged = YES;
+            self.pan1LastNorm = [self normPoint:pt];
+            s2_touch_camera_contact(1);
+            ilog("[pan1] 1-finger camera pan engaged (pick=%d)", self.pan1PickResult);
+            return;
+        }
+    }
     [self moveCursorTo:pt];
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
@@ -500,7 +677,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         if (self.orbit3Locked && (e.allTouches.count - ts.count) >= 2) return;
         if (e.allTouches.count <= ts.count) {
             uint64_t elapsedMs = (void_monotonic_ns() - self.twoFingerStartNs) / 1000000ull;
-            if (!self.pan2Engaged && !self.pinch2Engaged && !self.orbit3Locked && elapsedMs < 300) {
+            if (!self.pan2Engaged && !self.pinch2Engaged && !self.rot2Used && !self.suppressTap2 && !self.orbit3Locked && elapsedMs < 300) {
                 [self moveCursorTo:self.pan2StartCenter];
                 void_input_mouse_button(1, 1);
                 ilog("[tap2] right click (%d ms)", (int)elapsedMs);
@@ -514,6 +691,13 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         }
         return;
     }
+    if (self.pan1Engaged) {
+        [self endAllCameraGestures];
+        ilog("[pan1] 1-finger camera pan ended");
+        return;
+    }
+    self.pan1PickDone = NO;
+    self.pan1PickResult = 0;
     UITouch *t = [ts anyObject];
     CGPoint pt = t ? [t locationInView:self] : self.startPt;
     [self moveCursorTo:pt];
