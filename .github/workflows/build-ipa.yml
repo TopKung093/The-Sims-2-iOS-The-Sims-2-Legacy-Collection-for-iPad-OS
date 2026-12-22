@@ -91,11 +91,36 @@ jobs:
             echo "::error::Missing SIMS2_EXE_URL and/or IJL15_DLL_URL repository secrets. See BUILD.md for the required original/Sims2EP9.exe and original/ijl15.dll inputs."
             exit 1
           fi
+          download_binary() {
+            local url="$1"
+            local out="$2"
+            if [[ "$url" == *"drive.google.com"* ]]; then
+              python3 -c "import gdown" 2>/dev/null || python3 -m pip install --quiet gdown
+              python3 - "$url" "$out" <<'PY'
+          import sys, gdown
+          url, out = sys.argv[1], sys.argv[2]
+          try:
+              res = gdown.download(url=url, output=out, quiet=True, fuzzy=True)
+              if not res:
+                  sys.stderr.write(f"gdown returned no file for {out}\n")
+                  sys.exit(1)
+          except Exception as exc:
+              sys.stderr.write(f"Failed to download {out} from Google Drive ({type(exc).__name__}). Ensure sharing is set to Anyone with the link.\n")
+              sys.exit(1)
+          PY
+            else
+              curl -fsSL "$url" -o "$out"
+            fi
+            test -s "$out"
+            if ! python3 -c 'import sys; d=open(sys.argv[1],"rb").read(2); sys.exit(0 if d==b"MZ" else 1)' "$out"; then
+              echo "::error::Downloaded $out is not a valid Windows PE (MZ) binary. If using Google Drive, ensure the file is shared as Anyone with the link (Viewer)."
+              exit 1
+            fi
+            shasum -a 256 "$out"
+          }
           mkdir -p original
-          curl -fsSL "$SIMS2_EXE_URL" -o original/Sims2EP9.exe
-          curl -fsSL "$IJL15_DLL_URL" -o original/ijl15.dll
-          test -s original/Sims2EP9.exe
-          test -s original/ijl15.dll
+          download_binary "$SIMS2_EXE_URL" original/Sims2EP9.exe
+          download_binary "$IJL15_DLL_URL" original/ijl15.dll
 
       - name: Configure port.json
         run: cp port.example.json port.json
