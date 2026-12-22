@@ -38,6 +38,8 @@ def main():
         "LSRequiresIPhoneOS": True,
         "MinimumOSVersion": "15.0",
         "UIDeviceFamily": list([1, 2]),
+        "UILaunchScreen": {},
+        "UISupportedInterfaceOrientations": ["UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"],
         "UISupportedInterfaceOrientations~ipad": ["UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"],
         "UIRequiresFullScreen": True,
         "UIStatusBarHidden": True,

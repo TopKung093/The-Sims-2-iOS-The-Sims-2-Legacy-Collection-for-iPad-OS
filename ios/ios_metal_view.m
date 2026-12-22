@@ -32,11 +32,15 @@ static void unfreeze_held_object(void) {
     }
 }
 
-static void pulse_key(uint32_t vk) {
+static void pulse_key_ms(uint32_t vk, int64_t holdMs) {
     void_input_key(vk, 1);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, holdMs * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         void_input_key(vk, 0);
     });
+}
+
+static void pulse_key(uint32_t vk) {
+    pulse_key_ms(vk, 40);
 }
 
 static void pulse_cheat_console(void) {
@@ -108,18 +112,25 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 
 @interface Sims2MetalView : UIView <UIKeyInput, UIGestureRecognizerDelegate>
 @property (nonatomic, assign) double renderScaleMultiplier;
+@property (nonatomic, assign) BOOL cheatReturnPressed;
 @property (nonatomic, assign) BOOL multiTouchActive;
 @property (nonatomic, assign) BOOL pan1Engaged;
 @property (nonatomic, assign) BOOL pan1PickDone;
 @property (nonatomic, assign) int pan1PickResult;
 @property (nonatomic, assign) CGPoint pan1LastNorm;
+@property (nonatomic, assign) BOOL catalogThumbPending;
+@property (nonatomic, assign) BOOL catalogHoverActive;
+@property (nonatomic, assign) CGPoint lastTouchPt;
 @property (nonatomic, strong) dispatch_queue_t pickQueue;
 @property (nonatomic, assign) BOOL pan2Engaged;
 @property (nonatomic, assign) BOOL pinch2Engaged;
 @property (nonatomic, assign) BOOL rot2Engaged;
 @property (nonatomic, assign) BOOL rot2Used;
+@property (nonatomic, assign) BOOL tilt2Engaged;
+@property (nonatomic, assign) BOOL tilt2Used;
+@property (nonatomic, assign) CGFloat tilt2LastY;
+@property (nonatomic, assign) CGFloat tilt2AccumY;
 @property (nonatomic, assign) BOOL suppressTap2;
-@property (nonatomic, assign) BOOL orbit3Locked;
 @property (nonatomic, assign) BOOL draggingLeft;
 @property (nonatomic, assign) BOOL cameraOrbitMode;
 @property (nonatomic, assign) BOOL pointerButtonDown;
@@ -137,7 +148,6 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @property (nonatomic, assign) CGPoint pan2LastNorm;
 @property (nonatomic, assign) CGFloat initialPinchDist;
 @property (nonatomic, assign) CGFloat lastPinchDist;
-@property (nonatomic, strong) NSMutableDictionary<NSValue *, NSValue *> *touchPrevPts;
 - (void)applyRenderScaleMultiplier:(double)scale;
 @end
 
@@ -148,8 +158,13 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 - (void)insertText:(NSString *)text {
     for (NSUInteger i = 0; i < text.length; ++i) {
         unichar ch = [text characterAtIndex:i];
-        if (ch == '\n' || ch == '\r') pulse_key(0x0D);
-        else { uint16_t u = (uint16_t)ch; void_input_text(&u, 1); }
+        if (ch == '\n' || ch == '\r') {
+            self.cheatReturnPressed = YES;
+            pulse_key(0x0D);
+        } else {
+            uint16_t u = (uint16_t)ch;
+            void_input_text(&u, 1);
+        }
     }
 }
 - (void)deleteBackward { pulse_key(0x08); }
@@ -165,7 +180,6 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     if ((self = [super initWithFrame:frame])) {
         self.multipleTouchEnabled = YES;
         self.renderScaleMultiplier = load_saved_res_scale();
-        self.touchPrevPts = [NSMutableDictionary dictionary];
         self.pickQueue = dispatch_queue_create("com.sims2.ios.touchpick", DISPATCH_QUEUE_SERIAL);
         if (@available(iOS 13.4, *)) {
             UIHoverGestureRecognizer *hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(onPointerHover:)];
@@ -221,9 +235,13 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     ml.contentsScale = targetScale;
     ml.drawableSize = CGSizeMake(dw, dh);
 
+    BOOL nativeChanged = NO;
     pthread_mutex_lock(&g_win_lock);
-    g_native_w = nw;
-    g_native_h = nh;
+    if (nw != g_native_w || nh != g_native_h) {
+        g_native_w = nw;
+        g_native_h = nh;
+        nativeChanged = YES;
+    }
     if (dw != g_win_w || dh != g_win_h) {
         g_win_w = dw;
         g_win_h = dh;
@@ -231,11 +249,27 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     pthread_mutex_unlock(&g_win_lock);
     s2_ios_set_render_scale(pct);
+    if (nativeChanged && void_android_game_started()) {
+        s2_ios_update_physical_size(nw, nh);
+    }
+}
+- (CGRect)fittedViewportRectForGameW:(int)sw h:(int)sh {
+    CGSize b = self.bounds.size;
+    if (b.width <= 0 || b.height <= 0 || sw <= 0 || sh <= 0) return self.bounds;
+    double scale = MIN(b.width / (double)sw, b.height / (double)sh);
+    double fw = (double)sw * scale;
+    double fh = (double)sh * scale;
+    if (fw + 2.0 >= b.width && fh + 2.0 >= b.height) {
+        return CGRectMake(0.0, 0.0, b.width, b.height);
+    }
+    return CGRectMake((b.width - fw) * 0.5, (b.height - fh) * 0.5, fw, fh);
 }
 - (CGPoint)normPoint:(CGPoint)pt {
-    CGSize b = self.bounds.size;
-    float nx = b.width > 0 ? (float)(pt.x / b.width) : 0.5f;
-    float ny = b.height > 0 ? (float)(pt.y / b.height) : 0.5f;
+    int sw = 0, sh = 0; void_input_screen_size(&sw, &sh);
+    if (sw <= 0) sw = g_native_w; if (sh <= 0) sh = g_native_h;
+    CGRect vp = [self fittedViewportRectForGameW:sw h:sh];
+    float nx = vp.size.width > 0 ? (float)((pt.x - vp.origin.x) / vp.size.width) : 0.5f;
+    float ny = vp.size.height > 0 ? (float)((pt.y - vp.origin.y) / vp.size.height) : 0.5f;
     if (nx < 0.0f) nx = 0.0f; if (nx > 1.0f) nx = 1.0f;
     if (ny < 0.0f) ny = 0.0f; if (ny > 1.0f) ny = 1.0f;
     return CGPointMake(nx, ny);
@@ -243,9 +277,17 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 - (void)mapPoint:(CGPoint)pt toX:(int *)gx y:(int *)gy {
     int sw = 0, sh = 0; void_input_screen_size(&sw, &sh);
     if (sw <= 0) sw = g_native_w; if (sh <= 0) sh = g_native_h;
-    CGSize b = self.bounds.size;
-    *gx = b.width > 0 ? (int)((pt.x / b.width) * sw) : 0;
-    *gy = b.height > 0 ? (int)((pt.y / b.height) * sh) : 0;
+    CGRect vp = [self fittedViewportRectForGameW:sw h:sh];
+    double fx = vp.size.width > 0 ? (pt.x - vp.origin.x) / vp.size.width : 0.0;
+    double fy = vp.size.height > 0 ? (pt.y - vp.origin.y) / vp.size.height : 0.0;
+    if (fx < 0.0) fx = 0.0; if (fx > 1.0) fx = 1.0;
+    if (fy < 0.0) fy = 0.0; if (fy > 1.0) fy = 1.0;
+    int x = (int)lround(fx * (double)(sw - 1));
+    int y = (int)lround(fy * (double)(sh - 1));
+    if (x < 0) x = 0; if (x >= sw) x = sw - 1;
+    if (y < 0) y = 0; if (y >= sh) y = sh - 1;
+    *gx = x;
+    *gy = y;
 }
 - (void)moveCursorTo:(CGPoint)pt {
     int x = 0, y = 0; [self mapPoint:pt toX:&x y:&y];
@@ -254,26 +296,36 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     void_input_mouse_move(1, 0);
     void_input_mouse_move(-1, 0);
 }
+- (void)endTilt2IfNeeded {
+    if (self.tilt2Engaged) {
+        void_input_mouse_button(2, 0); /* MiddleUp */
+        self.tilt2Engaged = NO;
+        self.tilt2AccumY = 0.0;
+        ilog("[tilt2] 2-finger middle-mouse vertical tilt ended");
+    }
+}
 - (void)endAllCameraGestures {
-    if (self.pan1Engaged || self.pan2Engaged || self.orbit3Locked || self.pinch2Engaged || self.rot2Engaged) {
+    [self endTilt2IfNeeded];
+    if (self.pan1Engaged || self.pan2Engaged || self.pinch2Engaged || self.rot2Engaged) {
         s2_touch_camera_contact(0);
     }
     self.pan1Engaged = NO;
     self.pan1PickDone = NO;
     self.pan1PickResult = 0;
+    self.catalogThumbPending = NO;
+    self.catalogHoverActive = NO;
     self.pan2Engaged = NO;
     self.pinch2Engaged = NO;
     self.rot2Engaged = NO;
     self.rot2Used = NO;
+    self.tilt2Used = NO;
     self.suppressTap2 = NO;
-    self.orbit3Locked = NO;
-    [self.touchPrevPts removeAllObjects];
 }
 - (void)onCameraRotate:(UIRotationGestureRecognizer *)gr {
-    if (self.buyAnchorTouch || self.orbit3Locked || self.cameraOrbitMode || !is_world_camera_context()) {
+    if (self.buyAnchorTouch || self.tilt2Engaged || self.cameraOrbitMode || !is_world_camera_context()) {
         if (self.rot2Engaged) {
             self.rot2Engaged = NO;
-            if (!self.pan1Engaged && !self.pan2Engaged && !self.pinch2Engaged && !self.orbit3Locked) {
+            if (!self.pan1Engaged && !self.pan2Engaged && !self.pinch2Engaged) {
                 s2_touch_camera_contact(0);
             }
         }
@@ -291,6 +343,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             self.rot2Used = YES;
             self.multiTouchActive = YES;
             self.pan1Engaged = NO;
+            self.catalogThumbPending = NO;
+            self.catalogHoverActive = NO;
             if (self.draggingLeft) {
                 void_input_mouse_button(0, 0);
                 self.draggingLeft = NO;
@@ -313,7 +367,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         gr.state == UIGestureRecognizerStateFailed) {
         if (self.rot2Engaged) {
             self.rot2Engaged = NO;
-            if (!self.pan1Engaged && !self.pan2Engaged && !self.pinch2Engaged && !self.orbit3Locked) {
+            if (!self.pan1Engaged && !self.pan2Engaged && !self.pinch2Engaged) {
                 s2_touch_camera_contact(0);
             }
             ilog("[rot2] 2-finger camera rotation ended");
@@ -342,6 +396,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             if (!pr.key) continue;
             uint32_t vk = hid_to_vk(pr.key.keyCode);
             if (vk) {
+                if (vk == 0x0D) self.cheatReturnPressed = YES;
                 void_input_key(vk, 1);
                 handled = YES;
             }
@@ -383,10 +438,6 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         }
     }
     NSArray<UITouch *> *all = e.allTouches.allObjects;
-    for (UITouch *item in all) {
-        self.touchPrevPts[[NSValue valueWithPointer:(__bridge const void *)item]] =
-            [NSValue valueWithCGPoint:[item locationInView:self]];
-    }
     if (self.buyAnchorTouch && all.count >= 3) {
         self.buyCancelled = YES;
         if (self.buyRotateLocked) { void_input_mouse_button(0, 0); self.buyRotateLocked = NO; }
@@ -395,20 +446,22 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         return;
     }
     if (all.count >= 3) {
+        /* 3-finger camera rotation gesture removed: cleanly release active drags/gestures without rotating. */
+        [self endTilt2IfNeeded];
+        if (self.pan1Engaged || self.pan2Engaged || self.pinch2Engaged || self.rot2Engaged) {
+            s2_touch_camera_contact(0);
+        }
         self.multiTouchActive = YES;
         self.pan1Engaged = NO;
         self.pan2Engaged = NO;
         self.pinch2Engaged = NO;
         self.rot2Engaged = NO;
+        self.catalogThumbPending = NO;
+        self.catalogHoverActive = NO;
+        self.suppressTap2 = YES;
         if (self.draggingLeft) { void_input_mouse_button(0, 0); self.draggingLeft = NO; }
-        if (!self.orbit3Locked) {
-            self.orbit3Locked = YES;
-            s2_touch_camera_contact(1);
-            ilog("[orbit3] 3-finger orbit started");
-        }
         return;
     }
-    if (self.orbit3Locked) return;
     if (all.count == 2 && self.buyAnchorTouch && !self.buyCancelled) {
         uint64_t heldMs = (void_monotonic_ns() - self.buyAnchorStartNs) / 1000000ull;
         CGPoint cur = [self.buyAnchorTouch locationInView:self];
@@ -419,23 +472,29 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             pulse_key(0xBE); /* '.' rotates furniture 90 deg clockwise */
             return;
         }
-        /* Both fingers landed together: fall through to normal 2-finger camera pan/zoom/rotate */
+        /* Both fingers landed together: fall through to normal 2-finger camera tilt/zoom/rotate */
         self.buyAnchorTouch = nil;
     }
     if (all.count == 2) {
-        BOOL wasPan1 = self.pan1Engaged;
+        BOOL wasPan1 = self.pan1Engaged || self.catalogHoverActive;
         self.pan1Engaged = NO;
+        self.catalogThumbPending = NO;
+        self.catalogHoverActive = NO;
         self.multiTouchActive = YES;
         self.pan2Engaged = NO;
         self.pinch2Engaged = NO;
         self.rot2Engaged = NO;
         self.rot2Used = NO;
+        [self endTilt2IfNeeded];
+        self.tilt2Used = NO;
         self.suppressTap2 = wasPan1;
         self.twoFingerStartNs = void_monotonic_ns();
         if (self.draggingLeft) { void_input_mouse_button(0, 0); self.draggingLeft = NO; }
         CGPoint p0 = [all[0] locationInView:self], p1 = [all[1] locationInView:self];
         self.pan2StartCenter = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
         self.pan2LastNorm = [self normPoint:self.pan2StartCenter];
+        self.tilt2LastY = self.pan2StartCenter.y;
+        self.tilt2AccumY = 0.0;
         self.initialPinchDist = hypot(p1.x - p0.x, p1.y - p0.y);
         self.lastPinchDist = self.initialPinchDist;
         ilog("[pan2] 2-finger start");
@@ -453,7 +512,10 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     self.pan1Engaged = NO;
     self.pan1PickDone = NO;
     self.pan1PickResult = 0;
+    self.catalogThumbPending = NO;
+    self.catalogHoverActive = NO;
     self.startPt = pt;
+    self.lastTouchPt = pt;
     if (is_holding_object()) {
         unfreeze_held_object();
         [self moveCursorTo:pt];
@@ -466,7 +528,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     [self moveCursorTo:pt];
     self.buyAnchorTouch = nil;
     uint32_t seq = self.touchSeq;
-    if (is_pan1_allowed_state()) {
+    BOOL buyBuild = is_buy_or_build_mode();
+    if (is_pan1_allowed_state() || buyBuild) {
         int gx = 0, gy = 0;
         [self mapPoint:pt toX:&gx y:&gy];
         __weak typeof(self) weakSelf = self;
@@ -477,11 +540,46 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
                 if (!strongSelf || strongSelf.touchSeq != seq) return;
                 strongSelf.pan1PickResult = kind;
                 strongSelf.pan1PickDone = YES;
+                if (is_buy_or_build_mode()) {
+                    BOOL isThumb = ((kind & 64) != 0) ||
+                        (((kind & 3) == 1) && !(kind & 8192) && !(kind & 4) &&
+                         strongSelf.startPt.y >= strongSelf.bounds.size.height * 0.62);
+                    if (isThumb) {
+                        strongSelf.catalogThumbPending = YES;
+                    }
+                }
             });
         });
     }
+    if (buyBuild) {
+        /* Hold (~0.35s) on a Buy/Build catalog thumbnail -> pure hover + item details without clicking. */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (self.touchSeq != seq || self.multiTouchActive || self.pan1Engaged || self.draggingLeft || self.buyAnchorTouch) return;
+            if (hypot(self.lastTouchPt.x - self.startPt.x, self.lastTouchPt.y - self.startPt.y) >= 16.0) return;
+            BOOL isCatalogUi = ((self.pan1PickResult & 64) != 0) ||
+                (self.pan1PickDone && (self.pan1PickResult & 3) == 1 && !(self.pan1PickResult & 8192) && !(self.pan1PickResult & 4) &&
+                 self.startPt.y >= self.bounds.size.height * 0.62);
+            if (!isCatalogUi) return;
+            self.catalogHoverActive = YES;
+            [self moveCursorTo:self.lastTouchPt];
+            int cgx = 0, cgy = 0, csw = 0, csh = 0;
+            [self mapPoint:self.lastTouchPt toX:&cgx y:&cgy];
+            void_input_screen_size(&csw, &csh);
+            unsigned cctx = s2_touch_context();
+            unsigned cepoch = s2_touch_layout_epoch();
+            uint64_t csize = ((uint64_t)(uint32_t)csh << 32) | (uint32_t)csw;
+            dispatch_async(self.pickQueue, ^{
+                s2_touch_catalog_info(cgx, cgy, cctx, csize, cepoch);
+            });
+            ilog("[catalog] long-press hover details at %d,%d (pick=%d)", cgx, cgy, self.pan1PickResult);
+        });
+    }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        if (self.touchSeq == seq && !self.multiTouchActive && !self.draggingLeft && !self.pan1Engaged && !self.rot2Engaged) {
+        BOOL pendingBottomPick = buyBuild && !self.pan1PickDone &&
+            (self.startPt.y >= self.bounds.size.height * 0.62);
+        if (self.touchSeq == seq && !self.multiTouchActive && !self.draggingLeft && !self.pan1Engaged &&
+            !self.rot2Engaged && !self.tilt2Engaged && !self.catalogThumbPending && !self.catalogHoverActive &&
+            !pendingBottomPick) {
             void_input_mouse_button(0, 1);
             self.draggingLeft = YES;
         }
@@ -513,50 +611,57 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         }
         return;
     }
-    if (self.orbit3Locked) {
-        CGFloat bestMove = 0.0, bestDx = 0.0, bestDy = 0.0;
-        for (UITouch *item in all) {
-            NSValue *key = [NSValue valueWithPointer:(__bridge const void *)item];
-            CGPoint cur = [item locationInView:self];
-            NSValue *prevVal = self.touchPrevPts[key];
-            if (prevVal) {
-                CGPoint prev = [prevVal CGPointValue];
-                CGFloat dx = cur.x - prev.x, dy = cur.y - prev.y, d = hypot(dx, dy);
-                if (d > bestMove) { bestMove = d; bestDx = dx; bestDy = dy; }
-            }
-            self.touchPrevPts[key] = [NSValue valueWithCGPoint:cur];
-        }
-        CGSize b = self.bounds.size;
-        float radians = 0.0f, pitch = 0.0f;
-        if (fabs(bestDx) > fabs(bestDy) * 1.35 && b.width > 0) {
-            radians = (float)(bestDx / b.width) * 4.5f;
-        } else if (fabs(bestDy) > fabs(bestDx) * 1.35 && b.height > 0) {
-            pitch = (float)(-bestDy / b.height) * 2.2f;
-        }
-        if (radians != 0.0f || pitch != 0.0f) {
-            s2_touch_camera(0.0f, 0.0f, radians, 0.0f, pitch);
-        }
+    if (all.count >= 3) {
         return;
     }
     if (all.count == 2 || self.multiTouchActive) {
-        if (all.count >= 2) {
+        if (all.count == 2) {
             CGPoint p0 = [all[0] locationInView:self], p1 = [all[1] locationInView:self];
             CGFloat dist = hypot(p1.x - p0.x, p1.y - p0.y);
             CGPoint c = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
             CGFloat distDelta = dist - self.initialPinchDist;
-            CGFloat moveDelta = hypot(c.x - self.pan2StartCenter.x, c.y - self.pan2StartCenter.y);
+            CGFloat vx = c.x - self.pan2StartCenter.x;
+            CGFloat vy = c.y - self.pan2StartCenter.y;
+            CGFloat moveDelta = hypot(vx, vy);
 
-            if (!self.pan2Engaged && !self.pinch2Engaged) {
+            if (!self.pan2Engaged && !self.pinch2Engaged && !self.tilt2Engaged) {
                 if (fabs(distDelta) > 26.0 && fabs(distDelta) > moveDelta * 1.2) {
                     self.pinch2Engaged = YES;
                     self.lastPinchDist = dist;
                     s2_touch_camera_contact(1);
                     ilog("[pinch2] zoom engaged");
-                } else if (!self.rot2Engaged && moveDelta > 20.0) {
+                } else if (!self.rot2Engaged && is_world_camera_context() &&
+                           fabs(vy) > 16.0 && fabs(vy) > fabs(vx) * 1.15 && fabs(distDelta) < 26.0) {
+                    /* Emulate Middle-Mouse-Button vertical drag from screen center for smooth pitch/tilt. */
+                    int sw = 0, sh = 0; void_input_screen_size(&sw, &sh);
+                    if (sw <= 0) sw = g_native_w; if (sh <= 0) sh = g_native_h;
+                    void_input_set_cursor(sw / 2, sh / 2);
+                    void_input_mouse_warp(sw / 2, sh / 2);
+                    void_input_mouse_button(2, 1); /* MiddleDown */
+                    self.tilt2Engaged = YES;
+                    self.tilt2Used = YES;
+                    self.tilt2LastY = c.y;
+                    self.tilt2AccumY = 0.0;
+                    ilog("[tilt2] 2-finger middle-mouse vertical tilt engaged");
+                } else if (!self.rot2Engaged && fabs(vx) > 22.0 && fabs(vx) > fabs(vy) * 1.3) {
                     self.pan2Engaged = YES;
                     self.pan2LastNorm = [self normPoint:c];
                     s2_touch_camera_contact(1);
                     ilog("[pan2] native 1:1 pan engaged");
+                }
+                return;
+            }
+            if (self.tilt2Engaged) {
+                CGFloat dyPt = c.y - self.tilt2LastY;
+                self.tilt2LastY = c.y;
+                int sw = 0, sh = 0; void_input_screen_size(&sw, &sh);
+                if (sh <= 0) sh = g_native_h;
+                CGFloat scaleY = self.bounds.size.height > 0 ? ((CGFloat)sh / self.bounds.size.height) : 1.0;
+                self.tilt2AccumY += dyPt * scaleY * 0.85;
+                int stepY = (int)trunc(self.tilt2AccumY);
+                if (stepY != 0) {
+                    self.tilt2AccumY -= (CGFloat)stepY;
+                    void_input_mouse_move(0, stepY); /* Pure vertical MMB drag */
                 }
                 return;
             }
@@ -583,6 +688,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     UITouch *t = [ts anyObject]; if (!t) return;
     CGPoint pt = [t locationInView:self];
+    self.lastTouchPt = pt;
     if (self.cameraOrbitMode) {
         CGSize b = self.bounds.size;
         CGFloat rawDx = pt.x - self.lastOrbitPt.x, rawDy = pt.y - self.lastOrbitPt.y;
@@ -590,6 +696,11 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         float radians = (fabs(rawDx) > fabs(rawDy) * 1.3 && b.width > 0) ? (float)(rawDx / b.width) * 4.5f : 0.0f;
         float pitch = (fabs(rawDy) > fabs(rawDx) * 1.3 && b.height > 0) ? (float)(-rawDy / b.height) * 2.2f : 0.0f;
         if (radians != 0.0f || pitch != 0.0f) s2_touch_camera(0.0f, 0.0f, radians, 0.0f, pitch);
+        return;
+    }
+    if (self.catalogHoverActive) {
+        /* Pure hover over catalog items without clicking or panning. */
+        [self moveCursorTo:pt];
         return;
     }
     if (self.draggingLeft && is_holding_object() && hypot(pt.x - self.startPt.x, pt.y - self.startPt.y) >= 10.0) {
@@ -616,7 +727,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         return;
     }
     CGFloat moved1 = hypot(pt.x - self.startPt.x, pt.y - self.startPt.y);
-    if (moved1 >= 14.0 && !is_holding_object() && is_pan1_allowed_state() && self.pan1PickDone) {
+    if (moved1 >= 14.0 && !is_holding_object() && !self.catalogThumbPending && is_pan1_allowed_state() && self.pan1PickDone) {
         BOOL pickAllowsWorldPan =
             ((self.pan1PickResult & 3) == 2) ||
             ((self.pan1PickResult & 8192) != 0) ||
@@ -674,10 +785,13 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     if (self.cameraOrbitMode) { s2_touch_camera_contact(0); return; }
     if (self.multiTouchActive) {
-        if (self.orbit3Locked && (e.allTouches.count - ts.count) >= 2) return;
-        if (e.allTouches.count <= ts.count) {
+        NSUInteger remaining = e.allTouches.count > ts.count ? (e.allTouches.count - ts.count) : 0;
+        if (remaining < 2) {
+            [self endTilt2IfNeeded];
+        }
+        if (remaining == 0) {
             uint64_t elapsedMs = (void_monotonic_ns() - self.twoFingerStartNs) / 1000000ull;
-            if (!self.pan2Engaged && !self.pinch2Engaged && !self.rot2Used && !self.suppressTap2 && !self.orbit3Locked && elapsedMs < 300) {
+            if (!self.pan2Engaged && !self.pinch2Engaged && !self.rot2Used && !self.tilt2Used && !self.suppressTap2 && elapsedMs < 300) {
                 [self moveCursorTo:self.pan2StartCenter];
                 void_input_mouse_button(1, 1);
                 ilog("[tap2] right click (%d ms)", (int)elapsedMs);
@@ -691,11 +805,22 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         }
         return;
     }
+    if (self.catalogHoverActive) {
+        UITouch *ht = [ts anyObject];
+        if (ht) [self moveCursorTo:[ht locationInView:self]];
+        self.catalogHoverActive = NO;
+        self.catalogThumbPending = NO;
+        self.pan1PickDone = NO;
+        self.pan1PickResult = 0;
+        ilog("[catalog] hover finger lifted without click");
+        return;
+    }
     if (self.pan1Engaged) {
         [self endAllCameraGestures];
         ilog("[pan1] 1-finger camera pan ended");
         return;
     }
+    self.catalogThumbPending = NO;
     self.pan1PickDone = NO;
     self.pan1PickResult = 0;
     UITouch *t = [ts anyObject];

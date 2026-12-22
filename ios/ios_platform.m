@@ -19,6 +19,8 @@ void void_process_exit(uint32_t code, int run_detach);
 void s2r_set_cache_dir(const char *p);
 void s2_ios_set_fps_limit(int fps);
 void s2_ios_set_render_scale(int pct);
+void s2_ios_set_aspect_mode(int mode);
+void s2_ios_update_physical_size(int w, int h);
 extern const char *void_command_line;
 
 static CAMetalLayer *g_metal_layer = nil;
@@ -35,6 +37,7 @@ static FILE *g_input_log = NULL;
 
 static NSString * const kSims2PrefResScale = @"s2_ios_res_scale_v1";
 static NSString * const kSims2PrefTargetFps = @"s2_ios_target_fps_v1";
+static NSString * const kSims2PrefAspectMode = @"s2_ios_aspect_mode_v1"; /* 0=Full iPad, 1=4:3, 2=16:9 */
 
 static double load_saved_res_scale(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
@@ -51,6 +54,13 @@ static int load_saved_target_fps(void) {
     NSInteger v = [ud integerForKey:kSims2PrefTargetFps];
     if (v == 30 || v == 60 || v == 120) return (int)v;
     return 60;
+}
+
+static int load_saved_aspect_mode(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSInteger v = [ud integerForKey:kSims2PrefAspectMode];
+    if (v == 0 || v == 1 || v == 2) return (int)v;
+    return 0; /* Full iPad default */
 }
 
 static int res_scale_to_pct(double resScale) {
@@ -162,7 +172,7 @@ static void start_game_once(void) {
         NSString *gamePath = [baseSims stringByAppendingPathComponent:@"game"];
         NSString *dataPath = [baseSims stringByAppendingPathComponent:@"userdata"];
         NSString *extRuntime = [baseSims stringByAppendingPathComponent:@"runtime"];
-        NSString *shaderCache = [cacheBase stringByAppendingPathComponent:@"Sims2Shaders_v3"];
+        NSString *shaderCache = [cacheBase stringByAppendingPathComponent:@"Sims2Shaders_v4"];
         NSString *bundleRuntime = [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:@"runtime"];
         (void)bundleRuntime;
 
@@ -176,11 +186,14 @@ static void start_game_once(void) {
 
         int bootPct = res_scale_to_pct(load_saved_res_scale());
         int bootFps = load_saved_target_fps();
-        char pctBuf[16], fpsBuf[16];
+        int bootAspect = load_saved_aspect_mode();
+        char pctBuf[16], fpsBuf[16], aspBuf[16];
         snprintf(pctBuf, sizeof pctBuf, "%d", bootPct);
         snprintf(fpsBuf, sizeof fpsBuf, "%d", bootFps);
+        snprintf(aspBuf, sizeof aspBuf, "%d", bootAspect);
         setenv("S2_RENDER_SCALE", pctBuf, 1);
         setenv("S2_FPS_LIMIT", fpsBuf, 1);
+        setenv("S2_ASPECT_MODE", aspBuf, 1);
 
         NSString *bootLogPath = [baseSims stringByAppendingPathComponent:@"boot.log"];
         freopen(bootLogPath.UTF8String, "w", stderr);
@@ -232,16 +245,24 @@ static void start_game_once(void) {
 @property (nonatomic, strong) UIButton *cheatsBtn;
 @property (nonatomic, strong) UIButton *gfxBtn;
 @property (nonatomic, assign) BOOL cheatConsoleOpen;
+@property (nonatomic, assign) BOOL cheatObservedFocusedText;
+@property (nonatomic, assign) uint32_t cheatToggleSeq;
 @property (nonatomic, assign) double currentResScale;
 @property (nonatomic, assign) int currentTargetFps;
+@property (nonatomic, assign) int currentAspectMode;
 @property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic, assign) CGPoint lastPan;
 - (void)setDisplayLinkPaused:(BOOL)paused;
 @end
 
 @implementation Sims2ViewController
-- (void)loadView { self.view = [[Sims2MetalView alloc] initWithFrame:[UIScreen mainScreen].bounds]; }
+- (void)loadView {
+    Sims2MetalView *mv = [[Sims2MetalView alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    mv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.view = mv;
+}
 - (BOOL)prefersStatusBarHidden { return YES; }
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b { (void)a; (void)b; return YES; }
 
@@ -334,8 +355,37 @@ static void start_game_once(void) {
     ilog("[hud] target fps=%d", fps);
 }
 
+- (void)selectAspectMode:(int)mode {
+    self.currentAspectMode = mode;
+    [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:kSims2PrefAspectMode];
+    s2_ios_set_aspect_mode(mode);
+    self.gfxBtn.menu = [self buildGfxMenu];
+    ilog("[hud] aspect mode=%d", mode);
+}
+
 - (UIMenu *)buildGfxMenu {
     __weak typeof(self) weakSelf = self;
+    NSArray<NSDictionary *> *aspectPresets = @[
+        @{ @"title": @"Full iPad", @"val": @0 },
+        @{ @"title": @"4:3",       @"val": @1 },
+        @{ @"title": @"16:9",      @"val": @2 },
+    ];
+    NSMutableArray<UIAction *> *aspectActions = [NSMutableArray array];
+    for (NSDictionary *p in aspectPresets) {
+        int val = [p[@"val"] intValue];
+        UIAction *act = [UIAction actionWithTitle:p[@"title"] image:nil identifier:nil handler:^(__kindof UIAction *action) {
+            (void)action;
+            [weakSelf selectAspectMode:val];
+        }];
+        act.state = (self.currentAspectMode == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [aspectActions addObject:act];
+    }
+    UIMenu *aspectMenu = [UIMenu menuWithTitle:@"Aspect Ratio"
+                                         image:nil
+                                    identifier:nil
+                                       options:UIMenuOptionsDisplayInline
+                                      children:aspectActions];
+
     NSArray<NSDictionary *> *resPresets = @[
         @{ @"title": @"1.0x",   @"val": @(1.0) },
         @{ @"title": @"1.25x",  @"val": @(1.25) },
@@ -381,13 +431,14 @@ static void start_game_once(void) {
                                     options:UIMenuOptionsDisplayInline
                                    children:fpsActions];
 
-    return [UIMenu menuWithTitle:@"Graphics" children:@[resMenu, fpsMenu]];
+    return [UIMenu menuWithTitle:@"Graphics" children:@[aspectMenu, resMenu, fpsMenu]];
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.currentResScale = load_saved_res_scale();
     self.currentTargetFps = load_saved_target_fps();
+    self.currentAspectMode = load_saved_aspect_mode();
 
     self.cheatsBtn = [self makeToolbarPillBtn:@"Cheats" symbol:@"chevron.left.forwardslash.chevron.right" minWidth:84 tag:10];
     [self.cheatsBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
@@ -454,24 +505,85 @@ static void start_game_once(void) {
                 : [[UIColor blackColor] colorWithAlphaComponent:0.55];
             ilog("[hud] cameraOrbitMode=%d", v.cameraOrbitMode);
             break;
-        case 10:
+        case 10: {
             self.cheatConsoleOpen = !self.cheatConsoleOpen;
+            uint32_t seq = ++self.cheatToggleSeq;
             if (self.cheatConsoleOpen) {
+                self.cheatObservedFocusedText = NO;
+                v.cheatReturnPressed = NO;
                 pulse_cheat_console();
                 if (![v isFirstResponder]) {
                     [v becomeFirstResponder];
                 } else {
                     [v reloadInputViews];
                 }
+                __weak typeof(self) weakSelf = self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    Sims2ViewController *ss = weakSelf;
+                    if (ss && ss.cheatToggleSeq == seq && ss.cheatConsoleOpen && (s2_touch_context() & S2_TOUCH_FOCUSED_TEXT)) {
+                        ss.cheatObservedFocusedText = YES;
+                    }
+                });
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(380 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    Sims2ViewController *ss = weakSelf;
+                    if (ss && ss.cheatToggleSeq == seq && ss.cheatConsoleOpen && (s2_touch_context() & S2_TOUCH_FOCUSED_TEXT)) {
+                        ss.cheatObservedFocusedText = YES;
+                    }
+                });
             } else {
-                pulse_key(0x1B); /* Esc closes single-line or expanded cheat console cleanly */
+                BOOL observedFocused = self.cheatObservedFocusedText;
+                BOOL returnPressed = v.cheatReturnPressed;
+                self.cheatObservedFocusedText = NO;
+                v.cheatReturnPressed = NO;
                 if ([v isFirstResponder]) {
                     [v resignFirstResponder];
+                }
+                BOOL focusedNow = (s2_touch_context() & S2_TOUCH_FOCUSED_TEXT) != 0;
+                if (!(observedFocused && !focusedNow)) {
+                    /* Send Esc first; if still focused send Ctrl+Shift+C, then Ctrl+A/Backspace/"exit"+Enter;
+                     * if text focus wasn't observed and Return wasn't pressed, send Enter (closes empty bar, never reopens). */
+                    pulse_key_ms(0x1B, 70);
+                    __weak typeof(self) weakSelf = self;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                        Sims2ViewController *ss = weakSelf;
+                        if (!ss || ss.cheatToggleSeq != seq || ss.cheatConsoleOpen) return;
+                        BOOL stillFocused = (s2_touch_context() & S2_TOUCH_FOCUSED_TEXT) != 0;
+                        if (stillFocused) {
+                            pulse_cheat_console();
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                                Sims2ViewController *ss2 = weakSelf;
+                                if (!ss2 || ss2.cheatToggleSeq != seq || ss2.cheatConsoleOpen) return;
+                                if (s2_touch_context() & S2_TOUCH_FOCUSED_TEXT) {
+                                    void_input_key(0x11, 1);
+                                    void_input_key('A', 1);
+                                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                                        void_input_key('A', 0);
+                                        void_input_key(0x11, 0);
+                                        pulse_key_ms(0x08, 30);
+                                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                                            Sims2ViewController *ss3 = weakSelf;
+                                            if (!ss3 || ss3.cheatToggleSeq != seq || ss3.cheatConsoleOpen) return;
+                                            if (s2_touch_context() & S2_TOUCH_FOCUSED_TEXT) {
+                                                static const uint16_t exitCmd[4] = {'e', 'x', 'i', 't'};
+                                                void_input_text(exitCmd, 4);
+                                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                                                    pulse_key_ms(0x0D, 60);
+                                                });
+                                            }
+                                        });
+                                    });
+                                }
+                            });
+                        } else if (!observedFocused && !returnPressed) {
+                            pulse_key_ms(0x0D, 60);
+                        }
+                    });
                 }
             }
             [self updateCheatsBtnAppearance];
             ilog("[hud] cheats console open=%d", self.cheatConsoleOpen);
             break;
+        }
     }
 }
 

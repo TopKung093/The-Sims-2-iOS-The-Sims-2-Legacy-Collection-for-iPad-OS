@@ -32,7 +32,7 @@ static inline char *s2_ios_rewrite_glsl300(const char *src) {
                 w += 14; p = end + 1; continue;
             }
         }
-        if (!strncmp(p, "layout(binding =", 16)) {
+        if (!strncmp(p, "layout(binding =", 16) || !strncmp(p, "layout(binding=", 15)) {
             const char *end = strchr(p, ')');
             if (end) {
                 p = end + 1;
@@ -40,14 +40,25 @@ static inline char *s2_ios_rewrite_glsl300(const char *src) {
                 continue;
             }
         }
-        if (!strncmp(p, "layout(location =", 17)) {
+        if (!strncmp(p, "layout(location", 15)) {
             const char *end = strchr(p, ')');
             if (end) {
                 const char *after = end + 1;
                 while (*after == ' ' || *after == '\t') after++;
-                /* Keep layout(location = N) ONLY on vertex inputs (in vec4) and fragment color outputs (not io_ varyings) */
-                int keep = (!strncmp(after, "in vec4 ", 8)) ||
-                           (!strncmp(after, "out ", 4) && !strstr(after, " io_"));
+                /* Inspect ONLY the current declaration line (up to ';' or '\n'). */
+                const char *eol = after;
+                while (*eol && *eol != ';' && *eol != '\n') eol++;
+                size_t line_len = (size_t)(eol - after);
+                int has_io = 0;
+                for (size_t i = 0; i + 4 <= line_len; ++i) {
+                    if (!memcmp(after + i, " io_", 4)) { has_io = 1; break; }
+                }
+                int is_uv_var = (line_len >= 7 && !memcmp(eol - 7, "vec2 uv", 7));
+                /* In GLSL ES 3.00, layout(location = N) is legal ONLY on vertex shader inputs
+                 * and fragment shader color outputs, NEVER on inter-stage varyings (io_* / uv). */
+                int is_in = (!strncmp(after, "in ", 3));
+                int is_out = (!strncmp(after, "out ", 4));
+                int keep = (is_in || is_out) && !has_io && !is_uv_var;
                 if (!keep) {
                     p = after;
                     continue;
@@ -58,6 +69,96 @@ static inline char *s2_ios_rewrite_glsl300(const char *src) {
     }
     *w = '\0';
     return out;
+}
+
+/* Clear newly allocated small offscreen render-target textures so uninitialized
+ * Metal tile memory never leaks into transparent furniture/object catalog icons. */
+static inline void s2_ios_clear_rt(GLenum target, GLuint tex, uint32_t levels) {
+    if (!tex || target == GL_TEXTURE_3D) return;
+    GLuint fb = 0;
+    glGenFramebuffers(1, &fb);
+    if (!fb) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    uint32_t faces = (target == GL_TEXTURE_CUBE_MAP) ? 6u : 1u;
+    uint32_t lvls = levels ? levels : 1u;
+    for (uint32_t f = 0; f < faces; ++f) {
+        GLenum att = (faces == 6u) ? (GL_TEXTURE_CUBE_MAP_POSITIVE_X + f) : GL_TEXTURE_2D;
+        for (uint32_t l = 0; l < lvls; ++l) {
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, att, tex, (GLint)l);
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
+        }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fb);
+    while (glGetError() != GL_NO_ERROR) {}
+}
+
+/* Metal-synchronized GLES 3.0 compliant readback for GetRenderTargetData / LockRect
+ * (used when The Sims 2 captures offscreen catalog icons into CPU memory / thumbnails). */
+static inline void s2_ios_read_pixels(GLenum internal, GLenum format, GLenum type, uint32_t bpp,
+                                      GLint x, GLint y, GLsizei w, GLsizei h, void *out, uint32_t pitch) {
+    if (w <= 0 || h <= 0 || !out) return;
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glFinish();
+    int needs_rgba_repack = (internal == GL_RGB565 || internal == GL_RGBA4 ||
+                             internal == GL_RGB5_A1 || internal == GL_R8 ||
+                             internal == GL_RG8 || internal == GL_RGB8);
+    if (needs_rgba_repack) {
+        size_t total = (size_t)w * (size_t)h * 4u;
+        uint8_t *tmp = (uint8_t *)malloc(total);
+        if (tmp) {
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+            glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+            for (GLsizei row = 0; row < h; ++row) {
+                const uint8_t *s = tmp + (size_t)row * (size_t)w * 4u;
+                uint8_t *d = (uint8_t *)out + (size_t)row * (size_t)pitch;
+                if (internal == GL_RGB565) {
+                    uint16_t *d16 = (uint16_t *)d;
+                    for (GLsizei col = 0; col < w; ++col) {
+                        uint32_t r = s[4 * col + 0], g = s[4 * col + 1], b = s[4 * col + 2];
+                        d16[col] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+                    }
+                } else if (internal == GL_RGBA4) {
+                    uint16_t *d16 = (uint16_t *)d;
+                    for (GLsizei col = 0; col < w; ++col) {
+                        uint32_t r = s[4 * col + 0], g = s[4 * col + 1], b = s[4 * col + 2], a = s[4 * col + 3];
+                        d16[col] = (uint16_t)(((r >> 4) << 12) | ((g >> 4) << 8) | ((b >> 4) << 4) | (a >> 4));
+                    }
+                } else if (internal == GL_RGB5_A1) {
+                    uint16_t *d16 = (uint16_t *)d;
+                    for (GLsizei col = 0; col < w; ++col) {
+                        uint32_t r = s[4 * col + 0], g = s[4 * col + 1], b = s[4 * col + 2], a = s[4 * col + 3];
+                        d16[col] = (uint16_t)(((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | (a >= 128u ? 1u : 0u));
+                    }
+                } else if (internal == GL_R8) {
+                    for (GLsizei col = 0; col < w; ++col) d[col] = s[4 * col + 0];
+                } else if (internal == GL_RG8) {
+                    for (GLsizei col = 0; col < w; ++col) {
+                        d[2 * col + 0] = s[4 * col + 0];
+                        d[2 * col + 1] = s[4 * col + 1];
+                    }
+                } else if (internal == GL_RGB8) {
+                    for (GLsizei col = 0; col < w; ++col) {
+                        d[3 * col + 0] = s[4 * col + 0];
+                        d[3 * col + 1] = s[4 * col + 1];
+                        d[3 * col + 2] = s[4 * col + 2];
+                    }
+                }
+            }
+            free(tmp);
+            return;
+        }
+    }
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glPixelStorei(GL_PACK_ROW_LENGTH, bpp ? (GLint)(pitch / bpp) : 0);
+    glReadPixels(x, y, w, h, format, type, out);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
 }
 
 static inline void s2_ios_bind_gles30_slots(GLuint prog) {

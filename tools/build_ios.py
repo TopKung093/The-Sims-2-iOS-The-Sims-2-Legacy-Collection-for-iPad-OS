@@ -85,7 +85,37 @@ def patch_darwin_text(name: str, text: str) -> str:
     if name == "s2r_core.c":
         text += "\nvoid s2r_set_cache_dir(const char *p) { if (p) snprintf(cache_dir, sizeof cache_dir, \"%s\", p); }\n"
     if name == "sims2_settings.c":
-        text = text.replace("static int render_scale = 100;", "static _Atomic int render_scale = 100;", 1)
+        text = text.replace(
+            "static int render_scale = 100;",
+            "static _Atomic int render_scale = 100;\nstatic _Atomic int ios_aspect_mode = 0;",
+            1
+        )
+        text = text.replace(
+            "    /* UI magnification uses the game's own layout/drawing transform, never D3D Reset. */\n"
+            "    *w = phys_w & ~1;\n"
+            "    *h = phys_h & ~1;",
+            "    /* UI magnification uses the game's own layout/drawing transform, never D3D Reset. */\n"
+            "    int mode = atomic_load(&ios_aspect_mode);\n"
+            "    int bw = phys_w & ~1, bh = phys_h & ~1;\n"
+            "    if (mode == 1 && bw > 0 && bh > 0) {\n"
+            "        if ((int64_t)bw * 3 >= (int64_t)bh * 4) { *h = bh; *w = (int)(((int64_t)bh * 4 / 3) & ~1); }\n"
+            "        else { *w = bw; *h = (int)(((int64_t)bw * 3 / 4) & ~1); }\n"
+            "    } else if (mode == 2 && bw > 0 && bh > 0) {\n"
+            "        if ((int64_t)bw * 9 >= (int64_t)bh * 16) { *h = bh; *w = (int)(((int64_t)bh * 16 / 9) & ~1); }\n"
+            "        else { *w = bw; *h = (int)(((int64_t)bw * 9 / 16) & ~1); }\n"
+            "    } else {\n"
+            "        *w = bw;\n"
+            "        *h = bh;\n"
+            "    }",
+            1
+        )
+        text = text.replace(
+            "    if (render_override) render_scale = clamp(atoi(render_override), 25, 200);",
+            "    if (render_override) render_scale = clamp(atoi(render_override), 25, 200);\n"
+            "    const char *aspect_override = getenv(\"S2_ASPECT_MODE\");\n"
+            "    if (aspect_override) { int am = atoi(aspect_override); atomic_store(&ios_aspect_mode, am >= 0 && am <= 2 ? am : 0); }",
+            1
+        )
         text += (
             "\nvoid s2_ios_set_fps_limit(int fps) {\n"
             "    int v = fps <= 0 ? 0 : (fps < 15 ? 15 : (fps > 240 ? 240 : fps));\n"
@@ -97,10 +127,153 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    atomic_store(&render_scale, v);\n"
             "    void_log(\"[ios-gfx] render_scale=%d%%\", v);\n"
             "}\n"
+            "int s2_ios_get_aspect_mode(void) { return atomic_load(&ios_aspect_mode); }\n"
+            "void s2_ios_set_aspect_mode(int mode) {\n"
+            "    int v = (mode >= 0 && mode <= 2) ? mode : 0;\n"
+            "    atomic_store(&ios_aspect_mode, v);\n"
+            "    ui_layout_pending = 1;\n"
+            "    s2_ui_scale_requested(ui_scale);\n"
+            "    void_log(\"[ios-gfx] aspect_mode=%d\", v);\n"
+            "}\n"
+            "void s2_ios_update_physical_size(int w, int h) {\n"
+            "    if (w <= 0 || h <= 0) return;\n"
+            "    int lw = w > h ? w : h, lh = w > h ? h : w;\n"
+            "    if (lw == phys_w && lh == phys_h) return;\n"
+            "    phys_w = lw; phys_h = lh;\n"
+            "    ui_layout_pending = 1;\n"
+            "    s2_ui_scale_requested(ui_scale);\n"
+            "    void_log(\"[ios-gfx] physical_size=%dx%d\", phys_w, phys_h);\n"
+            "}\n"
+        )
+    if name == "d3d9_device.c":
+        text = text.replace(
+            "    uint32_t requested_w = dev->pp[0], requested_h = dev->pp[1];",
+            "    uint32_t requested_w = dev->pp[0], requested_h = dev->pp[1];\n"
+            "    {\n"
+            "        int gw = 0, gh = 0;\n"
+            "        s2_game_resolution(&gw, &gh);\n"
+            "        if (gw > 0 && gh > 0) { dev->pp[0] = (uint32_t)gw; dev->pp[1] = (uint32_t)gh; }\n"
+            "    }",
+            1
         )
     if name == "s2r_gles.c":
         text = "#include \"ios_gles30_helper.h\"\n" + text
         text = text.replace("minor >= 1 && !G.context", "minor >= 0 && !G.context")
+        text = text.replace(
+            "    int compressed, depth;",
+            "    int compressed, depth, has_stencil, mips_dirty;",
+            1
+        )
+        text = text.replace(
+            "    GLuint depth_rb;\n    uint32_t samples;",
+            "    GLuint depth_rb;\n    uint32_t samples;\n    uint8_t depth_stencil;",
+            1
+        )
+        text = text.replace(
+            "    t->depth = img->depth_stencil;",
+            "    t->depth = img->depth_stencil;\n    t->has_stencil = img->has_stencil;",
+            1
+        )
+        text = text.replace(
+            "    tilesafe_initialize(img, t);\n    img->backend = t;",
+            "    tilesafe_initialize(img, t);\n"
+            "    if (!s2r_tilesafe && img->render_target && !img->screen_sized && !img->depth_stencil) {\n"
+            "        s2_ios_clear_rt(t->target, t->name, t->levels);\n"
+            "        G.cur_fbo = (GLuint)-1; G.raster_valid = 0;\n"
+            "    }\n"
+            "    img->backend = t;",
+            1
+        )
+        text = text.replace(
+            "    if (k->depth_rb) glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, k->depth_rb);",
+            "    if (k->depth_rb) glFramebufferRenderbuffer(GL_FRAMEBUFFER, k->depth_stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, k->depth_rb);",
+            1
+        )
+        text = text.replace(
+            "    if (!zt && have && held_z && held_img && held_z->width >= tw && held_z->height >= th && held_z->rb) {",
+            "    if (!zt && have && c[0].img && c[0].img->screen_sized && held_z && held_img && held_img->screen_sized && held_z->width == tw && held_z->height == th && held_z->rb) {",
+            1
+        )
+        text = text.replace(
+            "    if (zt) k.depth_rb = samples ? depth_ms(zt, samples) : zt->rb;",
+            "    if (zt) { k.depth_rb = samples ? depth_ms(zt, samples) : zt->rb; k.depth_stencil = (uint8_t)(zt->has_stencil != 0); }",
+            1
+        )
+        text = text.replace(
+            "        if (zt && zt->ms_samples > 1) { k.depth_rb = 0; zt = NULL; }\n"
+            "        else if (zt) k.depth_rb = zt->rb;",
+            "        if (zt && zt->ms_samples > 1) { k.depth_rb = 0; k.depth_stencil = 0; zt = NULL; }\n"
+            "        else if (zt) { k.depth_rb = zt->rb; k.depth_stencil = (uint8_t)(zt->has_stencil != 0); }",
+            1
+        )
+        text = text.replace(
+            "        bind_unit_texture(unit, g->target, g->name);",
+            "        if (g->mips_dirty && !g->compressed && g->levels > 1) { g->mips_dirty = 0; gl_image_mips(d, img); }\n"
+            "        bind_unit_texture(unit, g->target, g->name);",
+            1
+        )
+        text = text.replace(
+            "        if (written) ++written->write_serial;",
+            "        if (written) { ++written->write_serial; if (!written->depth && !written->compressed && written->levels > 1) written->mips_dirty = 1; }",
+            1
+        )
+        text = text.replace(
+            "    if (written) ++written->write_serial;\n    if (s2r_tilesafe) glFinish();",
+            "    if (written) { ++written->write_serial; if (!written->depth && !written->compressed && written->levels > 1) written->mips_dirty = 1; }\n    if (s2r_tilesafe) glFinish();",
+            1
+        )
+        text = text.replace(
+            "    gl_tex *written = c[0].img ? (gl_tex *)c[0].img->backend : NULL;\n"
+            "    if (written) ++written->write_serial;",
+            "    for (int _ci = 0; _ci < 4; ++_ci) {\n"
+            "        gl_tex *written = c[_ci].img ? (gl_tex *)c[_ci].img->backend : NULL;\n"
+            "        if (written) { ++written->write_serial; if (!written->depth && !written->compressed && written->levels > 1) written->mips_dirty = 1; }\n"
+            "    }",
+            1
+        )
+        text = text.replace(
+            "    zk.depth_rb = s->rb;\n"
+            "    GLuint sf = s->depth ? fbo_for(&zk, NULL) : target_fbo(src, &w, &h);\n"
+            "    zk.depth_rb = t->rb;\n"
+            "    GLuint tf = bound ? bound : t->depth ? fbo_for(&zk, NULL) : target_fbo(dst, &w, &h);",
+            "    zk.depth_rb = s->rb; zk.depth_stencil = (uint8_t)(s->has_stencil != 0);\n"
+            "    GLuint sf = s->depth ? fbo_for(&zk, NULL) : target_fbo(src, &w, &h);\n"
+            "    zk.depth_rb = t->rb; zk.depth_stencil = (uint8_t)(t->has_stencil != 0);\n"
+            "    GLuint tf = bound ? bound : t->depth ? fbo_for(&zk, NULL) : target_fbo(dst, &w, &h);",
+            1
+        )
+        text = text.replace(
+            "    glBlitFramebuffer(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3],\n"
+            "        s->depth ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : GL_COLOR_BUFFER_BIT,",
+            "    glBlitFramebuffer(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3],\n"
+            "        s->depth ? (GL_DEPTH_BUFFER_BIT | ((s->has_stencil && t->has_stencil) ? GL_STENCIL_BUFFER_BIT : 0)) : GL_COLOR_BUFFER_BIT,",
+            1
+        )
+        text = text.replace(
+            "    glBindFramebuffer(GL_FRAMEBUFFER, 0);\n"
+            "    G.cur_fbo = (GLuint)-1;\n"
+            "    G.raster_valid = 0;\n"
+            "    if (s2r_tilesafe) glFinish();\n"
+            "    gl_check(\"StretchRect\");",
+            "    ++t->write_serial;\n"
+            "    if (!t->depth && !t->compressed && t->levels > 1) t->mips_dirty = 1;\n"
+            "    glBindFramebuffer(GL_FRAMEBUFFER, 0);\n"
+            "    G.cur_fbo = (GLuint)-1;\n"
+            "    G.raster_valid = 0;\n"
+            "    if (s2r_tilesafe) glFinish();\n"
+            "    gl_check(\"StretchRect\");",
+            1
+        )
+        text = text.replace(
+            "        uint32_t bpp = s2r_gpu_texel_bytes(img->gpu);\n"
+            "        glPixelStorei(GL_PACK_ALIGNMENT, 1);\n"
+            "        glPixelStorei(GL_PACK_ROW_LENGTH, (GLint)(pitch / bpp));\n"
+            "        glReadPixels((GLint)rect[0], (GLint)rect[1], (GLsizei)(rect[2] - rect[0]), (GLsizei)(rect[3] - rect[1]), t->format, t->type, out);\n"
+            "        glPixelStorei(GL_PACK_ROW_LENGTH, 0);",
+            "        uint32_t bpp = s2r_gpu_texel_bytes(img->gpu);\n"
+            "        s2_ios_read_pixels(t->internal, t->format, t->type, bpp, (GLint)rect[0], (GLint)rect[1], (GLsizei)(rect[2] - rect[0]), (GLsizei)(rect[3] - rect[1]), out, pitch);",
+            1
+        )
         text = text.replace(
             "    /* RGBA8888 window buffers, as the Direct3D 9 layer asks (d3d9_gl.c) */",
             "    s2_ios_install_blob_cache(G.display);\n"
