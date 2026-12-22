@@ -93,36 +93,73 @@ jobs:
             echo "::error::Missing SIMS2_EXE_URL and/or IJL15_DLL_URL repository secrets. See BUILD.md for the required original/Sims2EP9.exe and original/ijl15.dll inputs."
             exit 1
           fi
-          download_binary() {
-            local url="$1"
-            local out="$2"
-            if [[ "$url" == *"drive.google.com"* ]]; then
-              python3 -c "import gdown" 2>/dev/null || python3 -m pip install --quiet gdown
-              python3 - "$url" "$out" <<'PY'
-          import sys, gdown
-          url, out = sys.argv[1], sys.argv[2]
-          try:
-              res = gdown.download(url=url, output=out, quiet=True, fuzzy=True)
-              if not res:
-                  sys.stderr.write(f"gdown returned no file for {out}\n")
-                  sys.exit(1)
-          except Exception as exc:
-              sys.stderr.write(f"Failed to download {out} from Google Drive ({type(exc).__name__}). Ensure sharing is set to Anyone with the link.\n")
-              sys.exit(1)
-          PY
-            else
-              curl -fsSL "$url" -o "$out"
-            fi
-            test -s "$out"
-            if ! python3 -c 'import sys; d=open(sys.argv[1],"rb").read(2); sys.exit(0 if d==b"MZ" else 1)' "$out"; then
-              echo "::error::Downloaded $out is not a valid Windows PE (MZ) binary. If using Google Drive, ensure the file is shared as Anyone with the link (Viewer)."
-              exit 1
-            fi
-            shasum -a 256 "$out"
-          }
           mkdir -p original
-          download_binary "$SIMS2_EXE_URL" original/Sims2EP9.exe
-          download_binary "$IJL15_DLL_URL" original/ijl15.dll
+          python3 - <<'PY'
+          import hashlib, html, http.cookiejar, os, re, sys, urllib.error, urllib.parse, urllib.request
+          from pathlib import Path
+
+          def fetch_to_file(opener, url, out_path):
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+              with opener.open(req, timeout=120) as resp:
+                  ct = resp.headers.get("Content-Type", "")
+                  status = getattr(resp, "status", 200)
+                  with open(out_path, "wb") as f:
+                      while True:
+                          chunk = resp.read(1024 * 1024)
+                          if not chunk:
+                              break
+                          f.write(chunk)
+              return status, ct
+
+          def download_one(raw_url, out_path):
+              url = raw_url.strip()
+              cj = http.cookiejar.CookieJar()
+              opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+              is_drive = "drive.google.com" in url or "drive.usercontent.google.com" in url
+              target_url = url
+              if is_drive:
+                  m = re.search(r"/file/d/([A-Za-z0-9_-]+)", url) or re.search(r"[?&]id=([A-Za-z0-9_-]+)", url)
+                  if not m:
+                      sys.stderr.write(f"::error::Could not parse Google Drive file ID for {out_path}\n")
+                      sys.exit(1)
+                  file_id = m.group(1)
+                  target_url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+
+              try:
+                  status, ct = fetch_to_file(opener, target_url, out_path)
+              except urllib.error.HTTPError as e:
+                  sys.stderr.write(f"::error::HTTP {e.code} downloading {out_path}. If using Google Drive, ensure sharing is set to Anyone with the link (Viewer).\n")
+                  sys.exit(1)
+              except Exception as e:
+                  sys.stderr.write(f"::error::Failed downloading {out_path}: {type(e).__name__}\n")
+                  sys.exit(1)
+
+              data_head = Path(out_path).read_bytes()[:2]
+              if is_drive and data_head != b"MZ" and "html" in ct.lower():
+                  page = Path(out_path).read_text(encoding="utf-8", errors="ignore")
+                  form_m = re.search(r'<form[^>]+action="([^"]+)"[^>]*>(.*?)</form>', page, re.S | re.I)
+                  if form_m:
+                      action = html.unescape(form_m.group(1))
+                      params = dict(re.findall(r'<input[^>]+type="hidden"[^>]+name="([^"]+)"[^>]+value="([^"]*)"', form_m.group(2), re.I))
+                      if params:
+                          confirm_url = action + ("&" if "?" in action else "?") + urllib.parse.urlencode(params)
+                          status, ct = fetch_to_file(opener, confirm_url, out_path)
+                          data_head = Path(out_path).read_bytes()[:2]
+
+              size = Path(out_path).stat().st_size
+              if size == 0 or data_head != b"MZ":
+                  sys.stderr.write(
+                      f"::error::Downloaded {out_path} (HTTP {status}, Content-Type={ct}, {size} bytes) is not a valid Windows PE (MZ) binary. "
+                      "If using Google Drive, verify the file is shared as Anyone with the link (Viewer).\n"
+                  )
+                  sys.exit(1)
+
+              digest = hashlib.sha256(Path(out_path).read_bytes()).hexdigest()
+              print(f"Downloaded {out_path}: {size} bytes, sha256={digest}", flush=True)
+
+          download_one(os.environ["SIMS2_EXE_URL"], "original/Sims2EP9.exe")
+          download_one(os.environ["IJL15_DLL_URL"], "original/ijl15.dll")
+          PY
 
       - name: Configure port.json
         run: cp port.example.json port.json
