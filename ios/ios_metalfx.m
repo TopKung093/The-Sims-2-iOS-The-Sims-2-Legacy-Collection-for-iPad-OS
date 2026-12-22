@@ -1,5 +1,9 @@
 #import <Metal/Metal.h>
+#if __has_include(<IOSurface/IOSurfaceRef.h>)
+#import <IOSurface/IOSurfaceRef.h>
+#elif __has_include(<IOSurface/IOSurface.h>)
 #import <IOSurface/IOSurface.h>
+#endif
 #if __has_include(<MetalFX/MetalFX.h>)
 #import <MetalFX/MetalFX.h>
 #define S2_HAS_METALFX_SDK 1
@@ -71,12 +75,12 @@ static IOSurfaceRef s2_mfx_create_iosurface(uint32_t w, uint32_t h) {
     uint32_t bpr = (w * bpp + 15u) & ~15u;
     size_t alloc_size = (size_t)bpr * (size_t)h;
     NSDictionary *props = @{
-        (id)kIOSurfaceWidth: @(w),
-        (id)kIOSurfaceHeight: @(h),
-        (id)kIOSurfaceBytesPerElement: @(bpp),
-        (id)kIOSurfaceBytesPerRow: @(bpr),
-        (id)kIOSurfaceAllocSize: @(alloc_size),
-        (id)kIOSurfacePixelFormat: @((uint32_t)0x42475241u), /* 'BGRA' / kCVPixelFormatType_32BGRA */
+        (__bridge id)kIOSurfaceWidth: @(w),
+        (__bridge id)kIOSurfaceHeight: @(h),
+        (__bridge id)kIOSurfaceBytesPerElement: @(bpp),
+        (__bridge id)kIOSurfaceBytesPerRow: @(bpr),
+        (__bridge id)kIOSurfaceAllocSize: @(alloc_size),
+        (__bridge id)kIOSurfacePixelFormat: @((uint32_t)0x42475241u), /* 'BGRA' / kCVPixelFormatType_32BGRA */
     };
     return IOSurfaceCreate((__bridge CFDictionaryRef)props);
 }
