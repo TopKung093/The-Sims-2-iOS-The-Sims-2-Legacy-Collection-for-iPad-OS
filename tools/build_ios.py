@@ -245,9 +245,6 @@ def main():
     native_enum = B.resource_enumeration_source(local_xmm=True)
     if native_enum:
         jobs.append(job(native_enum, B.GENERATED_FLAGS))
-    native_enum = B.resource_enumeration_source(local_xmm=True)
-    if native_enum:
-        jobs.append(job(native_enum, B.GENERATED_FLAGS))
     compile_group(jobs, "host+render")
 
     if not a.host_only:

@@ -21,8 +21,22 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Initialize mojoshader submodule for header check
-        run: git submodule update --init reference/mojoshader
+      - name: Fetch pinned mojoshader dependency for header check
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+
+          deps = json.loads(Path("dependencies.json").read_text(encoding="utf-8"))
+          spec = deps["mojoshader"]
+          folder = Path(spec["directory"])
+          folder.mkdir(parents=True, exist_ok=True)
+          subprocess.run(["git", "init", str(folder)], check=True)
+          subprocess.run(["git", "-C", str(folder), "remote", "add", "origin", spec["url"]], check=True)
+          if subprocess.run(["git", "-C", str(folder), "fetch", "--depth", "1", "origin", spec["revision"]]).returncode != 0:
+              subprocess.run(["git", "-C", str(folder), "fetch", "origin"], check=True)
+          subprocess.run(["git", "-C", str(folder), "checkout", "--detach", spec["revision"]], check=True)
+          PY
 
       - name: Syntax-check iOS host and UI files
         run: |
@@ -70,10 +84,8 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Check out repository and submodules
+      - name: Check out repository
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -83,8 +95,26 @@ jobs:
       - name: Install Python dependencies
         run: python3 -m pip install --upgrade pip && python3 -m pip install -r requirements.txt
 
-      - name: Verify submodules and apply port patches
-        run: python3 -X utf8 -B tools/prepare_dependencies.py
+      - name: Fetch pinned dependencies and apply port patches
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+
+          deps = json.loads(Path("dependencies.json").read_text(encoding="utf-8"))
+          for name in ("pcrecomp", "mojoshader", "dlmalloc"):
+              spec = deps[name]
+              folder = Path(spec["directory"])
+              if (folder / ".git").exists():
+                  continue
+              folder.mkdir(parents=True, exist_ok=True)
+              subprocess.run(["git", "init", str(folder)], check=True)
+              subprocess.run(["git", "-C", str(folder), "remote", "add", "origin", spec["url"]], check=True)
+              if subprocess.run(["git", "-C", str(folder), "fetch", "--depth", "1", "origin", spec["revision"]]).returncode != 0:
+                  subprocess.run(["git", "-C", str(folder), "fetch", "origin"], check=True)
+              subprocess.run(["git", "-C", str(folder), "checkout", "--detach", spec["revision"]], check=True)
+          PY
+          python3 -X utf8 -B tools/prepare_dependencies.py pcrecomp mojoshader dlmalloc
 
       - name: Download user-provided game binaries from secrets
         env:
