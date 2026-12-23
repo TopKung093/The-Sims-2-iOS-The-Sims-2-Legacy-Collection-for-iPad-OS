@@ -120,6 +120,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @property (nonatomic, assign) CGPoint pan1LastNorm;
 @property (nonatomic, assign) BOOL catalogThumbPending;
 @property (nonatomic, assign) BOOL catalogHoverActive;
+@property (nonatomic, assign) uint32_t catalogHoverSeq;
+@property (nonatomic, assign) CGPoint catalogHoverPt;
 @property (nonatomic, assign) CGPoint lastTouchPt;
 @property (nonatomic, strong) dispatch_queue_t pickQueue;
 @property (nonatomic, assign) BOOL pan2Engaged;
@@ -290,6 +292,42 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     void_input_mouse_move(1, 0);
     void_input_mouse_move(-1, 0);
 }
+- (void)sendCatalogHoverJiggleAt:(CGPoint)pt {
+    int gx = 0, gy = 0, sw = 0, sh = 0;
+    [self mapPoint:pt toX:&gx y:&gy];
+    void_input_screen_size(&sw, &sh);
+    if (sw <= 0) sw = g_native_w;
+    if (sh <= 0) sh = g_native_h;
+    int jx = (gx + 1 < sw) ? 1 : -1;
+    uint32_t hseq = ++self.catalogHoverSeq;
+    self.catalogHoverPt = pt;
+    /* Frame 1: place cursor at exact touch coordinate (gx, gy) without clicking. */
+    void_input_set_cursor(gx, gy);
+    void_input_mouse_warp(gx, gy);
+    __weak typeof(self) weakSelf = self;
+    /* Frame 2 (~1-2 frames later): 1-pixel MouseMove delta to (gx + 1, gy) to wake catalog hover-focus. */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        Sims2MetalView *s = weakSelf;
+        if (!s || s.catalogHoverSeq != hseq) return;
+        void_input_set_cursor(gx, gy);
+        void_input_mouse_move(jx, 0);
+    });
+    /* Frame 3 (~2-3 frames later): 1-pixel MouseMove delta back to exact (gx, gy), then query catalog info. */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        Sims2MetalView *s = weakSelf;
+        if (!s || s.catalogHoverSeq != hseq) return;
+        void_input_set_cursor(gx + jx, gy);
+        void_input_mouse_move(-jx, 0);
+        int csw = 0, csh = 0;
+        void_input_screen_size(&csw, &csh);
+        unsigned cctx = s2_touch_context();
+        unsigned cepoch = s2_touch_layout_epoch();
+        uint64_t csize = ((uint64_t)(uint32_t)csh << 32) | (uint32_t)csw;
+        dispatch_async(s.pickQueue, ^{
+            s2_touch_catalog_info(gx, gy, cctx, csize, cepoch);
+        });
+    });
+}
 - (void)endTilt2IfNeeded {
     if (self.tilt2Engaged) {
         void_input_mouse_button(2, 0); /* MiddleUp */
@@ -418,6 +456,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     atomic_store(&g_preview_touch_state, (void_monotonic_ns() & ~UINT64_C(1)) | 1u);
     self.touchSeq++;
+    self.catalogHoverSeq++;
     if (@available(iOS 13.4, *)) {
         UITouch *ptTouch = [ts anyObject];
         if (ptTouch && ptTouch.type == UITouchTypeIndirectPointer) {
@@ -546,34 +585,29 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         });
     }
     if (buyBuild) {
-        /* Hold (~0.35s) on a Buy/Build catalog thumbnail -> pure hover + item details without clicking. */
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        /* Hold (~0.30s) in the Buy/Build bottom catalog UI -> 3-frame 1px MouseMove hover jiggle without clicking. */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
             if (self.touchSeq != seq || self.multiTouchActive || self.pan1Engaged || self.draggingLeft || self.buyAnchorTouch) return;
             if (hypot(self.lastTouchPt.x - self.startPt.x, self.lastTouchPt.y - self.startPt.y) >= 16.0) return;
+            BOOL inBottomCatalogArea = (self.startPt.y >= self.bounds.size.height * 0.62);
             BOOL isCatalogUi = ((self.pan1PickResult & 64) != 0) ||
-                (self.pan1PickDone && (self.pan1PickResult & 3) == 1 && !(self.pan1PickResult & 8192) && !(self.pan1PickResult & 4) &&
-                 self.startPt.y >= self.bounds.size.height * 0.62);
+                (inBottomCatalogArea && !(self.pan1PickResult & 8192) && !(self.pan1PickResult & 4) &&
+                 (!self.pan1PickDone || (self.pan1PickResult & 3) == 1 || self.pan1PickResult == 0));
             if (!isCatalogUi) return;
             self.catalogHoverActive = YES;
-            [self moveCursorTo:self.lastTouchPt];
-            int cgx = 0, cgy = 0, csw = 0, csh = 0;
+            [self sendCatalogHoverJiggleAt:self.lastTouchPt];
+            int cgx = 0, cgy = 0;
             [self mapPoint:self.lastTouchPt toX:&cgx y:&cgy];
-            void_input_screen_size(&csw, &csh);
-            unsigned cctx = s2_touch_context();
-            unsigned cepoch = s2_touch_layout_epoch();
-            uint64_t csize = ((uint64_t)(uint32_t)csh << 32) | (uint32_t)csw;
-            dispatch_async(self.pickQueue, ^{
-                s2_touch_catalog_info(cgx, cgy, cctx, csize, cepoch);
-            });
-            ilog("[catalog] long-press hover details at %d,%d (pick=%d)", cgx, cgy, self.pan1PickResult);
+            ilog("[catalog] long-press 3-frame hover jiggle at %d,%d (pick=%d)", cgx, cgy, self.pan1PickResult);
         });
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        BOOL pendingBottomPick = buyBuild && !self.pan1PickDone &&
-            (self.startPt.y >= self.bounds.size.height * 0.62);
+        BOOL suppressBottomCatalogClick = buyBuild && (self.startPt.y >= self.bounds.size.height * 0.62) &&
+            !(self.pan1PickResult & 8192) && !(self.pan1PickResult & 4) &&
+            (!self.pan1PickDone || self.catalogThumbPending || (self.pan1PickResult & 3) == 1 || self.pan1PickResult == 0);
         if (self.touchSeq == seq && !self.multiTouchActive && !self.draggingLeft && !self.pan1Engaged &&
             !self.rot2Engaged && !self.tilt2Engaged && !self.catalogThumbPending && !self.catalogHoverActive &&
-            !pendingBottomPick) {
+            !suppressBottomCatalogClick) {
             void_input_mouse_button(0, 1);
             self.draggingLeft = YES;
         }
@@ -693,8 +727,12 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         return;
     }
     if (self.catalogHoverActive) {
-        /* Pure hover over catalog items without clicking or panning. */
-        [self moveCursorTo:pt];
+        /* Pure hover over catalog items without clicking or panning; ignore <4pt tremor so the 3-frame jiggle completes. */
+        if (hypot(pt.x - self.catalogHoverPt.x, pt.y - self.catalogHoverPt.y) >= 4.0) {
+            self.catalogHoverSeq++;
+            self.catalogHoverPt = pt;
+            [self moveCursorTo:pt];
+        }
         return;
     }
     if (self.draggingLeft && is_holding_object() && hypot(pt.x - self.startPt.x, pt.y - self.startPt.y) >= 10.0) {
@@ -801,7 +839,13 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     if (self.catalogHoverActive) {
         UITouch *ht = [ts anyObject];
-        if (ht) [self moveCursorTo:[ht locationInView:self]];
+        if (ht) {
+            CGPoint hpt = [ht locationInView:self];
+            if (hypot(hpt.x - self.catalogHoverPt.x, hpt.y - self.catalogHoverPt.y) >= 4.0) {
+                self.catalogHoverSeq++;
+                [self moveCursorTo:hpt];
+            }
+        }
         self.catalogHoverActive = NO;
         self.catalogThumbPending = NO;
         self.pan1PickDone = NO;
@@ -838,6 +882,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     (void)ts; (void)e;
     atomic_store(&g_preview_touch_state, void_monotonic_ns() & ~UINT64_C(1));
     self.touchSeq++;
+    self.catalogHoverSeq++;
     if (self.pointerButtonDown) {
         void_input_mouse_button(self.pointerButtonIndex, 0);
         self.pointerButtonDown = NO;
