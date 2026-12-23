@@ -834,20 +834,72 @@ static void start_game_once(void) {
             if ([v isFirstResponder]) [v resignFirstResponder];
             else [v becomeFirstResponder];
             break;
-        case 8:
-            self.toolbarCollapsed = !self.toolbarCollapsed;
+        case 8: {
+            CGRect safe = self.view.safeAreaLayoutGuide.layoutFrame;
+            CGFloat margin = 8.0;
+            BOOL collapsing = !self.toolbarCollapsed;
+            [self.view layoutIfNeeded];
+            CGFloat curX = self.toolbarLeftConstraint.constant;
+            CGFloat curY = self.toolbarTopConstraint.constant;
+            CGSize curSize = self.toolbarContainer.bounds.size;
+            CGFloat curMidX = curX + curSize.width * 0.5;
+            BOOL snapRight = (safe.size.width > 0.0) && (curMidX > safe.size.width * 0.5);
+
+            self.toolbarCollapsed = collapsing;
+            if (!collapsing) {
+                /* Place toggle button on the screen-edge side so the drawer expands inward onto the screen. */
+                [self.toolbar removeArrangedSubview:self.toggleBtn];
+                if (snapRight) {
+                    [self.toolbar addArrangedSubview:self.toggleBtn];
+                } else {
+                    [self.toolbar insertArrangedSubview:self.toggleBtn atIndex:0];
+                }
+            }
             for (UIView *sub in self.toolbar.arrangedSubviews) {
-                if (sub != sender) sub.hidden = self.toolbarCollapsed;
+                if (sub != sender) sub.hidden = collapsing;
             }
             [self updateToggleBtnAppearance];
-            [self.toolbar layoutIfNeeded];
-            /* On collapse, toggleBtn stays at its exact pinned (x, y) without shifting.
-             * On expand, clamp only if the expanded drawer would extend past the screen edge. */
-            if (!self.toolbarCollapsed) {
-                [self clampToolbarPosition];
+
+            CGSize targetSize = [self.toolbarContainer systemLayoutSizeFittingSize:UILayoutFittingCompressedSize];
+            if (targetSize.width <= 0 || targetSize.height <= 0) {
+                targetSize = collapsing ? self.toggleBtn.bounds.size : curSize;
             }
-            [self.view layoutIfNeeded];
+            if (safe.size.width > 0 && safe.size.height > 0) {
+                CGFloat maxX = MAX(margin, safe.size.width - targetSize.width - margin);
+                CGFloat maxY = MAX(margin, safe.size.height - targetSize.height - margin);
+                CGFloat targetX;
+                if (collapsing) {
+                    /* Snap neatly to the nearest horizontal Safe Area edge while preserving Y. */
+                    targetX = snapRight ? maxX : margin;
+                } else if (snapRight) {
+                    /* Expand inward (leftward) from the right edge so all buttons stay visible on screen. */
+                    CGFloat rightEdge = curX + curSize.width;
+                    targetX = rightEdge - targetSize.width;
+                } else {
+                    /* Expand inward (rightward) from the left edge so all buttons stay visible on screen. */
+                    targetX = curX;
+                }
+                if (targetX < margin) targetX = margin;
+                if (targetX > maxX) targetX = maxX;
+                CGFloat targetY = curY;
+                if (targetY < margin) targetY = margin;
+                if (targetY > maxY) targetY = maxY;
+                self.toolbarLeftConstraint.constant = targetX;
+                self.toolbarTopConstraint.constant = targetY;
+                NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+                [ud setDouble:targetX forKey:kSims2PrefToolbarOriginX];
+                [ud setDouble:targetY forKey:kSims2PrefToolbarOriginY];
+            }
+
+            [UIView animateWithDuration:0.25
+                                  delay:0.0
+                                options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState)
+                             animations:^{
+                                 [self.view layoutIfNeeded];
+                             }
+                             completion:nil];
             break;
+        }
         case 9:
             v.cameraOrbitMode = !v.cameraOrbitMode;
             sender.backgroundColor = v.cameraOrbitMode
