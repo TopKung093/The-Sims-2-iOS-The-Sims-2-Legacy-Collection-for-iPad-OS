@@ -13,6 +13,7 @@
 
 extern const char *void_app_cache_dir(void);
 extern int s2_render_upscaler(void);
+extern int s2_render_aa(void);
 extern GLuint s2_ios_metalfx_upscale(EGLDisplay dpy, EGLConfig cfg, GLuint src_tex,
                                      uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h);
 extern void s2_ios_metalfx_reset(void);
@@ -171,6 +172,7 @@ static inline void s2_ios_read_pixels(GLenum internal, GLenum format, GLenum typ
                                       GLint x, GLint y, GLsizei w, GLsizei h, void *out, uint32_t pitch) {
     if (w <= 0 || h <= 0 || !out) return;
     glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glFlush();
     glFinish();
     int needs_rgba_repack = (internal == GL_RGB565 || internal == GL_RGBA4 ||
                              internal == GL_RGB5_A1 || internal == GL_R8 ||

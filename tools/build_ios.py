@@ -83,6 +83,39 @@ def patch_darwin_text(name: str, text: str) -> str:
     text = re.sub(r'pthread_setname_np\(\s*[^,]+,\s*([^)]+)\)', r'pthread_setname_np(\1)', text)
     # 4. Darwin threads.c signal/mcontext/stack compatibility
     if name == "s2r_core.c":
+        text = text.replace(
+            "        int swap = img->render_target;\n"
+            "        for (uint32_t y = 0; y < h; ++y) {\n"
+            "            const uint8_t *s = buf + (size_t)y * w * 4;\n"
+            "            uint8_t *d = (uint8_t *)GPTR(dst_mem + y * dst_pitch);\n"
+            "            for (uint32_t x = 0; x < w; ++x) {\n"
+            "                d[4 * x] = s[4 * x + (swap ? 2 : 0)]; d[4 * x + 1] = s[4 * x + 1];\n"
+            "                d[4 * x + 2] = s[4 * x + (swap ? 0 : 2)]; d[4 * x + 3] = src->format == 22 ? 255 : s[4 * x + 3];\n"
+            "            }\n"
+            "        }",
+            "        int swap = img->render_target;\n"
+            "        int force_opaque = (src->format == 22) || (img->render_target && !img->is_backbuffer && !img->screen_sized && w <= 512 && h <= 512);\n"
+            "        for (uint32_t y = 0; y < h; ++y) {\n"
+            "            const uint8_t *s = buf + (size_t)y * w * 4;\n"
+            "            uint8_t *d = (uint8_t *)GPTR(dst_mem + y * dst_pitch);\n"
+            "            for (uint32_t x = 0; x < w; ++x) {\n"
+            "                d[4 * x] = s[4 * x + (swap ? 2 : 0)]; d[4 * x + 1] = s[4 * x + 1];\n"
+            "                d[4 * x + 2] = s[4 * x + (swap ? 0 : 2)]; d[4 * x + 3] = force_opaque ? 255 : s[4 * x + 3];\n"
+            "            }\n"
+            "        }",
+            1
+        )
+        text = text.replace(
+            "        if (px && s2r_read_rgba(src, rect, px)) {\n"
+            "            ok = 1;",
+            "        if (px && s2r_read_rgba(src, rect, px)) {\n"
+            "            s2r_target _rt;\n"
+            "            if (s2r_surface_target(src, &_rt) && _rt.img && _rt.img->render_target && !_rt.img->is_backbuffer && !_rt.img->screen_sized && w <= 512 && h <= 512) {\n"
+            "                for (size_t _i = 0; _i < (size_t)w * (size_t)h; ++_i) px[4 * _i + 3] = 1.0f;\n"
+            "            }\n"
+            "            ok = 1;",
+            1
+        )
         text += "\nvoid s2r_set_cache_dir(const char *p) { if (p) snprintf(cache_dir, sizeof cache_dir, \"%s\", p); }\n"
     if name == "sims2_settings.c":
         text = text.replace(
@@ -92,7 +125,7 @@ def patch_darwin_text(name: str, text: str) -> str:
         )
         text = text.replace(
             "static int ui_fsr,render_aa,render_upscaler;",
-            "static _Atomic int ui_fsr;\nstatic int render_aa;\nstatic _Atomic int render_upscaler;",
+            "static _Atomic int ui_fsr;\nstatic _Atomic int render_aa;\nstatic _Atomic int render_upscaler;",
             1
         )
         text = text.replace(
@@ -121,6 +154,8 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    if (aspect_override) { int am = atoi(aspect_override); atomic_store(&ios_aspect_mode, am >= 0 && am <= 2 ? am : 0); }\n"
             "    const char *upscaler_override = getenv(\"S2_UPSCALER\");\n"
             "    if (upscaler_override) { int up = atoi(upscaler_override) != 0 ? 1 : 0; atomic_store(&render_upscaler, up); atomic_store(&ui_fsr, up); }\n"
+            "    const char *fxaa_override = getenv(\"S2_FXAA\");\n"
+            "    if (fxaa_override) { atomic_store(&render_aa, atoi(fxaa_override) != 0 ? 1 : 0); }\n"
             "    const char *msaa_override = getenv(\"S2_MSAA\");\n"
             "    if (msaa_override) { int ms = atoi(msaa_override); atomic_store(&render_msaa, (ms == 2 || ms == 4) ? ms : 0); }",
             1
@@ -141,6 +176,11 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    atomic_store(&render_upscaler, v);\n"
             "    atomic_store(&ui_fsr, v);\n"
             "    void_log(\"[ios-gfx] upscaler=%d (ui_fsr=%d)\", v, v);\n"
+            "}\n"
+            "void s2_ios_set_fxaa(int enabled) {\n"
+            "    int v = enabled ? 1 : 0;\n"
+            "    atomic_store(&render_aa, v);\n"
+            "    void_log(\"[ios-gfx] fxaa=%d\", v);\n"
             "}\n"
             "void s2_ios_set_msaa(int samples) {\n"
             "    int v = (samples == 2 || samples == 4) ? samples : 0;\n"
@@ -164,6 +204,12 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    s2_ui_scale_requested(ui_scale);\n"
             "    void_log(\"[ios-gfx] physical_size=%dx%d\", phys_w, phys_h);\n"
             "}\n"
+        )
+    if name == "d3d9_resource.c":
+        text = text.replace(
+            "d3d_read_surface(NULL, s, mem, s->pitch);",
+            "d3d_read_surface(s->dev, s, mem, s->pitch);",
+            1
         )
     if name == "d3d9_device.c":
         text = text.replace(
@@ -602,6 +648,20 @@ def patch_darwin_text(name: str, text: str) -> str:
             1
         )
         text = text.replace(
+            "    if (G.cur_fbo != fbo) {\n"
+            "        GLuint old_fbo = G.cur_fbo;",
+            "    if (G.cur_fbo != fbo) {\n"
+            "        if (G.target_offscreen_rt && G.cur_fbo != (GLuint)-1) glFlush();\n"
+            "        GLuint old_fbo = G.cur_fbo;",
+            1
+        )
+        text = text.replace(
+            "    gl_program *p = program_get(d, draw, !(c[0].img && c[0].img->screen_sized));",
+            "    int _sync_link = !(c[0].img && c[0].img->is_backbuffer) || (d->dev->st.viewport[2] < G.target_w || d->dev->st.viewport[3] < G.target_h);\n"
+            "    gl_program *p = program_get(d, draw, _sync_link);",
+            1
+        )
+        text = text.replace(
             "    apply_raster(d, zt_gl != NULL);",
             "    apply_raster(d, zt_gl != NULL || G.target_has_depth);",
             1
@@ -620,7 +680,14 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    if (!s || !t || s->compressed || t->compressed || s->depth != t->depth) return 0;",
             "    if (!s || !t || s->compressed || t->compressed || s->depth != t->depth) return 0;\n"
             "    resolve_core_msaa(s);\n"
-            "    resolve_core_msaa(t);",
+            "    resolve_core_msaa(t);\n"
+            "    if (!src->img->is_backbuffer || !dst->img->is_backbuffer) {\n"
+            "        glBindFramebuffer(GL_FRAMEBUFFER, 0);\n"
+            "        G.cur_fbo = (GLuint)-1;\n"
+            "        G.raster_valid = 0;\n"
+            "        glFlush();\n"
+            "        glFinish();\n"
+            "    }",
             1
         )
         text = text.replace(
@@ -653,13 +720,21 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    glBindFramebuffer(GL_FRAMEBUFFER, 0);\n"
             "    G.cur_fbo = (GLuint)-1;\n"
             "    G.raster_valid = 0;\n"
-            "    if (s2r_tilesafe) glFinish();\n"
+            "    if (s2r_tilesafe || !dst->img->is_backbuffer) { glFlush(); glFinish(); }\n"
             "    gl_check(\"StretchRect\");",
             1
         )
         text = text.replace(
             "    if (!t || !t->name || t->compressed || t->depth) return 0;\n    own_thread();",
-            "    if (!t || !t->name || t->compressed || t->depth) return 0;\n    own_thread();\n    resolve_core_msaa(t);",
+            "    if (!t || !t->name || t->compressed || t->depth) return 0;\n"
+            "    own_thread();\n"
+            "    resolve_core_msaa(t);\n"
+            "    /* End active Metal render encoder and wait for GPU completion before CPU pixel readback. */\n"
+            "    glBindFramebuffer(GL_FRAMEBUFFER, 0);\n"
+            "    G.cur_fbo = (GLuint)-1;\n"
+            "    G.raster_valid = 0;\n"
+            "    glFlush();\n"
+            "    glFinish();",
             1
         )
         text = text.replace(
@@ -673,6 +748,16 @@ def patch_darwin_text(name: str, text: str) -> str:
             1
         )
         text = text.replace(
+            "    glBindFramebuffer(GL_FRAMEBUFFER, 0);\n"
+            "    G.cur_fbo = (GLuint)-1;\n"
+            "    gl_check(\"read\");",
+            "    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, 0, 0);\n"
+            "    glBindFramebuffer(GL_FRAMEBUFFER, 0);\n"
+            "    G.cur_fbo = (GLuint)-1;\n"
+            "    gl_check(\"read\");",
+            1
+        )
+        text = text.replace(
             "    gl_tex *bb = (gl_tex *)shown->backend;\n"
             "    gl_fbo_key fk;",
             "    gl_tex *bb = (gl_tex *)shown->backend;\n"
@@ -682,7 +767,9 @@ def patch_darwin_text(name: str, text: str) -> str:
         )
         text = text.replace(
             "    int passes[3];\n"
-            "    int count = w > 0 && h > 0 ? s2r_filter_chain(bb->width, bb->height, (uint32_t)w, (uint32_t)h, passes) : 0;",
+            "    int count = w > 0 && h > 0 ? s2r_filter_chain(bb->width, bb->height, (uint32_t)w, (uint32_t)h, passes) : 0;\n"
+            "    if (count) {\n"
+            "        GLuint filtered = run_filters(bb->name, passes, count, (uint32_t)w, (uint32_t)h);",
             "    int used_metalfx = 0;\n"
             "    if (!G.present_failed && w > 0 && h > 0 && s2_render_upscaler() && bb->width <= (uint32_t)w && bb->height <= (uint32_t)h && (bb->width < (uint32_t)w || bb->height < (uint32_t)h)) {\n"
             "        GLuint mfx_tex = s2_ios_metalfx_upscale(G.display, G.config, bb->name, bb->width, bb->height, (uint32_t)w, (uint32_t)h);\n"
@@ -693,7 +780,16 @@ def patch_darwin_text(name: str, text: str) -> str:
             "        }\n"
             "    }\n"
             "    int passes[3];\n"
-            "    int count = (!used_metalfx && w > 0 && h > 0) ? s2r_filter_chain(bb->width, bb->height, (uint32_t)w, (uint32_t)h, passes) : 0;",
+            "    int count = 0;\n"
+            "    if (w > 0 && h > 0) {\n"
+            "        if (used_metalfx) {\n"
+            "            if (s2_render_aa()) { passes[0] = S2R_FILTER_FXAA; count = 1; }\n"
+            "        } else {\n"
+            "            count = s2r_filter_chain(bb->width, bb->height, (uint32_t)w, (uint32_t)h, passes);\n"
+            "        }\n"
+            "    }\n"
+            "    if (count) {\n"
+            "        GLuint filtered = run_filters(image, passes, count, (uint32_t)w, (uint32_t)h);",
             1
         )
         text = text.replace(

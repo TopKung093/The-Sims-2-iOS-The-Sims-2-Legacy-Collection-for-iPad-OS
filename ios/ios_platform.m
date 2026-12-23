@@ -20,6 +20,7 @@ void s2r_set_cache_dir(const char *p);
 void s2_ios_set_fps_limit(int fps);
 void s2_ios_set_render_scale(int pct);
 void s2_ios_set_upscaler(int enabled);
+void s2_ios_set_fxaa(int enabled);
 void s2_ios_set_msaa(int samples);
 void s2_ios_set_aspect_mode(int mode);
 void s2_ios_update_physical_size(int w, int h);
@@ -41,7 +42,8 @@ static NSString * const kSims2PrefResScale = @"s2_ios_res_scale_v1";
 static NSString * const kSims2PrefTargetFps = @"s2_ios_target_fps_v1";
 static NSString * const kSims2PrefAspectMode = @"s2_ios_aspect_mode_v1"; /* 0=Full iPad, 1=4:3, 2=16:9 */
 static NSString * const kSims2PrefUpscaling = @"s2_ios_upscaling_v1";    /* 0=Off, 1=MetalFX (with CAS fallback) */
-static NSString * const kSims2PrefMsaa = @"s2_ios_msaa_v1";              /* 0=Off, 2=2x MSAA, 4=4x MSAA */
+static NSString * const kSims2PrefMsaa = @"s2_ios_msaa_v1";              /* Legacy fallback: 0/2/4 */
+static NSString * const kSims2PrefAaMode = @"s2_ios_aa_mode_v2";         /* 0=Off, 1=FXAA, 2=2x MSAA, 4=4x MSAA */
 
 static double load_saved_res_scale(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
@@ -73,10 +75,15 @@ static int load_saved_upscaling(void) {
     return [ud integerForKey:kSims2PrefUpscaling] ? 1 : 0;
 }
 
-static int load_saved_msaa(void) {
+static int load_saved_aa_mode(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    NSInteger v = [ud integerForKey:kSims2PrefMsaa];
-    if (v == 2 || v == 4) return (int)v;
+    if ([ud objectForKey:kSims2PrefAaMode]) {
+        NSInteger v = [ud integerForKey:kSims2PrefAaMode];
+        if (v == 0 || v == 1 || v == 2 || v == 4) return (int)v;
+        return 0;
+    }
+    NSInteger legacy = [ud integerForKey:kSims2PrefMsaa];
+    if (legacy == 2 || legacy == 4) return (int)legacy;
     return 0; /* Off default */
 }
 
@@ -205,17 +212,21 @@ static void start_game_once(void) {
         int bootFps = load_saved_target_fps();
         int bootAspect = load_saved_aspect_mode();
         int bootUpscaling = load_saved_upscaling();
-        int bootMsaa = load_saved_msaa();
-        char pctBuf[16], fpsBuf[16], aspBuf[16], upBuf[16], msaaBuf[16];
+        int bootAa = load_saved_aa_mode();
+        int bootFxaa = (bootAa == 1) ? 1 : 0;
+        int bootMsaa = (bootAa == 2 || bootAa == 4) ? bootAa : 0;
+        char pctBuf[16], fpsBuf[16], aspBuf[16], upBuf[16], fxaaBuf[16], msaaBuf[16];
         snprintf(pctBuf, sizeof pctBuf, "%d", bootPct);
         snprintf(fpsBuf, sizeof fpsBuf, "%d", bootFps);
         snprintf(aspBuf, sizeof aspBuf, "%d", bootAspect);
         snprintf(upBuf, sizeof upBuf, "%d", bootUpscaling);
+        snprintf(fxaaBuf, sizeof fxaaBuf, "%d", bootFxaa);
         snprintf(msaaBuf, sizeof msaaBuf, "%d", bootMsaa);
         setenv("S2_RENDER_SCALE", pctBuf, 1);
         setenv("S2_FPS_LIMIT", fpsBuf, 1);
         setenv("S2_ASPECT_MODE", aspBuf, 1);
         setenv("S2_UPSCALER", upBuf, 1);
+        setenv("S2_FXAA", fxaaBuf, 1);
         setenv("S2_MSAA", msaaBuf, 1);
         setenv("PORT_OPTION_UI_FSR", "1", 1);
 
@@ -276,7 +287,7 @@ static void start_game_once(void) {
 @property (nonatomic, assign) int currentTargetFps;
 @property (nonatomic, assign) int currentAspectMode;
 @property (nonatomic, assign) int currentUpscaling;
-@property (nonatomic, assign) int currentMsaa;
+@property (nonatomic, assign) int currentAaMode;
 @property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic, assign) CGPoint lastPan;
 - (void)setDisplayLinkPaused:(BOOL)paused;
@@ -309,29 +320,22 @@ static void start_game_once(void) {
     return b;
 }
 
-- (UIButton *)makeToolbarPillBtn:(NSString *)title symbol:(NSString *)symbolName minWidth:(CGFloat)minWidth tag:(NSInteger)tag {
+- (UIButton *)makeToolbarIconBtn:(NSString *)symbolName accessibilityLabel:(NSString *)label tag:(NSInteger)tag {
     UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
-    cfg.title = title;
-    if (symbolName) {
-        cfg.image = [UIImage systemImageNamed:symbolName];
-        cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIImageSymbolWeightSemibold];
-        cfg.imagePadding = 4;
-    }
+    cfg.title = nil;
+    cfg.image = [UIImage systemImageNamed:symbolName];
+    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightSemibold];
     cfg.baseForegroundColor = [UIColor whiteColor];
-    cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 9, 0, 9);
+    cfg.contentInsets = NSDirectionalEdgeInsetsZero;
     cfg.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
-        NSMutableDictionary<NSAttributedStringKey, id> *attrs = incoming ? [incoming mutableCopy] : [NSMutableDictionary dictionary];
-        attrs[NSFontAttributeName] = [UIFont boldSystemFontOfSize:13];
-        return attrs;
-    };
     cfg.background.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
     cfg.background.cornerRadius = 10;
     cfg.background.strokeWidth = 1.0;
     cfg.background.strokeColor = [[UIColor whiteColor] colorWithAlphaComponent:0.25];
     UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
+    b.accessibilityLabel = label;
     b.tag = tag;
-    [b.widthAnchor constraintGreaterThanOrEqualToConstant:minWidth].active = YES;
+    [b.widthAnchor constraintEqualToConstant:40].active = YES;
     [b.heightAnchor constraintEqualToConstant:34].active = YES;
     return b;
 }
@@ -398,13 +402,14 @@ static void start_game_once(void) {
     ilog("[hud] upscaling=%d", self.currentUpscaling);
 }
 
-- (void)selectMsaa:(int)samples {
-    int clean = (samples == 4) ? 4 : ((samples == 2) ? 2 : 0);
-    self.currentMsaa = clean;
-    [[NSUserDefaults standardUserDefaults] setInteger:clean forKey:kSims2PrefMsaa];
-    s2_ios_set_msaa(clean);
+- (void)selectAaMode:(int)mode {
+    int clean = (mode == 1 || mode == 2 || mode == 4) ? mode : 0;
+    self.currentAaMode = clean;
+    [[NSUserDefaults standardUserDefaults] setInteger:clean forKey:kSims2PrefAaMode];
+    s2_ios_set_fxaa(clean == 1 ? 1 : 0);
+    s2_ios_set_msaa((clean == 2 || clean == 4) ? clean : 0);
     self.gfxBtn.menu = [self buildGfxMenu];
-    ilog("[hud] msaa=%dx", clean);
+    ilog("[hud] aa_mode=%d", clean);
 }
 
 - (UIMenu *)buildGfxMenu {
@@ -474,26 +479,27 @@ static void start_game_once(void) {
                                         options:UIMenuOptionsDisplayInline
                                        children:upscaleActions];
 
-    NSArray<NSDictionary *> *msaaPresets = @[
+    NSArray<NSDictionary *> *aaPresets = @[
         @{ @"title": @"Off",     @"val": @0 },
+        @{ @"title": @"FXAA",    @"val": @1 },
         @{ @"title": @"2x MSAA", @"val": @2 },
         @{ @"title": @"4x MSAA", @"val": @4 },
     ];
-    NSMutableArray<UIAction *> *msaaActions = [NSMutableArray array];
-    for (NSDictionary *p in msaaPresets) {
+    NSMutableArray<UIAction *> *aaActions = [NSMutableArray array];
+    for (NSDictionary *p in aaPresets) {
         int val = [p[@"val"] intValue];
         UIAction *act = [UIAction actionWithTitle:p[@"title"] image:nil identifier:nil handler:^(__kindof UIAction *action) {
             (void)action;
-            [weakSelf selectMsaa:val];
+            [weakSelf selectAaMode:val];
         }];
-        act.state = (self.currentMsaa == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
-        [msaaActions addObject:act];
+        act.state = (self.currentAaMode == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [aaActions addObject:act];
     }
-    UIMenu *msaaMenu = [UIMenu menuWithTitle:@"Anti-Aliasing"
-                                       image:nil
-                                  identifier:nil
-                                     options:UIMenuOptionsDisplayInline
-                                    children:msaaActions];
+    UIMenu *aaMenu = [UIMenu menuWithTitle:@"Anti-Aliasing"
+                                     image:nil
+                                identifier:nil
+                                   options:UIMenuOptionsDisplayInline
+                                  children:aaActions];
 
     NSInteger maxHz = [UIScreen mainScreen].maximumFramesPerSecond;
     NSArray<NSNumber *> *fpsPresets = @[@30, @60, @120];
@@ -516,7 +522,7 @@ static void start_game_once(void) {
                                     options:UIMenuOptionsDisplayInline
                                    children:fpsActions];
 
-    return [UIMenu menuWithTitle:@"Graphics" children:@[aspectMenu, resMenu, upscaleMenu, msaaMenu, fpsMenu]];
+    return [UIMenu menuWithTitle:@"Graphics" children:@[aspectMenu, resMenu, upscaleMenu, aaMenu, fpsMenu]];
 }
 
 - (void)viewDidLoad {
@@ -525,12 +531,12 @@ static void start_game_once(void) {
     self.currentTargetFps = load_saved_target_fps();
     self.currentAspectMode = load_saved_aspect_mode();
     self.currentUpscaling = load_saved_upscaling();
-    self.currentMsaa = load_saved_msaa();
+    self.currentAaMode = load_saved_aa_mode();
 
-    self.cheatsBtn = [self makeToolbarPillBtn:@"Cheats" symbol:@"chevron.left.forwardslash.chevron.right" minWidth:84 tag:10];
+    self.cheatsBtn = [self makeToolbarIconBtn:@"terminal.fill" accessibilityLabel:@"Cheats" tag:10];
     [self.cheatsBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
 
-    self.gfxBtn = [self makeToolbarPillBtn:@"GFX" symbol:@"slider.horizontal.3" minWidth:64 tag:11];
+    self.gfxBtn = [self makeToolbarIconBtn:@"slider.horizontal.3" accessibilityLabel:@"Graphics Settings" tag:11];
     self.gfxBtn.showsMenuAsPrimaryAction = YES;
     self.gfxBtn.menu = [self buildGfxMenu];
 
