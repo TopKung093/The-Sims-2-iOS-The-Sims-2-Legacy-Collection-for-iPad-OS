@@ -304,7 +304,7 @@ def patch_darwin_text(name: str, text: str) -> str:
         text = text.replace(
             "    uint32_t target_colors;       /* colour attachments bound (MRT) */",
             "    uint32_t target_colors;       /* colour attachments bound (MRT) */\n"
-            "    int target_offscreen_rt, target_has_depth;\n"
+            "    int target_offscreen_rt, target_has_depth, target_depth_bits;\n"
             "    uint32_t target_d3dfmt;",
             1
         )
@@ -530,7 +530,7 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    if (offscreen_rt) {\n"
             "        if (zt && zt->width == tw && zt->height == th && zt->ms_samples <= 1) {\n"
             "            k.depth_rb = zt->rb; k.depth_stencil = (uint8_t)(zt->has_stencil != 0);\n"
-            "        } else if (zt || d->dev->st.rs[7]) {\n"
+            "        } else if (zt) {\n"
             "            GLuint _ev = 0;\n"
             "            GLuint _orb = s2_ios_offscreen_depth_rb(tw, th, &_ev);\n"
             "            if (_ev) forget_texture(0, _ev);\n"
@@ -566,7 +566,8 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    G.target_colors = colors;\n"
             "    G.target_offscreen_rt = offscreen_rt;\n"
             "    G.target_d3dfmt = (have && c[0].img) ? c[0].img->d3dfmt : 0;\n"
-            "    G.target_has_depth = (k.depth_rb != 0);",
+            "    G.target_has_depth = (k.depth_rb != 0);\n"
+            "    G.target_depth_bits = (k.depth_rb != 0) ? ((zimg && zimg->gpu == S2R_GPU_D16) ? 16 : (zimg && zimg->gpu == S2R_GPU_D32F) ? 32 : 24) : 0;",
             1
         )
         text = text.replace(
@@ -615,7 +616,8 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    int offscreen_alpha_rt = G.target_offscreen_rt && (G.target_d3dfmt == 21);\n"
             "    memcpy(&key[n++], &raster_scale, 4);\n"
             "    key[n++] = G.target_colors;\n"
-            "    key[n++] = (uint32_t)offscreen_alpha_rt;",
+            "    key[n++] = (uint32_t)offscreen_alpha_rt;\n"
+            "    key[n++] = (uint32_t)G.target_depth_bits;",
             1
         )
         text = text.replace(
@@ -637,6 +639,38 @@ def patch_darwin_text(name: str, text: str) -> str:
             "            glBlendFunc(gl_blend(rs[19]), gl_blend(rs[20]));\n"
             "            glBlendEquation(gl_blend_op(rs[171]));\n"
             "        }",
+            1
+        )
+        text = text.replace(
+            "    if (has_depth && (bias != 0.0f || slope != 0.0f)) {\n"
+            "        glEnable(GL_POLYGON_OFFSET_FILL);\n"
+            "        glPolygonOffset(slope, bias * 16777215.0f);\n"
+            "    } else glDisable(GL_POLYGON_OFFSET_FILL);",
+            "    if (!(bias == bias) || bias > 1.0f || bias < -1.0f) bias = 0.0f;\n"
+            "    if (!(slope == slope) || slope > 64.0f || slope < -64.0f) slope = 0.0f;\n"
+            "    if (has_depth && (bias != 0.0f || slope != 0.0f)) {\n"
+            "        float gl_units, gl_slope = slope;\n"
+            "        if (G.target_depth_bits == 16) {\n"
+            "            gl_units = bias * 65535.0f;\n"
+            "        } else if (bias < 0.0f) {\n"
+            "            /* Apple Silicon Metal backs GL_DEPTH24_STENCIL8 with Depth32Float_Stencil8,\n"
+            "             * where setDepthBias: scales by float32 ULP r(z) = 2^(floor(log2|z|)-23).\n"
+            "             * Compensate for zoomed-in z < 0.5 and GLES->Metal Z-remap so shadows,\n"
+            "             * rugs, and puddles sit cleanly above terrain/floors without Z-fighting. */\n"
+            "            gl_units = bias * 33554432.0f;\n"
+            "            if (gl_units > -4.0f) gl_units = -4.0f;\n"
+            "            if (gl_slope > -1.0f && gl_slope <= 0.0f) gl_slope = -1.0f;\n"
+            "        } else if (bias == 0.0f && slope < 0.0f) {\n"
+            "            gl_units = -2.0f;\n"
+            "        } else {\n"
+            "            gl_units = bias * 16777216.0f;\n"
+            "        }\n"
+            "        glEnable(GL_POLYGON_OFFSET_FILL);\n"
+            "        glPolygonOffset(gl_slope, gl_units);\n"
+            "    } else {\n"
+            "        glDisable(GL_POLYGON_OFFSET_FILL);\n"
+            "        glPolygonOffset(0.0f, 0.0f);\n"
+            "    }",
             1
         )
         text = text.replace(
