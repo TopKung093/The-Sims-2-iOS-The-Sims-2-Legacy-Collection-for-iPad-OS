@@ -69,8 +69,37 @@ def main():
             },
         },
     }
-    icon_src = ROOT / "icon.png"
-    if icon_src.is_file():
+    xcassets = ROOT / "ios/Assets.xcassets"
+    icon_src = ROOT / "ios/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+    if not icon_src.is_file():
+        icon_src = ROOT / "icon.png"
+
+    actool_ok = False
+    if xcassets.is_dir():
+        partial_plist = OUT / "assetcatalog_generated_info.plist"
+        if partial_plist.exists():
+            partial_plist.unlink()
+        actool_cmd = [
+            "xcrun", "actool", str(xcassets),
+            "--compile", str(app_dir),
+            "--platform", "iphoneos",
+            "--minimum-deployment-target", "15.0",
+            "--target-device", "ipad",
+            "--target-device", "iphone",
+            "--app-icon", "AppIcon",
+            "--output-partial-info-plist", str(partial_plist),
+        ]
+        ac_res = subprocess.run(actool_cmd, capture_output=True, text=True)
+        if ac_res.returncode == 0 and partial_plist.is_file():
+            with open(partial_plist, "rb") as pf:
+                partial_info = plistlib.load(pf)
+            info.update(partial_info)
+            actool_ok = True
+            print("Compiled ios/Assets.xcassets (AppIcon) into Assets.car", flush=True)
+        else:
+            print(f"Warning: actool failed ({ac_res.returncode}), falling back to sips: {ac_res.stderr[:400]}", flush=True)
+
+    if not actool_ok and icon_src.is_file():
         for name, px in [
             ("AppIcon60x60@2x.png", 120),
             ("AppIcon60x60@3x.png", 180),
