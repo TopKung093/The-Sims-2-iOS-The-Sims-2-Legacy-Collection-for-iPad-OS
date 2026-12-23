@@ -70,11 +70,12 @@ int s2_ios_consume_memory_trim(void) {
 
 static NSString * const kSims2PrefResScale = @"s2_ios_res_scale_v1";
 static NSString * const kSims2PrefTargetFps = @"s2_ios_target_fps_v1";
-static NSString * const kSims2PrefAspectMode = @"s2_ios_aspect_mode_v1"; /* 0=Full iPad, 1=4:3, 2=16:9 */
-static NSString * const kSims2PrefUpscaling = @"s2_ios_upscaling_v1";    /* 0=Off, 1=MetalFX (with CAS fallback) */
-static NSString * const kSims2PrefMsaa = @"s2_ios_msaa_v1";              /* Legacy fallback: 0/2/4 */
-static NSString * const kSims2PrefAaMode = @"s2_ios_aa_mode_v2";         /* 0=Off, 1=FXAA, 2=2x MSAA, 4=4x MSAA */
-static NSString * const kSims2PrefUiScale = @"s2_ios_ui_scale_mode_v1";  /* 0=Normal (175%), 1=Large (235%) */
+static NSString * const kSims2PrefAspectMode = @"s2_ios_aspect_mode_v1";       /* 0=Full iPad, 1=4:3, 2=16:9 */
+static NSString * const kSims2PrefUpscaling = @"s2_ios_upscaling_v1";          /* Legacy bool fallback: 0=Off, 1=MetalFX */
+static NSString * const kSims2PrefUpscalingMode = @"s2_ios_upscaling_mode_v2"; /* 0=Off, 1=Ultra Quality, 2=Quality, 3=Balanced, 4=Performance, 5=Ultra Performance */
+static NSString * const kSims2PrefMsaa = @"s2_ios_msaa_v1";                    /* Legacy fallback: 0/2/4 */
+static NSString * const kSims2PrefAaMode = @"s2_ios_aa_mode_v2";               /* 0=Off, 1=FXAA, 2=2x MSAA, 4=4x MSAA */
+static NSString * const kSims2PrefUiScale = @"s2_ios_ui_scale_mode_v1";        /* 0=Normal (175%), 1=Large (235%) */
 
 static double load_saved_res_scale(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
@@ -100,10 +101,34 @@ static int load_saved_aspect_mode(void) {
     return 0; /* Full iPad default */
 }
 
-static int load_saved_upscaling(void) {
+static double metalfx_mode_res_scale(int mode) {
+    switch (mode) {
+        case 1: return 1.55; /* Ultra Quality (~77% of 2.0x Retina) */
+        case 2: return 1.35; /* Quality (~67% of 2.0x Retina, default) */
+        case 3: return 1.15; /* Balanced (~58% of 2.0x Retina) */
+        case 4: return 1.00; /* Performance (50% of 2.0x Retina) */
+        case 5: return 0.70; /* Ultra Performance (~35% of 2.0x Retina) */
+        default: return 0.0;
+    }
+}
+
+static int load_saved_upscaling_mode(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    if (![ud objectForKey:kSims2PrefUpscaling]) return 1; /* MetalFX default */
-    return [ud integerForKey:kSims2PrefUpscaling] ? 1 : 0;
+    if ([ud objectForKey:kSims2PrefUpscalingMode]) {
+        NSInteger v = [ud integerForKey:kSims2PrefUpscalingMode];
+        if (v >= 0 && v <= 5) return (int)v;
+        return 2; /* Quality default */
+    }
+    if ([ud objectForKey:kSims2PrefUpscaling]) {
+        return [ud integerForKey:kSims2PrefUpscaling] ? 2 : 0;
+    }
+    return 2; /* MetalFX Quality default */
+}
+
+static double load_effective_res_scale(void) {
+    int mode = load_saved_upscaling_mode();
+    if (mode > 0) return metalfx_mode_res_scale(mode);
+    return load_saved_res_scale();
 }
 
 static int load_saved_aa_mode(void) {
@@ -246,11 +271,13 @@ static void start_game_once(void) {
         s2r_set_cache_dir(shaderCache.UTF8String);
         setenv("S2_PROGRAM_CACHE", "1", 1);
 
-        int bootPct = res_scale_to_pct(load_saved_res_scale());
+        int bootUpscalingMode = load_saved_upscaling_mode();
+        int bootUpscaling = (bootUpscalingMode > 0) ? 1 : 0;
+        double bootResScale = bootUpscaling ? metalfx_mode_res_scale(bootUpscalingMode) : load_saved_res_scale();
+        int bootPct = res_scale_to_pct(bootResScale);
         int bootFps = load_saved_target_fps();
         int bootAspect = load_saved_aspect_mode();
-        int bootUpscaling = load_saved_upscaling();
-        int bootAa = load_saved_aa_mode();
+        int bootAa = bootUpscaling ? 0 : load_saved_aa_mode();
         int bootFxaa = (bootAa == 1) ? 1 : 0;
         int bootMsaa = (bootAa == 2 || bootAa == 4) ? bootAa : 0;
         int bootUiScale = load_saved_ui_scale_mode() ? 235 : 175;
@@ -328,7 +355,7 @@ static void start_game_once(void) {
 @property (nonatomic, assign) double currentResScale;
 @property (nonatomic, assign) int currentTargetFps;
 @property (nonatomic, assign) int currentAspectMode;
-@property (nonatomic, assign) int currentUpscaling;
+@property (nonatomic, assign) int currentUpscalingMode;
 @property (nonatomic, assign) int currentAaMode;
 @property (nonatomic, assign) int currentUiScaleMode;
 @property (nonatomic, strong) CADisplayLink *displayLink;
@@ -412,6 +439,7 @@ static void start_game_once(void) {
 }
 
 - (void)selectResolutionScale:(double)resScale {
+    if (self.currentUpscalingMode > 0) return; /* Locked to Auto (MetalFX) while MetalFX is active */
     self.currentResScale = resScale;
     [[NSUserDefaults standardUserDefaults] setDouble:resScale forKey:kSims2PrefResScale];
     Sims2MetalView *v = (Sims2MetalView *)self.view;
@@ -437,15 +465,33 @@ static void start_game_once(void) {
     ilog("[hud] aspect mode=%d", mode);
 }
 
-- (void)selectUpscaling:(int)mode {
-    self.currentUpscaling = mode ? 1 : 0;
-    [[NSUserDefaults standardUserDefaults] setInteger:self.currentUpscaling forKey:kSims2PrefUpscaling];
-    s2_ios_set_upscaler(self.currentUpscaling);
+- (void)selectUpscalingMode:(int)mode {
+    int clean = (mode >= 0 && mode <= 5) ? mode : 2;
+    self.currentUpscalingMode = clean;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setInteger:clean forKey:kSims2PrefUpscalingMode];
+    [ud setInteger:(clean > 0 ? 1 : 0) forKey:kSims2PrefUpscaling];
+
+    Sims2MetalView *v = (Sims2MetalView *)self.view;
+    if (clean > 0) {
+        double autoScale = metalfx_mode_res_scale(clean);
+        s2_ios_set_upscaler(1);
+        s2_ios_set_fxaa(0);
+        s2_ios_set_msaa(0);
+        [v applyRenderScaleMultiplier:autoScale];
+        ilog("[hud] upscaling_mode=%d (MetalFX autoScale=%.2f pct=%d, AA locked Off)", clean, autoScale, res_scale_to_pct(autoScale));
+    } else {
+        s2_ios_set_upscaler(0);
+        [v applyRenderScaleMultiplier:self.currentResScale];
+        s2_ios_set_fxaa(self.currentAaMode == 1 ? 1 : 0);
+        s2_ios_set_msaa((self.currentAaMode == 2 || self.currentAaMode == 4) ? self.currentAaMode : 0);
+        ilog("[hud] upscaling_mode=0 (Off, manualScale=%.2f pct=%d, aa_mode=%d)", self.currentResScale, res_scale_to_pct(self.currentResScale), self.currentAaMode);
+    }
     self.gfxBtn.menu = [self buildGfxMenu];
-    ilog("[hud] upscaling=%d", self.currentUpscaling);
 }
 
 - (void)selectAaMode:(int)mode {
+    if (self.currentUpscalingMode > 0) return; /* Locked Off while MetalFX is active */
     int clean = (mode == 1 || mode == 2 || mode == 4) ? mode : 0;
     self.currentAaMode = clean;
     [[NSUserDefaults standardUserDefaults] setInteger:clean forKey:kSims2PrefAaMode];
@@ -466,6 +512,8 @@ static void start_game_once(void) {
 
 - (UIMenu *)buildGfxMenu {
     __weak typeof(self) weakSelf = self;
+    BOOL mfxActive = (self.currentUpscalingMode > 0);
+
     NSArray<NSDictionary *> *aspectPresets = @[
         @{ @"title": @"Full iPad", @"val": @0 },
         @{ @"title": @"4:3",       @"val": @1 },
@@ -487,49 +535,62 @@ static void start_game_once(void) {
                                        options:UIMenuOptionsDisplayInline
                                       children:aspectActions];
 
-    NSArray<NSDictionary *> *resPresets = @[
-        @{ @"title": @"1.0x",   @"val": @(1.0) },
-        @{ @"title": @"1.25x",  @"val": @(1.25) },
-        @{ @"title": @"1.5x",   @"val": @(1.5) },
-        @{ @"title": @"Native", @"val": @(0.0) },
-    ];
-    NSMutableArray<UIAction *> *resActions = [NSMutableArray array];
-    for (NSDictionary *p in resPresets) {
-        double val = [p[@"val"] doubleValue];
-        BOOL selected = (val <= 0.0 && self.currentResScale <= 0.0) ||
-                        (val > 0.0 && fabs(self.currentResScale - val) < 0.05);
-        UIAction *act = [UIAction actionWithTitle:p[@"title"] image:nil identifier:nil handler:^(__kindof UIAction *action) {
-            (void)action;
-            [weakSelf selectResolutionScale:val];
-        }];
-        act.state = selected ? UIMenuElementStateOn : UIMenuElementStateOff;
-        [resActions addObject:act];
-    }
-    UIMenu *resMenu = [UIMenu menuWithTitle:@"Render Resolution"
-                                      image:nil
-                                 identifier:nil
-                                    options:UIMenuOptionsDisplayInline
-                                   children:resActions];
-
     NSArray<NSDictionary *> *upscalePresets = @[
-        @{ @"title": @"Off",     @"val": @0 },
-        @{ @"title": @"MetalFX", @"val": @1 },
+        @{ @"title": @"Off",               @"val": @0 },
+        @{ @"title": @"Ultra Quality",     @"val": @1 },
+        @{ @"title": @"Quality",           @"val": @2 },
+        @{ @"title": @"Balanced",          @"val": @3 },
+        @{ @"title": @"Performance",       @"val": @4 },
+        @{ @"title": @"Ultra Performance", @"val": @5 },
     ];
     NSMutableArray<UIAction *> *upscaleActions = [NSMutableArray array];
     for (NSDictionary *p in upscalePresets) {
         int val = [p[@"val"] intValue];
         UIAction *act = [UIAction actionWithTitle:p[@"title"] image:nil identifier:nil handler:^(__kindof UIAction *action) {
             (void)action;
-            [weakSelf selectUpscaling:val];
+            [weakSelf selectUpscalingMode:val];
         }];
-        act.state = (self.currentUpscaling == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
+        act.state = (self.currentUpscalingMode == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
         [upscaleActions addObject:act];
     }
-    UIMenu *upscaleMenu = [UIMenu menuWithTitle:@"Upscaling"
+    UIMenu *upscaleMenu = [UIMenu menuWithTitle:@"Upscaling (MetalFX)"
                                           image:nil
                                      identifier:nil
                                         options:UIMenuOptionsDisplayInline
                                        children:upscaleActions];
+
+    NSMutableArray<UIAction *> *resActions = [NSMutableArray array];
+    if (mfxActive) {
+        UIAction *autoAct = [UIAction actionWithTitle:@"Auto (MetalFX)" image:nil identifier:nil handler:^(__kindof UIAction *action) {
+            (void)action;
+        }];
+        autoAct.state = UIMenuElementStateOn;
+        autoAct.attributes = UIMenuElementAttributesDisabled;
+        [resActions addObject:autoAct];
+    } else {
+        NSArray<NSDictionary *> *resPresets = @[
+            @{ @"title": @"1.0x",   @"val": @(1.0) },
+            @{ @"title": @"1.25x",  @"val": @(1.25) },
+            @{ @"title": @"1.5x",   @"val": @(1.5) },
+            @{ @"title": @"Native", @"val": @(0.0) },
+        ];
+        for (NSDictionary *p in resPresets) {
+            double val = [p[@"val"] doubleValue];
+            BOOL selected = (val <= 0.0 && self.currentResScale <= 0.0) ||
+                            (val > 0.0 && fabs(self.currentResScale - val) < 0.05);
+            UIAction *act = [UIAction actionWithTitle:p[@"title"] image:nil identifier:nil handler:^(__kindof UIAction *action) {
+                (void)action;
+                [weakSelf selectResolutionScale:val];
+            }];
+            act.state = selected ? UIMenuElementStateOn : UIMenuElementStateOff;
+            [resActions addObject:act];
+        }
+    }
+    UIMenu *resMenu = [UIMenu menuWithTitle:@"Render Resolution"
+                                      image:nil
+                                 identifier:nil
+                                    options:UIMenuOptionsDisplayInline
+                                   children:resActions];
 
     NSArray<NSDictionary *> *aaPresets = @[
         @{ @"title": @"Off",     @"val": @0 },
@@ -544,7 +605,12 @@ static void start_game_once(void) {
             (void)action;
             [weakSelf selectAaMode:val];
         }];
-        act.state = (self.currentAaMode == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
+        if (mfxActive) {
+            act.state = (val == 0) ? UIMenuElementStateOn : UIMenuElementStateOff;
+            act.attributes = UIMenuElementAttributesDisabled;
+        } else {
+            act.state = (self.currentAaMode == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
+        }
         [aaActions addObject:act];
     }
     UIMenu *aaMenu = [UIMenu menuWithTitle:@"Anti-Aliasing"
@@ -594,7 +660,7 @@ static void start_game_once(void) {
                                     options:UIMenuOptionsDisplayInline
                                    children:fpsActions];
 
-    return [UIMenu menuWithTitle:@"Graphics" children:@[aspectMenu, resMenu, upscaleMenu, aaMenu, uiScaleMenu, fpsMenu]];
+    return [UIMenu menuWithTitle:@"Graphics" children:@[aspectMenu, upscaleMenu, resMenu, aaMenu, uiScaleMenu, fpsMenu]];
 }
 
 - (void)viewDidLoad {
@@ -602,7 +668,7 @@ static void start_game_once(void) {
     self.currentResScale = load_saved_res_scale();
     self.currentTargetFps = load_saved_target_fps();
     self.currentAspectMode = load_saved_aspect_mode();
-    self.currentUpscaling = load_saved_upscaling();
+    self.currentUpscalingMode = load_saved_upscaling_mode();
     self.currentAaMode = load_saved_aa_mode();
     self.currentUiScaleMode = load_saved_ui_scale_mode();
 

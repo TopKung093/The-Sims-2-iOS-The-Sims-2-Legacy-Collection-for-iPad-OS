@@ -94,13 +94,24 @@ def patch_darwin_text(name: str, text: str) -> str:
             "            }\n"
             "        }",
             "        int swap = img->render_target;\n"
-            "        int force_opaque = (src->format == 22) || (img->render_target && !img->is_backbuffer && !img->screen_sized && w <= 512 && h <= 512);\n"
+            "        int offscreen_thumb = (src->format == 21) && img->render_target && !img->is_backbuffer && !img->screen_sized && w <= 512 && h <= 512;\n"
             "        for (uint32_t y = 0; y < h; ++y) {\n"
             "            const uint8_t *s = buf + (size_t)y * w * 4;\n"
             "            uint8_t *d = (uint8_t *)GPTR(dst_mem + y * dst_pitch);\n"
             "            for (uint32_t x = 0; x < w; ++x) {\n"
-            "                d[4 * x] = s[4 * x + (swap ? 2 : 0)]; d[4 * x + 1] = s[4 * x + 1];\n"
-            "                d[4 * x + 2] = s[4 * x + (swap ? 0 : 2)]; d[4 * x + 3] = force_opaque ? 255 : s[4 * x + 3];\n"
+            "                uint8_t b = s[4 * x + (swap ? 2 : 0)];\n"
+            "                uint8_t g = s[4 * x + 1];\n"
+            "                uint8_t r = s[4 * x + (swap ? 0 : 2)];\n"
+            "                uint8_t a = src->format == 22 ? 255 : s[4 * x + 3];\n"
+            "                if (offscreen_thumb) {\n"
+            "                    if (r <= 24 && g >= 240 && b <= 24) {\n"
+            "                        r = 0; g = 0; b = 0; a = 0;\n"
+            "                    } else if (r != 0 || g != 0 || b != 0) {\n"
+            "                        a = 255;\n"
+            "                    }\n"
+            "                }\n"
+            "                d[4 * x] = b; d[4 * x + 1] = g;\n"
+            "                d[4 * x + 2] = r; d[4 * x + 3] = a;\n"
             "            }\n"
             "        }",
             1
@@ -110,8 +121,15 @@ def patch_darwin_text(name: str, text: str) -> str:
             "            ok = 1;",
             "        if (px && s2r_read_rgba(src, rect, px)) {\n"
             "            s2r_target _rt;\n"
-            "            if (s2r_surface_target(src, &_rt) && _rt.img && _rt.img->render_target && !_rt.img->is_backbuffer && !_rt.img->screen_sized && w <= 512 && h <= 512) {\n"
-            "                for (size_t _i = 0; _i < (size_t)w * (size_t)h; ++_i) px[4 * _i + 3] = 1.0f;\n"
+            "            if (src->format == 21 && s2r_surface_target(src, &_rt) && _rt.img && _rt.img->render_target && !_rt.img->is_backbuffer && !_rt.img->screen_sized && w <= 512 && h <= 512) {\n"
+            "                for (size_t _i = 0; _i < (size_t)w * (size_t)h; ++_i) {\n"
+            "                    float _r = px[4 * _i], _g = px[4 * _i + 1], _b = px[4 * _i + 2];\n"
+            "                    if (_r <= (24.0f / 255.0f) && _g >= (240.0f / 255.0f) && _b <= (24.0f / 255.0f)) {\n"
+            "                        px[4 * _i] = 0.0f; px[4 * _i + 1] = 0.0f; px[4 * _i + 2] = 0.0f; px[4 * _i + 3] = 0.0f;\n"
+            "                    } else if (_r > 0.0f || _g > 0.0f || _b > 0.0f) {\n"
+            "                        px[4 * _i + 3] = 1.0f;\n"
+            "                    }\n"
+            "                }\n"
             "            }\n"
             "            ok = 1;",
             1
@@ -637,6 +655,10 @@ def patch_darwin_text(name: str, text: str) -> str:
         )
         text = text.replace(
             "    clear_rects(flags, clipped, n, color, z, stencil, G.target_colors != 0, zt.img != NULL);",
+            "    if ((flags & 1u) && G.target_offscreen_rt && G.target_d3dfmt == 21 && G.target_w <= 512 && G.target_h <= 512) {\n"
+            "        uint32_t _cr = (color >> 16) & 255u, _cg = (color >> 8) & 255u, _cb = color & 255u;\n"
+            "        if ((_cr == 0u && _cg == 0u && _cb == 0u) || (_cr <= 24u && _cg >= 240u && _cb <= 24u)) color = 0x00000000u;\n"
+            "    }\n"
             "    clear_rects(flags, clipped, n, color, z, stencil, G.target_colors != 0, zt.img != NULL || G.target_has_depth);",
             1
         )
@@ -649,6 +671,15 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    GLuint fbo = target_fbo(dst, &w, &h);",
             "    if (dst && dst->img && dst->img->backend) resolve_core_msaa((gl_tex *)dst->img->backend);\n"
             "    GLuint fbo = target_fbo(dst, &w, &h);",
+            1
+        )
+        text = text.replace(
+            "    clear_rects(1, r, 1, color, 1.0f, 0, 1, 0);",
+            "    if (dst && dst->img && dst->img->render_target && !dst->img->is_backbuffer && !dst->img->screen_sized && dst->img->d3dfmt == 21 && w <= 512 && h <= 512) {\n"
+            "        uint32_t _cr = (color >> 16) & 255u, _cg = (color >> 8) & 255u, _cb = color & 255u;\n"
+            "        if ((_cr == 0u && _cg == 0u && _cb == 0u) || (_cr <= 24u && _cg >= 240u && _cb <= 24u)) color = 0x00000000u;\n"
+            "    }\n"
+            "    clear_rects(1, r, 1, color, 1.0f, 0, 1, 0);",
             1
         )
         text = text.replace(
