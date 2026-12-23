@@ -76,6 +76,8 @@ static NSString * const kSims2PrefUpscalingMode = @"s2_ios_upscaling_mode_v2"; /
 static NSString * const kSims2PrefMsaa = @"s2_ios_msaa_v1";                    /* Legacy fallback: 0/2/4 */
 static NSString * const kSims2PrefAaMode = @"s2_ios_aa_mode_v2";               /* 0=Off, 1=FXAA, 2=2x MSAA, 4=4x MSAA */
 static NSString * const kSims2PrefUiScale = @"s2_ios_ui_scale_mode_v1";        /* 0=Normal (175%), 1=Large (235%) */
+static NSString * const kSims2PrefToolbarOffsetX = @"s2_ios_toolbar_offset_x_v1";
+static NSString * const kSims2PrefToolbarOffsetY = @"s2_ios_toolbar_offset_y_v1";
 
 static double load_saved_res_scale(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
@@ -345,10 +347,15 @@ static void start_game_once(void) {
 #import "ios_metal_view.m"
 
 @interface Sims2ViewController : UIViewController <UIGestureRecognizerDelegate>
+@property (nonatomic, strong) UIView *toolbarContainer;
 @property (nonatomic, strong) UIStackView *toolbar;
 @property (nonatomic, strong) UIButton *orbitBtn;
 @property (nonatomic, strong) UIButton *cheatsBtn;
 @property (nonatomic, strong) UIButton *gfxBtn;
+@property (nonatomic, strong) UIButton *toggleBtn;
+@property (nonatomic, assign) BOOL toolbarCollapsed;
+@property (nonatomic, strong) NSLayoutConstraint *toolbarCenterXConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *toolbarTopConstraint;
 @property (nonatomic, assign) BOOL cheatConsoleOpen;
 @property (nonatomic, assign) BOOL cheatObservedFocusedText;
 @property (nonatomic, assign) uint32_t cheatToggleSeq;
@@ -663,6 +670,52 @@ static void start_game_once(void) {
     return [UIMenu menuWithTitle:@"Graphics" children:@[aspectMenu, upscaleMenu, resMenu, aaMenu, uiScaleMenu, fpsMenu]];
 }
 
+- (void)updateToggleBtnAppearance {
+    UIButtonConfiguration *cfg = [self.toggleBtn.configuration copy];
+    if (!cfg) return;
+    NSString *sym = self.toolbarCollapsed ? @"gamecontroller.fill" : @"chevron.up.circle.fill";
+    cfg.image = [UIImage systemImageNamed:sym];
+    self.toggleBtn.configuration = cfg;
+    self.toggleBtn.accessibilityLabel = self.toolbarCollapsed ? @"Show Toolbar" : @"Hide Toolbar";
+}
+
+- (void)clampToolbarPosition {
+    if (!self.toolbarContainer || !self.toolbarCenterXConstraint || !self.toolbarTopConstraint) return;
+    CGRect safe = self.view.safeAreaLayoutGuide.layoutFrame;
+    if (safe.size.width <= 0 || safe.size.height <= 0) return;
+    CGSize tb = [self.toolbarContainer systemLayoutSizeFittingSize:UILayoutFittingCompressedSize];
+    if (tb.width <= 0 || tb.height <= 0) tb = self.toolbarContainer.bounds.size;
+    CGFloat margin = 8.0;
+    CGFloat maxHalfX = MAX(0.0, (safe.size.width - tb.width) * 0.5 - margin);
+    CGFloat minTop = margin;
+    CGFloat maxTop = MAX(margin, safe.size.height - tb.height - margin);
+    CGFloat cx = self.toolbarCenterXConstraint.constant;
+    CGFloat ty = self.toolbarTopConstraint.constant;
+    if (cx < -maxHalfX) cx = -maxHalfX;
+    if (cx > maxHalfX) cx = maxHalfX;
+    if (ty < minTop) ty = minTop;
+    if (ty > maxTop) ty = maxTop;
+    self.toolbarCenterXConstraint.constant = cx;
+    self.toolbarTopConstraint.constant = ty;
+}
+
+- (void)onToolbarPan:(UIPanGestureRecognizer *)gr {
+    if (!self.toolbarCenterXConstraint || !self.toolbarTopConstraint) return;
+    if (gr.state == UIGestureRecognizerStateBegan || gr.state == UIGestureRecognizerStateChanged) {
+        CGPoint t = [gr translationInView:self.view];
+        [gr setTranslation:CGPointZero inView:self.view];
+        self.toolbarCenterXConstraint.constant += t.x;
+        self.toolbarTopConstraint.constant += t.y;
+        [self clampToolbarPosition];
+        [self.view layoutIfNeeded];
+    } else if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) {
+        [self clampToolbarPosition];
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        [ud setDouble:self.toolbarCenterXConstraint.constant forKey:kSims2PrefToolbarOffsetX];
+        [ud setDouble:self.toolbarTopConstraint.constant forKey:kSims2PrefToolbarOffsetY];
+    }
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.currentResScale = load_saved_res_scale();
@@ -671,6 +724,7 @@ static void start_game_once(void) {
     self.currentUpscalingMode = load_saved_upscaling_mode();
     self.currentAaMode = load_saved_aa_mode();
     self.currentUiScaleMode = load_saved_ui_scale_mode();
+    self.toolbarCollapsed = NO;
 
     self.cheatsBtn = [self makeToolbarIconBtn:@"terminal.fill" accessibilityLabel:@"Cheats" tag:10];
     [self.cheatsBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
@@ -679,6 +733,9 @@ static void start_game_once(void) {
     self.gfxBtn.showsMenuAsPrimaryAction = YES;
     self.gfxBtn.menu = [self buildGfxMenu];
 
+    self.toggleBtn = [self makeToolbarIconBtn:@"chevron.up.circle.fill" accessibilityLabel:@"Hide Toolbar" tag:8];
+    [self.toggleBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
+
     self.orbitBtn = [self makeHudBtn:@"🎥" tag:9];
     NSArray *items = @[
         self.cheatsBtn,
@@ -686,18 +743,40 @@ static void start_game_once(void) {
         self.orbitBtn,
         [self makeHudBtn:@"🧱" tag:1], [self makeHudBtn:@"↻" tag:2], [self makeHudBtn:@"⏸" tag:3],
         [self makeHudBtn:@"1x" tag:4], [self makeHudBtn:@"2x" tag:5], [self makeHudBtn:@"3x" tag:6],
-        [self makeHudBtn:@"⌨️" tag:7], [self makeHudBtn:@"👁" tag:8],
+        [self makeHudBtn:@"⌨️" tag:7], self.toggleBtn,
     ];
     self.toolbar = [[UIStackView alloc] initWithArrangedSubviews:items];
     self.toolbar.axis = UILayoutConstraintAxisHorizontal;
     self.toolbar.spacing = 6;
     self.toolbar.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:self.toolbar];
+
+    self.toolbarContainer = [[UIView alloc] initWithFrame:CGRectZero];
+    self.toolbarContainer.backgroundColor = [UIColor clearColor];
+    self.toolbarContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.toolbarContainer addSubview:self.toolbar];
+    [self.view addSubview:self.toolbarContainer];
+
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    CGFloat savedX = [ud objectForKey:kSims2PrefToolbarOffsetX] ? (CGFloat)[ud doubleForKey:kSims2PrefToolbarOffsetX] : 0.0;
+    CGFloat savedY = [ud objectForKey:kSims2PrefToolbarOffsetY] ? (CGFloat)[ud doubleForKey:kSims2PrefToolbarOffsetY] : 8.0;
+
+    self.toolbarCenterXConstraint = [self.toolbarContainer.centerXAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.centerXAnchor constant:savedX];
+    self.toolbarTopConstraint = [self.toolbarContainer.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:savedY];
 
     [NSLayoutConstraint activateConstraints:@[
-        [self.toolbar.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
-        [self.toolbar.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-12],
+        [self.toolbar.topAnchor constraintEqualToAnchor:self.toolbarContainer.topAnchor],
+        [self.toolbar.bottomAnchor constraintEqualToAnchor:self.toolbarContainer.bottomAnchor],
+        [self.toolbar.leadingAnchor constraintEqualToAnchor:self.toolbarContainer.leadingAnchor],
+        [self.toolbar.trailingAnchor constraintEqualToAnchor:self.toolbarContainer.trailingAnchor],
+        self.toolbarCenterXConstraint,
+        self.toolbarTopConstraint,
     ]];
+
+    UIPanGestureRecognizer *drag = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onToolbarPan:)];
+    drag.cancelsTouchesInView = YES;
+    drag.delaysTouchesBegan = NO;
+    drag.maximumNumberOfTouches = 1;
+    [self.toolbarContainer addGestureRecognizer:drag];
 
     self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLinkTick:)];
     [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
@@ -711,7 +790,8 @@ static void start_game_once(void) {
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    [self.view bringSubviewToFront:self.toolbar];
+    [self clampToolbarPosition];
+    [self.view bringSubviewToFront:self.toolbarContainer];
 }
 
 - (void)onHudBtn:(UIButton *)sender {
@@ -728,7 +808,14 @@ static void start_game_once(void) {
             else [v becomeFirstResponder];
             break;
         case 8:
-            for (UIView *sub in self.toolbar.arrangedSubviews) { if (sub != sender) sub.hidden = !sub.hidden; }
+            self.toolbarCollapsed = !self.toolbarCollapsed;
+            for (UIView *sub in self.toolbar.arrangedSubviews) {
+                if (sub != sender) sub.hidden = self.toolbarCollapsed;
+            }
+            [self updateToggleBtnAppearance];
+            [self.toolbar layoutIfNeeded];
+            [self clampToolbarPosition];
+            [self.view layoutIfNeeded];
             break;
         case 9:
             v.cameraOrbitMode = !v.cameraOrbitMode;
