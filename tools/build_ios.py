@@ -336,7 +336,7 @@ def patch_darwin_text(name: str, text: str) -> str:
         text = text.replace(
             "    uint32_t target_colors;       /* colour attachments bound (MRT) */",
             "    uint32_t target_colors;       /* colour attachments bound (MRT) */\n"
-            "    int target_offscreen_rt, target_has_depth, target_depth_bits;\n"
+            "    int target_offscreen_rt, target_has_depth;\n"
             "    uint32_t target_d3dfmt;",
             1
         )
@@ -406,16 +406,16 @@ def patch_darwin_text(name: str, text: str) -> str:
         text = text.replace(
             "        int powervr = renderer && strstr(renderer, \"PowerVR\") != NULL;\n"
             "        G.persistent_buffers = G.buffer_storage && (!strcmp(choice, \"persistent\") || (powervr && strcmp(choice, \"plain\")));",
-            "        G.persistent_buffers = G.buffer_storage && strcmp(choice, \"plain\") != 0;",
+            "        G.persistent_buffers = (G.gles_minor >= 1) && G.buffer_storage && strcmp(choice, \"plain\") != 0;",
             1
         )
         text = text.replace(
             "    ring_create(&G.uniforms, GL_UNIFORM_BUFFER, RING_CHUNK, 8, align > 0 ? (uint32_t)align : 256);\n"
             "    /* DrawPrimitiveUP data: the interface's quads, a few KiB a frame (8 MiB; 32 before) */\n"
             "    ring_create(&G.stream, GL_ARRAY_BUFFER, 1u << 20, 8, 16);",
-            "    ring_create(&G.uniforms, GL_UNIFORM_BUFFER, 4u << 20, 3, align > 0 ? (uint32_t)align : 256);\n"
-            "    /* Triple-buffered DrawPrimitiveUP shared-memory ring (3 x 2 MiB) */\n"
-            "    ring_create(&G.stream, GL_ARRAY_BUFFER, 2u << 20, 3, 16);",
+            "    ring_create(&G.uniforms, GL_UNIFORM_BUFFER, 2u << 20, 6, align > 0 ? (uint32_t)align : 256);\n"
+            "    /* 6-slot fenced DrawPrimitiveUP shared-memory ring (6 x 1 MiB) */\n"
+            "    ring_create(&G.stream, GL_ARRAY_BUFFER, 1u << 20, 6, 16);",
             1
         )
         text = text.replace(
@@ -432,50 +432,6 @@ def patch_darwin_text(name: str, text: str) -> str:
         text = text.replace(
             "            glMemoryBarrier(GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT_EXT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT | GL_ELEMENT_ARRAY_BARRIER_BIT);",
             "            if (G.gles_minor >= 1) glMemoryBarrier(GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT_EXT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT | GL_ELEMENT_ARRAY_BARRIER_BIT);",
-            1
-        )
-        text = text.replace(
-            "    glBindBuffer(GL_COPY_WRITE_BUFFER, g->name);\n"
-            "    if (mode == S2R_WRITE_DISCARD) glBufferData(GL_COPY_WRITE_BUFFER, g->size, NULL, g->dynamic ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);",
-            "    if (mode == S2R_WRITE_DISCARD && g->dynamic) {\n"
-            "        /* Triple-buffer dynamic VB/IB across 3 shared-memory Metal buffers to avoid per-frame reallocations. */\n"
-            "        GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);\n"
-            "        int free_slot = -1, ready = -1;\n"
-            "        for (int i = 0; i < 2; ++i) {\n"
-            "            if (!g->spare[i]) { if (free_slot < 0) free_slot = i; continue; }\n"
-            "            if (ready >= 0) continue;\n"
-            "            GLenum r = g->spare_fence[i] ? glClientWaitSync(g->spare_fence[i], 0, 0) : GL_ALREADY_SIGNALED;\n"
-            "            if (r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED) ready = i;\n"
-            "        }\n"
-            "        GLuint next_buf = 0;\n"
-            "        if (ready >= 0) {\n"
-            "            next_buf = g->spare[ready];\n"
-            "            if (g->spare_fence[ready]) glDeleteSync(g->spare_fence[ready]);\n"
-            "            g->spare[ready] = 0; g->spare_fence[ready] = 0;\n"
-            "            if (free_slot < 0) free_slot = ready;\n"
-            "        } else if (free_slot >= 0) {\n"
-            "            glGenBuffers(1, &next_buf);\n"
-            "            glBindBuffer(GL_COPY_WRITE_BUFFER, next_buf);\n"
-            "            glBufferData(GL_COPY_WRITE_BUFFER, g->size, NULL, GL_DYNAMIC_DRAW);\n"
-            "        } else {\n"
-            "            /* All 3 slots busy: wait briefly on oldest slot rather than reallocating. */\n"
-            "            free_slot = 0;\n"
-            "            next_buf = g->spare[0];\n"
-            "            if (g->spare_fence[0]) {\n"
-            "                while (glClientWaitSync(g->spare_fence[0], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull) == GL_TIMEOUT_EXPIRED) {}\n"
-            "                glDeleteSync(g->spare_fence[0]);\n"
-            "                g->spare_fence[0] = 0;\n"
-            "            }\n"
-            "            g->spare[0] = 0;\n"
-            "        }\n"
-            "        g->spare[free_slot] = g->name;\n"
-            "        g->spare_fence[free_slot] = fence;\n"
-            "        g->name = next_buf;\n"
-            "        glBindBuffer(GL_COPY_WRITE_BUFFER, g->name);\n"
-            "    } else {\n"
-            "        glBindBuffer(GL_COPY_WRITE_BUFFER, g->name);\n"
-            "        if (mode == S2R_WRITE_DISCARD) glBufferData(GL_COPY_WRITE_BUFFER, g->size, NULL, GL_STATIC_DRAW);\n"
-            "    }",
             1
         )
         text = text.replace(
@@ -745,8 +701,7 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    G.target_colors = colors;\n"
             "    G.target_offscreen_rt = offscreen_rt;\n"
             "    G.target_d3dfmt = (have && c[0].img) ? c[0].img->d3dfmt : 0;\n"
-            "    G.target_has_depth = (k.depth_rb != 0);\n"
-            "    G.target_depth_bits = (k.depth_rb != 0) ? ((zimg && zimg->gpu == S2R_GPU_D16) ? 16 : (zimg && zimg->gpu == S2R_GPU_D32F) ? 32 : 24) : 0;",
+            "    G.target_has_depth = (k.depth_rb != 0);",
             1
         )
         text = text.replace(
@@ -792,11 +747,10 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    memcpy(&key[n++], &raster_scale, 4);\n"
             "    key[n++] = G.target_colors;",
             "    float raster_scale = G.target_offscreen_rt ? 1.0f : (G.target_scale * (d->dev->ui_scale > 0.0f ? d->dev->ui_scale : 1.0f));\n"
-            "    int offscreen_alpha_rt = G.target_offscreen_rt && (G.target_d3dfmt == 21);\n"
+            "    int offscreen_alpha_rt = G.target_offscreen_rt && (G.target_d3dfmt == 21) && G.target_has_depth;\n"
             "    memcpy(&key[n++], &raster_scale, 4);\n"
             "    key[n++] = G.target_colors;\n"
-            "    key[n++] = (uint32_t)offscreen_alpha_rt;\n"
-            "    key[n++] = (uint32_t)G.target_depth_bits;",
+            "    key[n++] = (uint32_t)offscreen_alpha_rt;",
             1
         )
         text = text.replace(
@@ -826,38 +780,6 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    uint32_t cw = rs[168];\n"
             "    int mask_additive_alpha = offscreen_alpha_rt && rs[27] && (rs[20] == 2 || rs[19] == 2);\n"
             "    glColorMask((cw & 1) != 0, (cw & 2) != 0, (cw & 4) != 0, (!mask_additive_alpha) && ((cw & 8) != 0));",
-            1
-        )
-        text = text.replace(
-            "    if (has_depth && (bias != 0.0f || slope != 0.0f)) {\n"
-            "        glEnable(GL_POLYGON_OFFSET_FILL);\n"
-            "        glPolygonOffset(slope, bias * 16777215.0f);\n"
-            "    } else glDisable(GL_POLYGON_OFFSET_FILL);",
-            "    if (!(bias == bias) || bias > 1.0f || bias < -1.0f) bias = 0.0f;\n"
-            "    if (!(slope == slope) || slope > 64.0f || slope < -64.0f) slope = 0.0f;\n"
-            "    if (has_depth && (bias != 0.0f || slope != 0.0f)) {\n"
-            "        float gl_units, gl_slope = slope;\n"
-            "        if (G.target_depth_bits == 16) {\n"
-            "            gl_units = bias * 65535.0f;\n"
-            "        } else if (bias < 0.0f) {\n"
-            "            /* Apple Silicon Metal backs GL_DEPTH24_STENCIL8 with Depth32Float_Stencil8,\n"
-            "             * where setDepthBias: scales by float32 ULP r(z) = 2^(floor(log2|z|)-23).\n"
-            "             * Compensate for zoomed-in z < 0.5 and GLES->Metal Z-remap so shadows,\n"
-            "             * rugs, and puddles sit cleanly above terrain/floors without Z-fighting. */\n"
-            "            gl_units = bias * 33554432.0f;\n"
-            "            if (gl_units > -4.0f) gl_units = -4.0f;\n"
-            "            if (gl_slope > -1.0f && gl_slope <= 0.0f) gl_slope = -1.0f;\n"
-            "        } else if (bias == 0.0f && slope < 0.0f) {\n"
-            "            gl_units = -2.0f;\n"
-            "        } else {\n"
-            "            gl_units = bias * 16777216.0f;\n"
-            "        }\n"
-            "        glEnable(GL_POLYGON_OFFSET_FILL);\n"
-            "        glPolygonOffset(gl_slope, gl_units);\n"
-            "    } else {\n"
-            "        glDisable(GL_POLYGON_OFFSET_FILL);\n"
-            "        glPolygonOffset(0.0f, 0.0f);\n"
-            "    }",
             1
         )
         text = text.replace(
