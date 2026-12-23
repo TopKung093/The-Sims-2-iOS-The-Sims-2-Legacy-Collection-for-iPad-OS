@@ -83,9 +83,12 @@ def main():
     with open(app_dir / "Info.plist", "wb") as f:
         plistlib.dump(info, f)
 
+    lto_cache = OUT / "lto_cache"
+    lto_cache.mkdir(parents=True, exist_ok=True)
     exe = app_dir / "Sims2"
     link_cmd = [
         str(clangxx), "-target", "arm64-apple-ios15.0", "-isysroot", str(sdk_path),
+        "-flto=thin", "-Wl,-cache_path_lto," + str(lto_cache),
         "-Wl,-dead_strip", "-Wl,-force_load", str(OUT / "libsims2_ios.a"),
         "-F" + str(app_dir / "Frameworks"), "-framework", "libEGL", "-framework", "libGLESv2",
         "-framework", "UIKit", "-framework", "Foundation", "-framework", "QuartzCore",

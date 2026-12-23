@@ -106,12 +106,10 @@ def patch_darwin_text(name: str, text: str) -> str:
             "                if (offscreen_thumb) {\n"
             "                    if (r <= 24 && g >= 240 && b <= 24) {\n"
             "                        r = 0; g = 0; b = 0; a = 0;\n"
-            "                    } else if (a == 0) {\n"
+            "                    } else {\n"
             "                        uint8_t _m = r > g ? r : g;\n"
             "                        if (b > _m) _m = b;\n"
-            "                        a = _m;\n"
-            "                    } else if (r != 0 || g != 0 || b != 0) {\n"
-            "                        a = 255;\n"
+            "                        if (_m > a) a = _m;\n"
             "                    }\n"
             "                }\n"
             "                d[4 * x] = b; d[4 * x + 1] = g;\n"
@@ -130,12 +128,10 @@ def patch_darwin_text(name: str, text: str) -> str:
             "                    float _r = px[4 * _i], _g = px[4 * _i + 1], _b = px[4 * _i + 2], _a = px[4 * _i + 3];\n"
             "                    if (_r <= (24.0f / 255.0f) && _g >= (240.0f / 255.0f) && _b <= (24.0f / 255.0f)) {\n"
             "                        px[4 * _i] = 0.0f; px[4 * _i + 1] = 0.0f; px[4 * _i + 2] = 0.0f; px[4 * _i + 3] = 0.0f;\n"
-            "                    } else if (_a <= 0.0f) {\n"
+            "                    } else {\n"
             "                        float _m = _r > _g ? _r : _g;\n"
             "                        if (_b > _m) _m = _b;\n"
-            "                        px[4 * _i + 3] = _m;\n"
-            "                    } else if (_r > 0.0f || _g > 0.0f || _b > 0.0f) {\n"
-            "                        px[4 * _i + 3] = 1.0f;\n"
+            "                        if (_m > _a) px[4 * _i + 3] = _m;\n"
             "                    }\n"
             "                }\n"
             "            }\n"
@@ -152,6 +148,26 @@ def patch_darwin_text(name: str, text: str) -> str:
         text = text.replace(
             "static int ui_fsr,render_aa,render_upscaler;",
             "static _Atomic int ui_fsr;\nstatic _Atomic int render_aa;\nstatic _Atomic int render_upscaler;",
+            1
+        )
+        text = text.replace(
+            "int s2_fps_limit(void) { return fps_limit; }",
+            "static int ios_live_sim_speed(void) {\n"
+            "    unsigned ctx = atomic_load(&touch_context);\n"
+            "    if (!(ctx & S2_TOUCH_LIVE) || (ctx & (S2_TOUCH_MODAL | S2_TOUCH_OPTIONS | S2_TOUCH_LOADING | S2_TOUCH_BUY | S2_TOUCH_BUILD))) return 0;\n"
+            "    if (!void_vm_readable(0xA10CC2ACu, 4)) return 0;\n"
+            "    uint32_t sim = MEM32(0xA10CC2ACu);\n"
+            "    if (!sim || !void_vm_readable(sim, 0x40) || MEM32(sim) != 0xA0DCA99Cu) return 0;\n"
+            "    uint32_t state = MEM32(sim + 0x3C), spd = state & 65535u;\n"
+            "    return (state >> 16) ? 0 : (spd >= 2u && spd <= 4u ? (int)spd - 1 : 0);\n"
+            "}\n"
+            "int s2_fps_limit(void) {\n"
+            "    int base = atomic_load(&fps_limit);\n"
+            "    int spd = ios_live_sim_speed();\n"
+            "    if (spd >= 2) return (base <= 0 || base > 30) ? 30 : base;\n"
+            "    return base;\n"
+            "}\n"
+            "int s2_ios_effective_fps_limit(void) { return s2_fps_limit(); }",
             1
         )
         text = text.replace(
@@ -288,6 +304,14 @@ def patch_darwin_text(name: str, text: str) -> str:
         text = "#include \"ios_gles30_helper.h\"\n" + text
         text = text.replace("minor >= 1 && !G.context", "minor >= 0 && !G.context")
         text = text.replace(
+            "    GLsync fence[RING_CHUNKS];\n} gl_ring;",
+            "    GLsync fence[RING_CHUNKS];\n"
+            "    GLuint slot_buf[RING_CHUNKS];\n"
+            "    uint8_t *slot_ptr[RING_CHUNKS];\n"
+            "} gl_ring;",
+            1
+        )
+        text = text.replace(
             "    int compressed, depth;",
             "    int compressed, depth, has_stencil, mips_dirty, ms_dirty, ms_stale;",
             1
@@ -325,6 +349,145 @@ def patch_darwin_text(name: str, text: str) -> str:
             1
         )
         text = text.replace(
+            "    glGenBuffers(1, &r->name);\n"
+            "    glBindBuffer(GL_COPY_WRITE_BUFFER, r->name);\n"
+            "    if (G.buffer_storage) {\n"
+            "        const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT;\n"
+            "        G.buffer_storage(GL_COPY_WRITE_BUFFER, r->size, NULL, flags);\n"
+            "        r->ptr = (uint8_t *)glMapBufferRange(GL_COPY_WRITE_BUFFER, 0, r->size, flags);\n"
+            "        if (!r->ptr) {\n"
+            "            glDeleteBuffers(1, &r->name);\n"
+            "            glGenBuffers(1, &r->name);\n"
+            "            glBindBuffer(GL_COPY_WRITE_BUFFER, r->name);\n"
+            "        }\n"
+            "    }\n"
+            "    if (!r->ptr) glBufferData(GL_COPY_WRITE_BUFFER, r->size, NULL, GL_DYNAMIC_DRAW);\n"
+            "    return 1;",
+            "    /* Apple Silicon unified memory (MTLResourceStorageModeShared): allocate independent\n"
+            "     * triple-buffered ring slots so CPU writes hit a GPU-idle shared Metal buffer with\n"
+            "     * zero staging copies or stalls. */\n"
+            "    glGenBuffers((GLsizei)r->chunks, r->slot_buf);\n"
+            "    for (uint32_t i = 0; i < r->chunks; ++i) {\n"
+            "        glBindBuffer(GL_COPY_WRITE_BUFFER, r->slot_buf[i]);\n"
+            "        if (G.buffer_storage) {\n"
+            "            const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT_EXT | GL_MAP_COHERENT_BIT_EXT;\n"
+            "            G.buffer_storage(GL_COPY_WRITE_BUFFER, r->chunk_size, NULL, flags);\n"
+            "            r->slot_ptr[i] = (uint8_t *)glMapBufferRange(GL_COPY_WRITE_BUFFER, 0, r->chunk_size, flags);\n"
+            "            if (!r->slot_ptr[i]) {\n"
+            "                glDeleteBuffers(1, &r->slot_buf[i]);\n"
+            "                glGenBuffers(1, &r->slot_buf[i]);\n"
+            "                glBindBuffer(GL_COPY_WRITE_BUFFER, r->slot_buf[i]);\n"
+            "            }\n"
+            "        }\n"
+            "        if (!r->slot_ptr[i]) glBufferData(GL_COPY_WRITE_BUFFER, r->chunk_size, NULL, GL_STREAM_DRAW);\n"
+            "    }\n"
+            "    r->name = r->slot_buf[0];\n"
+            "    r->ptr = r->slot_ptr[0];\n"
+            "    r->used = 0;\n"
+            "    return 1;",
+            1
+        )
+        text = text.replace(
+            "    r->chunk = next;\n"
+            "    r->used = next * r->chunk_size;\n"
+            "    if (r == &G.uniforms) memset(G.last_block_size, 0, sizeof G.last_block_size);",
+            "    r->chunk = next;\n"
+            "    r->name = r->slot_buf[next];\n"
+            "    r->ptr = r->slot_ptr[next];\n"
+            "    r->used = 0;\n"
+            "    if (r == &G.uniforms) memset(G.last_block_size, 0, sizeof G.last_block_size);",
+            1
+        )
+        text = text.replace(
+            "    if (at + aligned > (r->chunk + 1) * r->chunk_size) { ring_next_chunk(r); at = r->used; }",
+            "    if (at + aligned > r->chunk_size) { ring_next_chunk(r); at = 0; }",
+            1
+        )
+        text = text.replace(
+            "        int powervr = renderer && strstr(renderer, \"PowerVR\") != NULL;\n"
+            "        G.persistent_buffers = G.buffer_storage && (!strcmp(choice, \"persistent\") || (powervr && strcmp(choice, \"plain\")));",
+            "        G.persistent_buffers = G.buffer_storage && strcmp(choice, \"plain\") != 0;",
+            1
+        )
+        text = text.replace(
+            "    ring_create(&G.uniforms, GL_UNIFORM_BUFFER, RING_CHUNK, 8, align > 0 ? (uint32_t)align : 256);\n"
+            "    /* DrawPrimitiveUP data: the interface's quads, a few KiB a frame (8 MiB; 32 before) */\n"
+            "    ring_create(&G.stream, GL_ARRAY_BUFFER, 1u << 20, 8, 16);",
+            "    ring_create(&G.uniforms, GL_UNIFORM_BUFFER, 4u << 20, 3, align > 0 ? (uint32_t)align : 256);\n"
+            "    /* Triple-buffered DrawPrimitiveUP shared-memory ring (3 x 2 MiB) */\n"
+            "    ring_create(&G.stream, GL_ARRAY_BUFFER, 2u << 20, 3, 16);",
+            1
+        )
+        text = text.replace(
+            "    G.frame_fence[slot] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);\n"
+            "    G.frame_fence_serial[slot] = G.frame;\n"
+            "    ++G.frame;",
+            "    if (G.uniforms.used > 0) ring_next_chunk(&G.uniforms);\n"
+            "    if (G.stream.used > 0) ring_next_chunk(&G.stream);\n"
+            "    G.frame_fence[slot] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);\n"
+            "    G.frame_fence_serial[slot] = G.frame;\n"
+            "    ++G.frame;",
+            1
+        )
+        text = text.replace(
+            "            glMemoryBarrier(GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT_EXT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT | GL_ELEMENT_ARRAY_BARRIER_BIT);",
+            "            if (G.gles_minor >= 1) glMemoryBarrier(GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT_EXT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT | GL_ELEMENT_ARRAY_BARRIER_BIT);",
+            1
+        )
+        text = text.replace(
+            "    glBindBuffer(GL_COPY_WRITE_BUFFER, g->name);\n"
+            "    if (mode == S2R_WRITE_DISCARD) glBufferData(GL_COPY_WRITE_BUFFER, g->size, NULL, g->dynamic ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);",
+            "    if (mode == S2R_WRITE_DISCARD && g->dynamic) {\n"
+            "        /* Triple-buffer dynamic VB/IB across 3 shared-memory Metal buffers to avoid per-frame reallocations. */\n"
+            "        GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);\n"
+            "        int free_slot = -1, ready = -1;\n"
+            "        for (int i = 0; i < 2; ++i) {\n"
+            "            if (!g->spare[i]) { if (free_slot < 0) free_slot = i; continue; }\n"
+            "            if (ready >= 0) continue;\n"
+            "            GLenum r = g->spare_fence[i] ? glClientWaitSync(g->spare_fence[i], 0, 0) : GL_ALREADY_SIGNALED;\n"
+            "            if (r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED) ready = i;\n"
+            "        }\n"
+            "        GLuint next_buf = 0;\n"
+            "        if (ready >= 0) {\n"
+            "            next_buf = g->spare[ready];\n"
+            "            if (g->spare_fence[ready]) glDeleteSync(g->spare_fence[ready]);\n"
+            "            g->spare[ready] = 0; g->spare_fence[ready] = 0;\n"
+            "            if (free_slot < 0) free_slot = ready;\n"
+            "        } else if (free_slot >= 0) {\n"
+            "            glGenBuffers(1, &next_buf);\n"
+            "            glBindBuffer(GL_COPY_WRITE_BUFFER, next_buf);\n"
+            "            glBufferData(GL_COPY_WRITE_BUFFER, g->size, NULL, GL_DYNAMIC_DRAW);\n"
+            "        } else {\n"
+            "            /* All 3 slots busy: wait briefly on oldest slot rather than reallocating. */\n"
+            "            free_slot = 0;\n"
+            "            next_buf = g->spare[0];\n"
+            "            if (g->spare_fence[0]) {\n"
+            "                while (glClientWaitSync(g->spare_fence[0], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull) == GL_TIMEOUT_EXPIRED) {}\n"
+            "                glDeleteSync(g->spare_fence[0]);\n"
+            "                g->spare_fence[0] = 0;\n"
+            "            }\n"
+            "            g->spare[0] = 0;\n"
+            "        }\n"
+            "        g->spare[free_slot] = g->name;\n"
+            "        g->spare_fence[free_slot] = fence;\n"
+            "        g->name = next_buf;\n"
+            "        glBindBuffer(GL_COPY_WRITE_BUFFER, g->name);\n"
+            "    } else {\n"
+            "        glBindBuffer(GL_COPY_WRITE_BUFFER, g->name);\n"
+            "        if (mode == S2R_WRITE_DISCARD) glBufferData(GL_COPY_WRITE_BUFFER, g->size, NULL, GL_STATIC_DRAW);\n"
+            "    }",
+            1
+        )
+        text = text.replace(
+            "    if (draw->up_vertices) {\n"
+            "        up = ring_put(&G.stream, draw->up_vertices, draw->up_vertex_bytes);",
+            "    if (draw->up_vertices) {\n"
+            "        uint32_t need = draw->up_vertex_bytes + (draw->up_indices ? draw->up_index_bytes : 0u) + 64u;\n"
+            "        if (G.stream.used + need > G.stream.chunk_size) ring_next_chunk(&G.stream);\n"
+            "        up = ring_put(&G.stream, draw->up_vertices, draw->up_vertex_bytes);",
+            1
+        )
+        text = text.replace(
             "    G.msaa_limit = G.msaa_samples;\n"
             "    G.msaa_samples = (uint32_t)s2r_msaa_samples();\n"
             "    if (G.msaa_samples > G.msaa_limit) G.msaa_samples = G.msaa_limit;\n"
@@ -343,6 +506,14 @@ def patch_darwin_text(name: str, text: str) -> str:
         text = text.replace(
             "    if (G.display == EGL_NO_DISPLAY) return;\n    linkers_stop();",
             "    if (G.display == EGL_NO_DISPLAY) return;\n"
+            "    for (uint32_t _i = 0; _i < G.uniforms.chunks; ++_i) {\n"
+            "        if (G.uniforms.slot_buf[_i]) glDeleteBuffers(1, &G.uniforms.slot_buf[_i]);\n"
+            "        if (G.uniforms.fence[_i]) glDeleteSync(G.uniforms.fence[_i]);\n"
+            "    }\n"
+            "    for (uint32_t _i = 0; _i < G.stream.chunks; ++_i) {\n"
+            "        if (G.stream.slot_buf[_i]) glDeleteBuffers(1, &G.stream.slot_buf[_i]);\n"
+            "        if (G.stream.fence[_i]) glDeleteSync(G.stream.fence[_i]);\n"
+            "    }\n"
             "    if (G.seed_prog) { glDeleteProgram(G.seed_prog); G.seed_prog = 0; }\n"
             "    s2_ios_metalfx_reset();\n"
             "    s2_ios_offscreen_depth_reset();\n"
@@ -638,7 +809,7 @@ def patch_darwin_text(name: str, text: str) -> str:
             "            GLenum ceq = gl_blend_op(rs[171]), aeq = ceq;\n"
             "            GLenum sa = GL_ONE, da = GL_ONE_MINUS_SRC_ALPHA;\n"
             "            if (rs[19] == 5 && rs[20] == 6) { sa = GL_ONE; da = GL_ONE_MINUS_SRC_ALPHA; }\n"
-            "            else if (rs[20] == 2) { sa = GL_ZERO; da = GL_ONE; aeq = GL_FUNC_ADD; }\n"
+            "            else if (rs[20] == 2 || rs[19] == 2) { sa = GL_ZERO; da = GL_ONE; aeq = GL_FUNC_ADD; }\n"
             "            else if (rs[19] == 1 || rs[20] == 1 || rs[19] == 9 || rs[19] == 10 || rs[20] == 3 || rs[20] == 4) { sa = GL_ZERO; da = GL_ONE; }\n"
             "            if (rs[171] == 2 || rs[171] == 3) { sa = GL_ZERO; da = GL_ONE; aeq = GL_FUNC_ADD; }\n"
             "            glBlendFuncSeparate(srgb, drgb, sa, da);\n"
@@ -653,7 +824,7 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    uint32_t cw = rs[168];\n"
             "    glColorMask((cw & 1) != 0, (cw & 2) != 0, (cw & 4) != 0, (cw & 8) != 0);",
             "    uint32_t cw = rs[168];\n"
-            "    int mask_additive_alpha = offscreen_alpha_rt && rs[27] && (rs[20] == 2);\n"
+            "    int mask_additive_alpha = offscreen_alpha_rt && rs[27] && (rs[20] == 2 || rs[19] == 2);\n"
             "    glColorMask((cw & 1) != 0, (cw & 2) != 0, (cw & 4) != 0, (!mask_additive_alpha) && ((cw & 8) != 0));",
             1
         )
@@ -1005,7 +1176,7 @@ def main():
     common_flags = [
         "-target", target, "-isysroot", str(sdk_path), "-D_DARWIN_C_SOURCE", "-DVOID_GUEST_BASE=0x7000000000ull", "-D_XOPEN_SOURCE",
         "-fno-strict-aliasing", "-fwrapv", "-ffp-contract=off", "-fno-math-errno",
-        "-fvisibility=hidden", "-ffunction-sections", "-fdata-sections", 
+        "-flto=thin", "-fvisibility=hidden", "-ffunction-sections", "-fdata-sections",
         "-include", "ios/include/ios_compat.h", "-Iios/include",
         "-I" + str(stage_dir / "android/host"),
         "-I" + str(stage_dir / "android/runtime"),
