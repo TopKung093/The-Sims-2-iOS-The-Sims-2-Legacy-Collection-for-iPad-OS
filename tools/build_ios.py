@@ -1048,21 +1048,22 @@ def patch_darwin_text(name: str, text: str) -> str:
             "if (vk_down[0x11]) return 0;\n    int shift = vk_down[0x10] != 0;",
             1
         )
-    # 7. Allow full item description card (sub_A07495DA) during iOS stationary catalog long-press hover
+    # 7. Restore native Sims 2 Buy/Build catalog detail & swatch popup on click (keep viewport fit)
     if name == "sims2_tooltip.c":
         text = text.replace(
             "void sub_A07495DA_lifted(void);\n"
             "void sub_A07495DA(void)\n"
             "{\n"
             "    /* Rewards need the original popup even when the selection is still locked. */\n"
-            "    if (catalog_mode() && !s2_touch_rewards() && product_popup(g_ecx) && explicit_catalog_popup != g_ecx) {",
-            "static _Atomic int ios_catalog_hover_popup = 0;\n"
-            "void s2_ios_set_catalog_hover_popup(int allow) { atomic_store(&ios_catalog_hover_popup, allow != 0); }\n\n"
+            "    if (catalog_mode() && !s2_touch_rewards() && product_popup(g_ecx) && explicit_catalog_popup != g_ecx) {\n"
+            "        g_eax = 0;\n"
+            "        g_esp += 4;\n"
+            "        return;\n"
+            "    }",
             "void sub_A07495DA_lifted(void);\n"
             "void sub_A07495DA(void)\n"
             "{\n"
-            "    /* Rewards need the original popup even when the selection is still locked. */\n"
-            "    if (catalog_mode() && !s2_touch_rewards() && !atomic_load(&ios_catalog_hover_popup) && product_popup(g_ecx) && explicit_catalog_popup != g_ecx) {",
+            "    /* iPadOS uses direct tap-to-click on catalog items so the native detail/swatch panel opens naturally. */",
             1
         )
     return text
