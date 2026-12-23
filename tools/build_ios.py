@@ -106,6 +106,10 @@ def patch_darwin_text(name: str, text: str) -> str:
             "                if (offscreen_thumb) {\n"
             "                    if (r <= 24 && g >= 240 && b <= 24) {\n"
             "                        r = 0; g = 0; b = 0; a = 0;\n"
+            "                    } else if (a == 0) {\n"
+            "                        uint8_t _m = r > g ? r : g;\n"
+            "                        if (b > _m) _m = b;\n"
+            "                        a = _m;\n"
             "                    } else if (r != 0 || g != 0 || b != 0) {\n"
             "                        a = 255;\n"
             "                    }\n"
@@ -123,9 +127,13 @@ def patch_darwin_text(name: str, text: str) -> str:
             "            s2r_target _rt;\n"
             "            if (src->format == 21 && s2r_surface_target(src, &_rt) && _rt.img && _rt.img->render_target && !_rt.img->is_backbuffer && !_rt.img->screen_sized && w <= 512 && h <= 512) {\n"
             "                for (size_t _i = 0; _i < (size_t)w * (size_t)h; ++_i) {\n"
-            "                    float _r = px[4 * _i], _g = px[4 * _i + 1], _b = px[4 * _i + 2];\n"
+            "                    float _r = px[4 * _i], _g = px[4 * _i + 1], _b = px[4 * _i + 2], _a = px[4 * _i + 3];\n"
             "                    if (_r <= (24.0f / 255.0f) && _g >= (240.0f / 255.0f) && _b <= (24.0f / 255.0f)) {\n"
             "                        px[4 * _i] = 0.0f; px[4 * _i + 1] = 0.0f; px[4 * _i + 2] = 0.0f; px[4 * _i + 3] = 0.0f;\n"
+            "                    } else if (_a <= 0.0f) {\n"
+            "                        float _m = _r > _g ? _r : _g;\n"
+            "                        if (_b > _m) _m = _b;\n"
+            "                        px[4 * _i + 3] = _m;\n"
             "                    } else if (_r > 0.0f || _g > 0.0f || _b > 0.0f) {\n"
             "                        px[4 * _i + 3] = 1.0f;\n"
             "                    }\n"
@@ -630,7 +638,7 @@ def patch_darwin_text(name: str, text: str) -> str:
             "            GLenum ceq = gl_blend_op(rs[171]), aeq = ceq;\n"
             "            GLenum sa = GL_ONE, da = GL_ONE_MINUS_SRC_ALPHA;\n"
             "            if (rs[19] == 5 && rs[20] == 6) { sa = GL_ONE; da = GL_ONE_MINUS_SRC_ALPHA; }\n"
-            "            else if (rs[20] == 2) { sa = GL_ONE; da = GL_ONE; }\n"
+            "            else if (rs[20] == 2) { sa = GL_ZERO; da = GL_ONE; aeq = GL_FUNC_ADD; }\n"
             "            else if (rs[19] == 1 || rs[20] == 1 || rs[19] == 9 || rs[19] == 10 || rs[20] == 3 || rs[20] == 4) { sa = GL_ZERO; da = GL_ONE; }\n"
             "            if (rs[171] == 2 || rs[171] == 3) { sa = GL_ZERO; da = GL_ONE; aeq = GL_FUNC_ADD; }\n"
             "            glBlendFuncSeparate(srgb, drgb, sa, da);\n"
@@ -639,6 +647,14 @@ def patch_darwin_text(name: str, text: str) -> str:
             "            glBlendFunc(gl_blend(rs[19]), gl_blend(rs[20]));\n"
             "            glBlendEquation(gl_blend_op(rs[171]));\n"
             "        }",
+            1
+        )
+        text = text.replace(
+            "    uint32_t cw = rs[168];\n"
+            "    glColorMask((cw & 1) != 0, (cw & 2) != 0, (cw & 4) != 0, (cw & 8) != 0);",
+            "    uint32_t cw = rs[168];\n"
+            "    int mask_additive_alpha = offscreen_alpha_rt && rs[27] && (rs[20] == 2);\n"
+            "    glColorMask((cw & 1) != 0, (cw & 2) != 0, (cw & 4) != 0, (!mask_additive_alpha) && ((cw & 8) != 0));",
             1
         )
         text = text.replace(
