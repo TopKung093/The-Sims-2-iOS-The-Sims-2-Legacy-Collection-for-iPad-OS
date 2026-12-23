@@ -195,6 +195,15 @@ def patch_darwin_text(name: str, text: str) -> str:
             "    s2_ui_scale_requested(ui_scale);\n"
             "    void_log(\"[ios-gfx] aspect_mode=%d\", v);\n"
             "}\n"
+            "void s2_ios_set_ui_scale_mode(int large) {\n"
+            "    int v = large ? 235 : 175;\n"
+            "    ui_scale_choice = v;\n"
+            "    atomic_store(&ui_scale, v);\n"
+            "    ui_layout_pending = 1;\n"
+            "    s2_touch_reset_cas_pan();\n"
+            "    s2_ui_scale_requested(v);\n"
+            "    void_log(\"[ios-gfx] ui_scale=%d%% (%s)\", v, large ? \"Large\" : \"Normal\");\n"
+            "}\n"
             "void s2_ios_update_physical_size(int w, int h) {\n"
             "    if (w <= 0 || h <= 0) return;\n"
             "    int lw = w > h ? w : h, lh = w > h ? h : w;\n"
@@ -760,6 +769,12 @@ def patch_darwin_text(name: str, text: str) -> str:
         text = text.replace(
             "    gl_tex *bb = (gl_tex *)shown->backend;\n"
             "    gl_fbo_key fk;",
+            "    if (s2_ios_consume_memory_trim()) {\n"
+            "        s2_ios_metalfx_reset();\n"
+            "        s2_ios_offscreen_depth_reset();\n"
+            "        glFlush();\n"
+            "        glFinish();\n"
+            "    }\n"
             "    gl_tex *bb = (gl_tex *)shown->backend;\n"
             "    resolve_core_msaa(bb);\n"
             "    gl_fbo_key fk;",

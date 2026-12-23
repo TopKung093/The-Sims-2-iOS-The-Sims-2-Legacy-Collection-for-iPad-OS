@@ -14,6 +14,7 @@
 extern const char *void_app_cache_dir(void);
 extern int s2_render_upscaler(void);
 extern int s2_render_aa(void);
+extern int s2_ios_consume_memory_trim(void);
 extern GLuint s2_ios_metalfx_upscale(EGLDisplay dpy, EGLConfig cfg, GLuint src_tex,
                                      uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h);
 extern void s2_ios_metalfx_reset(void);

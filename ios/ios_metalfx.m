@@ -44,28 +44,32 @@
 #define GL_BGRA_EXT 0x80E1
 #endif
 
+#define S2_MFX_RING 3
+
 typedef struct {
     int probed;
     int available;
     int disabled_runtime;
     uint32_t in_w, in_h, out_w, out_h;
+    uint32_t frame_idx;
     EGLDisplay dpy;
     EGLConfig pbuf_cfg;
-    IOSurfaceRef in_surf;
-    IOSurfaceRef out_surf;
-    EGLSurface in_pbuf;
-    EGLSurface out_pbuf;
-    GLuint in_tex;
-    GLuint out_tex;
-    GLuint in_fbo;
+    IOSurfaceRef in_surf[S2_MFX_RING];
+    IOSurfaceRef out_surf[S2_MFX_RING];
+    EGLSurface in_pbuf[S2_MFX_RING];
+    EGLSurface out_pbuf[S2_MFX_RING];
+    GLuint in_tex[S2_MFX_RING];
+    GLuint out_tex[S2_MFX_RING];
+    GLuint in_fbo[S2_MFX_RING];
     GLuint src_fbo;
 } s2_metalfx_gl_state;
 
 static s2_metalfx_gl_state g_mfx = {0};
 static id<MTLDevice> g_mfx_device = nil;
 static id<MTLCommandQueue> g_mfx_queue = nil;
-static id<MTLTexture> g_mfx_in_mtl = nil;
-static id<MTLTexture> g_mfx_out_mtl = nil;
+static id<MTLTexture> g_mfx_in_mtl[S2_MFX_RING];
+static id<MTLTexture> g_mfx_out_mtl[S2_MFX_RING];
+static dispatch_semaphore_t g_mfx_inflight = nil;
 #if S2_HAS_METALFX_SDK
 static id g_mfx_scaler = nil; /* id<MTLFXSpatialScaler> on iOS 16+ */
 #endif
@@ -86,30 +90,33 @@ static IOSurfaceRef s2_mfx_create_iosurface(uint32_t w, uint32_t h) {
 }
 
 static void s2_mfx_release_targets(void) {
-    if (g_mfx.in_fbo) { glDeleteFramebuffers(1, &g_mfx.in_fbo); g_mfx.in_fbo = 0; }
     if (g_mfx.src_fbo) { glDeleteFramebuffers(1, &g_mfx.src_fbo); g_mfx.src_fbo = 0; }
-    if (g_mfx.dpy != EGL_NO_DISPLAY) {
-        if (g_mfx.in_pbuf != EGL_NO_SURFACE) {
-            eglReleaseTexImage(g_mfx.dpy, g_mfx.in_pbuf, EGL_BACK_BUFFER);
-            eglDestroySurface(g_mfx.dpy, g_mfx.in_pbuf);
-            g_mfx.in_pbuf = EGL_NO_SURFACE;
+    for (int i = 0; i < S2_MFX_RING; ++i) {
+        if (g_mfx.in_fbo[i]) { glDeleteFramebuffers(1, &g_mfx.in_fbo[i]); g_mfx.in_fbo[i] = 0; }
+        if (g_mfx.dpy != EGL_NO_DISPLAY) {
+            if (g_mfx.in_pbuf[i] != EGL_NO_SURFACE) {
+                eglReleaseTexImage(g_mfx.dpy, g_mfx.in_pbuf[i], EGL_BACK_BUFFER);
+                eglDestroySurface(g_mfx.dpy, g_mfx.in_pbuf[i]);
+                g_mfx.in_pbuf[i] = EGL_NO_SURFACE;
+            }
+            if (g_mfx.out_pbuf[i] != EGL_NO_SURFACE) {
+                eglReleaseTexImage(g_mfx.dpy, g_mfx.out_pbuf[i], EGL_BACK_BUFFER);
+                eglDestroySurface(g_mfx.dpy, g_mfx.out_pbuf[i]);
+                g_mfx.out_pbuf[i] = EGL_NO_SURFACE;
+            }
         }
-        if (g_mfx.out_pbuf != EGL_NO_SURFACE) {
-            eglReleaseTexImage(g_mfx.dpy, g_mfx.out_pbuf, EGL_BACK_BUFFER);
-            eglDestroySurface(g_mfx.dpy, g_mfx.out_pbuf);
-            g_mfx.out_pbuf = EGL_NO_SURFACE;
-        }
+        if (g_mfx.in_tex[i]) { glDeleteTextures(1, &g_mfx.in_tex[i]); g_mfx.in_tex[i] = 0; }
+        if (g_mfx.out_tex[i]) { glDeleteTextures(1, &g_mfx.out_tex[i]); g_mfx.out_tex[i] = 0; }
+        if (g_mfx.in_surf[i]) { CFRelease(g_mfx.in_surf[i]); g_mfx.in_surf[i] = NULL; }
+        if (g_mfx.out_surf[i]) { CFRelease(g_mfx.out_surf[i]); g_mfx.out_surf[i] = NULL; }
+        g_mfx_in_mtl[i] = nil;
+        g_mfx_out_mtl[i] = nil;
     }
-    if (g_mfx.in_tex) { glDeleteTextures(1, &g_mfx.in_tex); g_mfx.in_tex = 0; }
-    if (g_mfx.out_tex) { glDeleteTextures(1, &g_mfx.out_tex); g_mfx.out_tex = 0; }
-    if (g_mfx.in_surf) { CFRelease(g_mfx.in_surf); g_mfx.in_surf = NULL; }
-    if (g_mfx.out_surf) { CFRelease(g_mfx.out_surf); g_mfx.out_surf = NULL; }
-    g_mfx_in_mtl = nil;
-    g_mfx_out_mtl = nil;
 #if S2_HAS_METALFX_SDK
     g_mfx_scaler = nil;
 #endif
     g_mfx.in_w = g_mfx.in_h = g_mfx.out_w = g_mfx.out_h = 0;
+    g_mfx.frame_idx = 0;
 }
 
 void s2_ios_metalfx_reset(void) {
@@ -167,8 +174,11 @@ static int s2_mfx_probe(EGLDisplay dpy) {
         }
         g_mfx_device = dev;
         g_mfx_queue = q;
+        if (!g_mfx_inflight) {
+            g_mfx_inflight = dispatch_semaphore_create(S2_MFX_RING);
+        }
         g_mfx.available = 1;
-        void_log("[metalfx] Apple MetalFX Spatial Scaler ready on %s", dev.name.UTF8String);
+        void_log("[metalfx] Apple MetalFX Spatial Scaler ready on %s (triple-buffered)", dev.name.UTF8String);
         return 1;
     }
 #endif
@@ -253,48 +263,7 @@ static int s2_mfx_setup(EGLDisplay dpy, EGLConfig cfg, uint32_t in_w, uint32_t i
         }
         g_mfx.pbuf_cfg = use_cfg;
 
-        g_mfx.in_surf = s2_mfx_create_iosurface(in_w, in_h);
-        g_mfx.out_surf = s2_mfx_create_iosurface(out_w, out_h);
-        if (!g_mfx.in_surf || !g_mfx.out_surf) goto fail;
-
-        g_mfx.in_pbuf = s2_mfx_wrap_iosurface(dpy, use_cfg, g_mfx.in_surf, in_w, in_h,
-                                              EGL_IOSURFACE_WRITE_HINT_ANGLE | EGL_IOSURFACE_READ_HINT_ANGLE);
-        g_mfx.out_pbuf = s2_mfx_wrap_iosurface(dpy, use_cfg, g_mfx.out_surf, out_w, out_h,
-                                               EGL_IOSURFACE_READ_HINT_ANGLE);
-        if (g_mfx.in_pbuf == EGL_NO_SURFACE || g_mfx.out_pbuf == EGL_NO_SURFACE) {
-            void_log("[metalfx] IOSurface EGL pbuffer creation failed (0x%04X) -> CAS/FSR1 fallback", eglGetError());
-            goto fail;
-        }
-
-        glActiveTexture(GL_TEXTURE31);
-        glGenTextures(1, &g_mfx.in_tex);
-        glBindTexture(GL_TEXTURE_2D, g_mfx.in_tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        if (!eglBindTexImage(dpy, g_mfx.in_pbuf, EGL_BACK_BUFFER)) goto fail;
-
-        glGenTextures(1, &g_mfx.out_tex);
-        glBindTexture(GL_TEXTURE_2D, g_mfx.out_tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        if (!eglBindTexImage(dpy, g_mfx.out_pbuf, EGL_BACK_BUFFER)) goto fail;
-        glBindTexture(GL_TEXTURE_2D, 0);
-
-        glGenFramebuffers(1, &g_mfx.in_fbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, g_mfx.in_fbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_mfx.in_tex, 0);
-        GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        if (st != GL_FRAMEBUFFER_COMPLETE) {
-            void_log("[metalfx] IOSurface FBO incomplete (0x%04X) -> CAS/FSR1 fallback", st);
-            goto fail;
-        }
         glGenFramebuffers(1, &g_mfx.src_fbo);
-
         MTLTextureDescriptor *inDesc =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                width:in_w
@@ -302,7 +271,6 @@ static int s2_mfx_setup(EGLDisplay dpy, EGLConfig cfg, uint32_t in_w, uint32_t i
                                                            mipmapped:NO];
         inDesc.usage = scaler.colorTextureUsage | MTLTextureUsageShaderRead;
         inDesc.storageMode = MTLStorageModeShared;
-        g_mfx_in_mtl = [g_mfx_device newTextureWithDescriptor:inDesc iosurface:g_mfx.in_surf plane:0];
 
         MTLTextureDescriptor *outDesc =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -311,14 +279,60 @@ static int s2_mfx_setup(EGLDisplay dpy, EGLConfig cfg, uint32_t in_w, uint32_t i
                                                            mipmapped:NO];
         outDesc.usage = scaler.outputTextureUsage | MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
         outDesc.storageMode = MTLStorageModeShared;
-        g_mfx_out_mtl = [g_mfx_device newTextureWithDescriptor:outDesc iosurface:g_mfx.out_surf plane:0];
-        if (!g_mfx_in_mtl || !g_mfx_out_mtl) goto fail;
+
+        glActiveTexture(GL_TEXTURE31);
+        for (int i = 0; i < S2_MFX_RING; ++i) {
+            g_mfx.in_surf[i] = s2_mfx_create_iosurface(in_w, in_h);
+            g_mfx.out_surf[i] = s2_mfx_create_iosurface(out_w, out_h);
+            if (!g_mfx.in_surf[i] || !g_mfx.out_surf[i]) goto fail;
+
+            g_mfx.in_pbuf[i] = s2_mfx_wrap_iosurface(dpy, use_cfg, g_mfx.in_surf[i], in_w, in_h,
+                                                     EGL_IOSURFACE_WRITE_HINT_ANGLE | EGL_IOSURFACE_READ_HINT_ANGLE);
+            g_mfx.out_pbuf[i] = s2_mfx_wrap_iosurface(dpy, use_cfg, g_mfx.out_surf[i], out_w, out_h,
+                                                      EGL_IOSURFACE_READ_HINT_ANGLE);
+            if (g_mfx.in_pbuf[i] == EGL_NO_SURFACE || g_mfx.out_pbuf[i] == EGL_NO_SURFACE) {
+                void_log("[metalfx] IOSurface EGL pbuffer creation failed (0x%04X) -> CAS/FSR1 fallback", eglGetError());
+                goto fail;
+            }
+
+            glGenTextures(1, &g_mfx.in_tex[i]);
+            glBindTexture(GL_TEXTURE_2D, g_mfx.in_tex[i]);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            if (!eglBindTexImage(dpy, g_mfx.in_pbuf[i], EGL_BACK_BUFFER)) goto fail;
+
+            glGenTextures(1, &g_mfx.out_tex[i]);
+            glBindTexture(GL_TEXTURE_2D, g_mfx.out_tex[i]);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            if (!eglBindTexImage(dpy, g_mfx.out_pbuf[i], EGL_BACK_BUFFER)) goto fail;
+            glBindTexture(GL_TEXTURE_2D, 0);
+
+            glGenFramebuffers(1, &g_mfx.in_fbo[i]);
+            glBindFramebuffer(GL_FRAMEBUFFER, g_mfx.in_fbo[i]);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_mfx.in_tex[i], 0);
+            GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            if (st != GL_FRAMEBUFFER_COMPLETE) {
+                void_log("[metalfx] IOSurface FBO incomplete (0x%04X) -> CAS/FSR1 fallback", st);
+                goto fail;
+            }
+
+            g_mfx_in_mtl[i] = [g_mfx_device newTextureWithDescriptor:inDesc iosurface:g_mfx.in_surf[i] plane:0];
+            g_mfx_out_mtl[i] = [g_mfx_device newTextureWithDescriptor:outDesc iosurface:g_mfx.out_surf[i] plane:0];
+            if (!g_mfx_in_mtl[i] || !g_mfx_out_mtl[i]) goto fail;
+        }
 
         g_mfx_scaler = scaler;
         g_mfx.in_w = in_w; g_mfx.in_h = in_h;
         g_mfx.out_w = out_w; g_mfx.out_h = out_h;
+        g_mfx.frame_idx = 0;
         while (glGetError() != GL_NO_ERROR) {}
-        void_log("[metalfx] active %ux%u -> %ux%u (MTLFXSpatialScaler)", in_w, in_h, out_w, out_h);
+        void_log("[metalfx] active %ux%u -> %ux%u (MTLFXSpatialScaler, 3-slot ring)", in_w, in_h, out_w, out_h);
         return 1;
     }
 #else
@@ -339,17 +353,22 @@ GLuint s2_ios_metalfx_upscale(EGLDisplay dpy, EGLConfig cfg, GLuint src_tex,
     if (g_mfx.disabled_runtime) return 0;
     if (!s2_mfx_probe(dpy)) return 0;
     if (g_mfx.in_w != in_w || g_mfx.in_h != in_h || g_mfx.out_w != out_w || g_mfx.out_h != out_h ||
-        g_mfx.dpy != dpy || !g_mfx.out_tex) {
+        g_mfx.dpy != dpy || !g_mfx.out_tex[0]) {
         if (!s2_mfx_setup(dpy, cfg, in_w, in_h, out_w, out_h)) return 0;
     }
 #if S2_HAS_METALFX_SDK
     if (@available(iOS 16.0, *)) {
+        uint32_t slot = g_mfx.frame_idx % S2_MFX_RING;
+        g_mfx.frame_idx = (slot + 1u) % S2_MFX_RING;
         id<MTLFXSpatialScaler> scaler = (id<MTLFXSpatialScaler>)g_mfx_scaler;
-        if (!scaler || !g_mfx_in_mtl || !g_mfx_out_mtl) return 0;
+        if (!scaler || !g_mfx_in_mtl[slot] || !g_mfx_out_mtl[slot]) return 0;
+
+        dispatch_semaphore_t sem = g_mfx_inflight;
+        if (sem) dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
 
         glBindFramebuffer(GL_READ_FRAMEBUFFER, g_mfx.src_fbo);
         glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src_tex, 0);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_mfx.in_fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_mfx.in_fbo[slot]);
         glDisable(GL_SCISSOR_TEST);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glBlitFramebuffer(0, 0, (GLint)in_w, (GLint)in_h, 0, 0, (GLint)in_w, (GLint)in_h,
@@ -359,15 +378,24 @@ GLuint s2_ios_metalfx_upscale(EGLDisplay dpy, EGLConfig cfg, GLuint src_tex,
         glFinish();
 
         @autoreleasepool {
-            scaler.colorTexture = g_mfx_in_mtl;
-            scaler.outputTexture = g_mfx_out_mtl;
+            scaler.colorTexture = g_mfx_in_mtl[slot];
+            scaler.outputTexture = g_mfx_out_mtl[slot];
             id<MTLCommandBuffer> cb = [g_mfx_queue commandBuffer];
-            if (!cb) return 0;
+            if (!cb) {
+                if (sem) dispatch_semaphore_signal(sem);
+                return 0;
+            }
+            if (sem) {
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                    (void)completed;
+                    dispatch_semaphore_signal(sem);
+                }];
+            }
             [scaler encodeToCommandBuffer:cb];
             [cb commit];
             [cb waitUntilCompleted];
         }
-        return g_mfx.out_tex;
+        return g_mfx.out_tex[slot];
     }
 #endif
     return 0;

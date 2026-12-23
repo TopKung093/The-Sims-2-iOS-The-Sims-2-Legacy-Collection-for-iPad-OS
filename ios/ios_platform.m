@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <AVFoundation/AVFoundation.h>
 #include "host.h"
 #include "input.h"
 #include "sims2_settings.h"
@@ -16,6 +17,7 @@
 
 int void_game_main(const char *game, const char *data, const char *images, int selftest);
 void void_process_exit(uint32_t code, int run_detach);
+void void_registry_flush(void);
 void s2r_set_cache_dir(const char *p);
 void s2_ios_set_fps_limit(int fps);
 void s2_ios_set_render_scale(int pct);
@@ -23,7 +25,9 @@ void s2_ios_set_upscaler(int enabled);
 void s2_ios_set_fxaa(int enabled);
 void s2_ios_set_msaa(int samples);
 void s2_ios_set_aspect_mode(int mode);
+void s2_ios_set_ui_scale_mode(int large);
 void s2_ios_update_physical_size(int w, int h);
+void ios_audio_set_paused(int paused);
 extern const char *void_command_line;
 
 static CAMetalLayer *g_metal_layer = nil;
@@ -32,11 +36,37 @@ static int g_win_w = 1280, g_win_h = 800;
 static uint32_t g_window_serial = 1, g_window_acked = 0;
 static _Atomic int g_game_started = 0;
 static _Atomic uint64_t g_audio_pause_state = 0, g_preview_touch_state = 0;
+static _Atomic int g_memory_trim_pending = 0;
 static pthread_mutex_t g_win_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_win_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t g_game_thread;
 static char g_game_dir[1024], g_data_dir[1024], g_images_dir[1024];
 static FILE *g_input_log = NULL;
+
+void ios_audio_ensure_session(void) {
+    @autoreleasepool {
+        AVAudioSession *session = [AVAudioSession sharedInstance];
+        NSError *err = nil;
+        if (![session setCategory:AVAudioSessionCategoryPlayback
+                             mode:AVAudioSessionModeDefault
+                          options:0
+                            error:&err]) {
+            void_log("[audio] AVAudioSession setCategory failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
+        }
+        err = nil;
+        if (![session setActive:YES error:&err]) {
+            void_log("[audio] AVAudioSession setActive failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
+        }
+    }
+}
+
+void s2_ios_request_memory_trim(void) {
+    atomic_store_explicit(&g_memory_trim_pending, 1, memory_order_release);
+}
+
+int s2_ios_consume_memory_trim(void) {
+    return atomic_exchange_explicit(&g_memory_trim_pending, 0, memory_order_acq_rel);
+}
 
 static NSString * const kSims2PrefResScale = @"s2_ios_res_scale_v1";
 static NSString * const kSims2PrefTargetFps = @"s2_ios_target_fps_v1";
@@ -44,6 +74,7 @@ static NSString * const kSims2PrefAspectMode = @"s2_ios_aspect_mode_v1"; /* 0=Fu
 static NSString * const kSims2PrefUpscaling = @"s2_ios_upscaling_v1";    /* 0=Off, 1=MetalFX (with CAS fallback) */
 static NSString * const kSims2PrefMsaa = @"s2_ios_msaa_v1";              /* Legacy fallback: 0/2/4 */
 static NSString * const kSims2PrefAaMode = @"s2_ios_aa_mode_v2";         /* 0=Off, 1=FXAA, 2=2x MSAA, 4=4x MSAA */
+static NSString * const kSims2PrefUiScale = @"s2_ios_ui_scale_mode_v1";  /* 0=Normal (175%), 1=Large (235%) */
 
 static double load_saved_res_scale(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
@@ -85,6 +116,11 @@ static int load_saved_aa_mode(void) {
     NSInteger legacy = [ud integerForKey:kSims2PrefMsaa];
     if (legacy == 2 || legacy == 4) return (int)legacy;
     return 0; /* Off default */
+}
+
+static int load_saved_ui_scale_mode(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    return [ud integerForKey:kSims2PrefUiScale] ? 1 : 0; /* 0=Normal default, 1=Large */
 }
 
 static int res_scale_to_pct(double resScale) {
@@ -190,6 +226,8 @@ static void *game_thread_main(void *arg) {
 static void start_game_once(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        ios_audio_ensure_session();
+
         NSString *docDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         NSString *cacheBase = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
         NSString *baseSims = [docDir stringByAppendingPathComponent:@"Sims2"];
@@ -215,19 +253,23 @@ static void start_game_once(void) {
         int bootAa = load_saved_aa_mode();
         int bootFxaa = (bootAa == 1) ? 1 : 0;
         int bootMsaa = (bootAa == 2 || bootAa == 4) ? bootAa : 0;
-        char pctBuf[16], fpsBuf[16], aspBuf[16], upBuf[16], fxaaBuf[16], msaaBuf[16];
+        int bootUiScale = load_saved_ui_scale_mode() ? 235 : 175;
+        char pctBuf[16], fpsBuf[16], aspBuf[16], upBuf[16], fxaaBuf[16], msaaBuf[16], uiBuf[16];
         snprintf(pctBuf, sizeof pctBuf, "%d", bootPct);
         snprintf(fpsBuf, sizeof fpsBuf, "%d", bootFps);
         snprintf(aspBuf, sizeof aspBuf, "%d", bootAspect);
         snprintf(upBuf, sizeof upBuf, "%d", bootUpscaling);
         snprintf(fxaaBuf, sizeof fxaaBuf, "%d", bootFxaa);
         snprintf(msaaBuf, sizeof msaaBuf, "%d", bootMsaa);
+        snprintf(uiBuf, sizeof uiBuf, "%d", bootUiScale);
         setenv("S2_RENDER_SCALE", pctBuf, 1);
         setenv("S2_FPS_LIMIT", fpsBuf, 1);
         setenv("S2_ASPECT_MODE", aspBuf, 1);
         setenv("S2_UPSCALER", upBuf, 1);
         setenv("S2_FXAA", fxaaBuf, 1);
         setenv("S2_MSAA", msaaBuf, 1);
+        setenv("S2_UI_SCALE", uiBuf, 1);
+        setenv("PORT_OPTION_ADAPTIVE_UI", "1", 1);
         setenv("PORT_OPTION_UI_FSR", "1", 1);
 
         NSString *bootLogPath = [baseSims stringByAppendingPathComponent:@"boot.log"];
@@ -288,6 +330,7 @@ static void start_game_once(void) {
 @property (nonatomic, assign) int currentAspectMode;
 @property (nonatomic, assign) int currentUpscaling;
 @property (nonatomic, assign) int currentAaMode;
+@property (nonatomic, assign) int currentUiScaleMode;
 @property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic, assign) CGPoint lastPan;
 - (void)setDisplayLinkPaused:(BOOL)paused;
@@ -412,6 +455,15 @@ static void start_game_once(void) {
     ilog("[hud] aa_mode=%d", clean);
 }
 
+- (void)selectUiScaleMode:(int)mode {
+    int clean = mode ? 1 : 0;
+    self.currentUiScaleMode = clean;
+    [[NSUserDefaults standardUserDefaults] setInteger:clean forKey:kSims2PrefUiScale];
+    s2_ios_set_ui_scale_mode(clean);
+    self.gfxBtn.menu = [self buildGfxMenu];
+    ilog("[hud] ui_scale_mode=%d", clean);
+}
+
 - (UIMenu *)buildGfxMenu {
     __weak typeof(self) weakSelf = self;
     NSArray<NSDictionary *> *aspectPresets = @[
@@ -501,6 +553,26 @@ static void start_game_once(void) {
                                    options:UIMenuOptionsDisplayInline
                                   children:aaActions];
 
+    NSArray<NSDictionary *> *uiScalePresets = @[
+        @{ @"title": @"Normal", @"val": @0 },
+        @{ @"title": @"Large",  @"val": @1 },
+    ];
+    NSMutableArray<UIAction *> *uiScaleActions = [NSMutableArray array];
+    for (NSDictionary *p in uiScalePresets) {
+        int val = [p[@"val"] intValue];
+        UIAction *act = [UIAction actionWithTitle:p[@"title"] image:nil identifier:nil handler:^(__kindof UIAction *action) {
+            (void)action;
+            [weakSelf selectUiScaleMode:val];
+        }];
+        act.state = (self.currentUiScaleMode == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [uiScaleActions addObject:act];
+    }
+    UIMenu *uiScaleMenu = [UIMenu menuWithTitle:@"Adaptive UI Scale"
+                                          image:nil
+                                     identifier:nil
+                                        options:UIMenuOptionsDisplayInline
+                                       children:uiScaleActions];
+
     NSInteger maxHz = [UIScreen mainScreen].maximumFramesPerSecond;
     NSArray<NSNumber *> *fpsPresets = @[@30, @60, @120];
     NSMutableArray<UIAction *> *fpsActions = [NSMutableArray array];
@@ -522,7 +594,7 @@ static void start_game_once(void) {
                                     options:UIMenuOptionsDisplayInline
                                    children:fpsActions];
 
-    return [UIMenu menuWithTitle:@"Graphics" children:@[aspectMenu, resMenu, upscaleMenu, aaMenu, fpsMenu]];
+    return [UIMenu menuWithTitle:@"Graphics" children:@[aspectMenu, resMenu, upscaleMenu, aaMenu, uiScaleMenu, fpsMenu]];
 }
 
 - (void)viewDidLoad {
@@ -532,6 +604,7 @@ static void start_game_once(void) {
     self.currentAspectMode = load_saved_aspect_mode();
     self.currentUpscaling = load_saved_upscaling();
     self.currentAaMode = load_saved_aa_mode();
+    self.currentUiScaleMode = load_saved_ui_scale_mode();
 
     self.cheatsBtn = [self makeToolbarIconBtn:@"terminal.fill" accessibilityLabel:@"Cheats" tag:10];
     [self.cheatsBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
@@ -682,12 +755,47 @@ static void start_game_once(void) {
 
 @end
 
+static void set_app_paused(BOOL paused, UIWindow *window) {
+    int p = paused ? 1 : 0;
+    void_clock_pause(p);
+    uint64_t state = atomic_load_explicit(&g_audio_pause_state, memory_order_acquire);
+    uint64_t next;
+    do {
+        if ((state & 1u) == (uint64_t)p) break;
+        next = ((state & ~UINT64_C(1)) + 2u) | (uint64_t)p;
+    } while (!atomic_compare_exchange_weak_explicit(&g_audio_pause_state, &state, next,
+                                                    memory_order_acq_rel, memory_order_acquire));
+
+    if (paused) {
+        ios_audio_set_paused(1);
+        s2_ios_request_memory_trim();
+        if ([window.rootViewController isKindOfClass:[Sims2ViewController class]]) {
+            [(Sims2ViewController *)window.rootViewController setDisplayLinkPaused:YES];
+        }
+        if (void_android_game_started()) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                void_files_flush_for_pause();
+                void_registry_flush();
+            });
+        }
+        void_log("[lifecycle] app paused: auto-paused clock/audio and requested Metal cache trim");
+    } else {
+        ios_audio_ensure_session();
+        ios_audio_set_paused(0);
+        if ([window.rootViewController isKindOfClass:[Sims2ViewController class]]) {
+            [(Sims2ViewController *)window.rootViewController setDisplayLinkPaused:NO];
+        }
+        void_log("[lifecycle] app active: AVAudioSession playback active and game resumed");
+    }
+}
+
 @interface Sims2SceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (strong, nonatomic) UIWindow *window;
 @end
 @implementation Sims2SceneDelegate
 - (void)scene:(UIScene *)s willConnectToSession:(UISceneSession *)sess options:(UISceneConnectionOptions *)opt {
     (void)sess; (void)opt;
+    ios_audio_ensure_session();
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)s];
     self.window.rootViewController = [[Sims2ViewController alloc] init];
     [self.window makeKeyAndVisible];
@@ -695,24 +803,66 @@ static void start_game_once(void) {
 }
 - (void)sceneWillResignActive:(UIScene *)s {
     (void)s;
-    atomic_fetch_add(&g_audio_pause_state, 1);
-    if ([self.window.rootViewController isKindOfClass:[Sims2ViewController class]]) {
-        [(Sims2ViewController *)self.window.rootViewController setDisplayLinkPaused:YES];
-    }
+    set_app_paused(YES, self.window);
+}
+- (void)sceneDidEnterBackground:(UIScene *)s {
+    (void)s;
+    set_app_paused(YES, self.window);
 }
 - (void)sceneDidBecomeActive:(UIScene *)s {
     (void)s;
-    atomic_fetch_add(&g_audio_pause_state, 1);
-    if ([self.window.rootViewController isKindOfClass:[Sims2ViewController class]]) {
-        [(Sims2ViewController *)self.window.rootViewController setDisplayLinkPaused:NO];
-    }
+    set_app_paused(NO, self.window);
 }
 @end
 
 @interface Sims2AppDelegate : UIResponder <UIApplicationDelegate>
 @end
 @implementation Sims2AppDelegate
-- (BOOL)application:(UIApplication *)a didFinishLaunchingWithOptions:(NSDictionary *)o { (void)a; (void)o; return YES; }
+- (void)onAudioInterruption:(NSNotification *)note {
+    NSNumber *typeNum = note.userInfo[AVAudioSessionInterruptionTypeKey];
+    if (!typeNum) return;
+    AVAudioSessionInterruptionType type = (AVAudioSessionInterruptionType)typeNum.unsignedIntegerValue;
+    if (type == AVAudioSessionInterruptionTypeBegan) {
+        ios_audio_set_paused(1);
+    } else if (type == AVAudioSessionInterruptionTypeEnded) {
+        ios_audio_ensure_session();
+        if (!(void_audio_pause_state() & 1u)) {
+            ios_audio_set_paused(0);
+        }
+    }
+}
+- (void)onAudioRouteChange:(NSNotification *)note {
+    (void)note;
+    if (!(void_audio_pause_state() & 1u)) {
+        ios_audio_ensure_session();
+        ios_audio_set_paused(0);
+    }
+}
+- (BOOL)application:(UIApplication *)a didFinishLaunchingWithOptions:(NSDictionary *)o {
+    (void)a; (void)o;
+    ios_audio_ensure_session();
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserver:self selector:@selector(onAudioInterruption:) name:AVAudioSessionInterruptionNotification object:[AVAudioSession sharedInstance]];
+    [nc addObserver:self selector:@selector(onAudioRouteChange:) name:AVAudioSessionRouteChangeNotification object:[AVAudioSession sharedInstance]];
+    return YES;
+}
+- (void)applicationWillResignActive:(UIApplication *)a {
+    (void)a;
+    set_app_paused(YES, nil);
+}
+- (void)applicationDidEnterBackground:(UIApplication *)a {
+    (void)a;
+    set_app_paused(YES, nil);
+}
+- (void)applicationDidBecomeActive:(UIApplication *)a {
+    (void)a;
+    set_app_paused(NO, nil);
+}
+- (void)applicationDidReceiveMemoryWarning:(UIApplication *)a {
+    (void)a;
+    s2_ios_request_memory_trim();
+    void_log("[lifecycle] memory warning: requested Metal cache trim");
+}
 - (UISceneConfiguration *)application:(UIApplication *)a configurationForConnectingSceneSession:(UISceneSession *)s options:(UISceneConnectionOptions *)o {
     (void)a; (void)o;
     UISceneConfiguration *c = [[UISceneConfiguration alloc] initWithName:@"Default Configuration" sessionRole:s.role];

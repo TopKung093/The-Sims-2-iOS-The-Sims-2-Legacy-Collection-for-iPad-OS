@@ -199,6 +199,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         CAMetalLayer *ml = (CAMetalLayer *)self.layer;
         ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
         ml.framebufferOnly = YES;
+        ml.maximumDrawableCount = 3;
         [self updateDrawableSize];
         pthread_mutex_lock(&g_win_lock);
         g_metal_layer = ml; g_window_serial++;

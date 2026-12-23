@@ -11,6 +11,8 @@
 #define BUFFER_COUNT 3
 #define BUFFER_FRAMES 1024u
 
+extern void ios_audio_ensure_session(void);
+
 static AudioQueueRef aq;
 static AudioQueueBufferRef aq_buffers[BUFFER_COUNT];
 static uint32_t sample_rate = 48000;
@@ -18,7 +20,9 @@ static uint32_t fifo_guest_addr = 0;
 static _Atomic uint32_t fifo_read_idx = 0;
 static _Atomic uint32_t fifo_write_idx = 0;
 static _Atomic int running = 0;
+static _Atomic int audio_paused = 0;
 static _Atomic int urgent_set = 0;
+static pthread_mutex_t aq_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t wait_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wait_cond = PTHREAD_COND_INITIALIZER;
 
@@ -32,19 +36,23 @@ static void aq_callback(void *user, AudioQueueRef queue, AudioQueueBufferRef buf
     (void)user;
     int16_t *dst = (int16_t *)buf->mAudioData;
     uint32_t frames_needed = BUFFER_FRAMES;
-    uint32_t r = atomic_load_explicit(&fifo_read_idx, memory_order_relaxed);
-    uint32_t w = atomic_load_explicit(&fifo_write_idx, memory_order_acquire);
-    uint32_t avail = w - r;
-    uint32_t to_copy = avail < frames_needed ? avail : frames_needed;
+    uint32_t to_copy = 0;
 
-    if (to_copy > 0 && fifo_guest_addr != 0) {
-        int16_t *src_base = (int16_t *)&MEM8(fifo_guest_addr);
-        for (uint32_t i = 0; i < to_copy; ++i) {
-            uint32_t idx = (r + i) & FIFO_MASK;
-            dst[i * 2]     = src_base[idx * 2];
-            dst[i * 2 + 1] = src_base[idx * 2 + 1];
+    if (!atomic_load_explicit(&audio_paused, memory_order_acquire)) {
+        uint32_t r = atomic_load_explicit(&fifo_read_idx, memory_order_relaxed);
+        uint32_t w = atomic_load_explicit(&fifo_write_idx, memory_order_acquire);
+        uint32_t avail = w - r;
+        to_copy = avail < frames_needed ? avail : frames_needed;
+
+        if (to_copy > 0 && fifo_guest_addr != 0) {
+            int16_t *src_base = (int16_t *)&MEM8(fifo_guest_addr);
+            for (uint32_t i = 0; i < to_copy; ++i) {
+                uint32_t idx = (r + i) & FIFO_MASK;
+                dst[i * 2]     = src_base[idx * 2];
+                dst[i * 2 + 1] = src_base[idx * 2 + 1];
+            }
+            atomic_store_explicit(&fifo_read_idx, r + to_copy, memory_order_release);
         }
-        atomic_store_explicit(&fifo_read_idx, r + to_copy, memory_order_release);
     }
     if (to_copy < frames_needed) {
         memset(dst + to_copy * 2, 0, (frames_needed - to_copy) * 4);
@@ -58,9 +66,30 @@ static void aq_callback(void *user, AudioQueueRef queue, AudioQueueBufferRef buf
 
 void void_audio_log_start(void) {}
 
+void ios_audio_set_paused(int paused) {
+    int want = paused ? 1 : 0;
+    atomic_store_explicit(&audio_paused, want, memory_order_release);
+    pthread_mutex_lock(&aq_lock);
+    if (aq && atomic_load(&running)) {
+        if (want) {
+            AudioQueuePause(aq);
+        } else {
+            ios_audio_ensure_session();
+            OSStatus st = AudioQueueStart(aq, NULL);
+            if (st != noErr) {
+                void_log("[audio] AudioQueueStart resume error=%d", (int)st);
+            }
+            pthread_cond_broadcast(&wait_cond);
+        }
+    }
+    pthread_mutex_unlock(&aq_lock);
+}
+
 uint32_t void_audio_open(uint32_t min_rate, uint32_t max_rate) {
     void_blocking_begin();
     void_audio_close();
+    ios_audio_ensure_session();
+
     sample_rate = 48000;
     if (sample_rate < min_rate) sample_rate = min_rate;
     if (sample_rate > max_rate) sample_rate = max_rate;
@@ -81,31 +110,60 @@ uint32_t void_audio_open(uint32_t min_rate, uint32_t max_rate) {
     fmt.mChannelsPerFrame = 2;
     fmt.mBitsPerChannel = 16;
 
-    if (AudioQueueNewOutput(&fmt, aq_callback, NULL, NULL, NULL, 0, &aq) != noErr) {
-        void_log("[audio] CoreAudio AudioQueueNewOutput failed");
+    pthread_mutex_lock(&aq_lock);
+    OSStatus st = AudioQueueNewOutput(&fmt, aq_callback, NULL, NULL, NULL, 0, &aq);
+    if (st != noErr || !aq) {
+        void_log("[audio] CoreAudio AudioQueueNewOutput failed (%d)", (int)st);
+        aq = NULL;
+        pthread_mutex_unlock(&aq_lock);
         void_blocking_end();
         return 0;
     }
+    AudioQueueSetParameter(aq, kAudioQueueParam_Volume, 1.0f);
     atomic_store(&running, 1);
     for (int i = 0; i < BUFFER_COUNT; ++i) {
-        AudioQueueAllocateBuffer(aq, BUFFER_FRAMES * 4, &aq_buffers[i]);
+        st = AudioQueueAllocateBuffer(aq, BUFFER_FRAMES * 4, &aq_buffers[i]);
+        if (st != noErr || !aq_buffers[i]) {
+            void_log("[audio] AudioQueueAllocateBuffer[%d] failed (%d)", i, (int)st);
+            atomic_store(&running, 0);
+            AudioQueueDispose(aq, true);
+            aq = NULL;
+            pthread_mutex_unlock(&aq_lock);
+            void_blocking_end();
+            return 0;
+        }
         memset(aq_buffers[i]->mAudioData, 0, BUFFER_FRAMES * 4);
         aq_buffers[i]->mAudioDataByteSize = BUFFER_FRAMES * 4;
         AudioQueueEnqueueBuffer(aq, aq_buffers[i], 0, NULL);
     }
-    AudioQueueStart(aq, NULL);
-    void_log("[audio] CoreAudio opened at %u Hz", sample_rate);
+    if (!atomic_load_explicit(&audio_paused, memory_order_acquire)) {
+        st = AudioQueueStart(aq, NULL);
+        if (st != noErr) {
+            void_log("[audio] AudioQueueStart initial failed (%d), reactivating AVAudioSession", (int)st);
+            ios_audio_ensure_session();
+            st = AudioQueueStart(aq, NULL);
+        }
+        void_log("[audio] CoreAudio opened at %u Hz (start=%d)", sample_rate, (int)st);
+    } else {
+        void_log("[audio] CoreAudio opened paused at %u Hz", sample_rate);
+    }
+    pthread_mutex_unlock(&aq_lock);
     void_blocking_end();
     return sample_rate;
 }
 
 void void_audio_close(void) {
-    if (!aq) return;
+    pthread_mutex_lock(&aq_lock);
+    if (!aq) {
+        pthread_mutex_unlock(&aq_lock);
+        return;
+    }
     atomic_store(&running, 0);
     pthread_cond_broadcast(&wait_cond);
     AudioQueueStop(aq, true);
     AudioQueueDispose(aq, true);
     aq = NULL;
+    pthread_mutex_unlock(&aq_lock);
 }
 
 int void_audio_wait(uint32_t timeout_ms) {
