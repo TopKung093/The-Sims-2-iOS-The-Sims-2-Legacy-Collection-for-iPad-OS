@@ -8,14 +8,13 @@ static BOOL is_lot_mode(void) {
     return ctx == S2_TOUCH_LIVE || ctx == S2_TOUCH_BUY || ctx == S2_TOUCH_BUILD;
 }
 
-/* Targeted Inventory hook: cTSUserToolInventoryObject reports tool == 8 while the Sim's
- * Inventory (Backpack) pickup/placement tool is active in Live or Buy Mode. */
-static BOOL is_inventory_tool(void) {
-    return is_lot_mode() && s2_touch_tool() == 8;
-}
-
+/* Buy Mode held object (tool == 2) and Sim Inventory held object (tool == 8)
+ * share the exact same unmodified Buy Mode touch placement/drag/rotate handler.
+ * Selecting the Hand Tool switches tool back to 1 so standard camera pan runs unmodified. */
 static BOOL is_holding_object(void) {
-    return is_buy_or_build_mode() && s2_touch_tool() == 2;
+    int tool = s2_touch_tool();
+    if (is_buy_or_build_mode() && tool == 2) return YES;
+    return is_lot_mode() && tool == 8;
 }
 
 static BOOL is_world_camera_context(void) {
@@ -28,11 +27,10 @@ static BOOL is_pan1_allowed_state(void) {
     if (ctx == S2_TOUCH_TOWN) return YES;
     if (ctx == S2_TOUCH_LIVE || ctx == S2_TOUCH_BUY || ctx == S2_TOUCH_BUILD) {
         int tool = s2_touch_tool();
-        /* Allow 1-finger camera pan on the 3D world with navigation/empty-hand (1), default (0),
-         * or Inventory Hand (8) when NOT touching/dragging inside the bottom Inventory panel.
-         * Preserve native drag for held Buy objects (2), walls/floors/pools/roofs (3),
-         * terrain brushes (4), sledgehammer/bulldoze (5), eyedropper/design (6), lot tools (7). */
-        return (tool == 1 || tool == 0 || tool == 8);
+        /* Allow 1-finger camera pan only with navigation/empty-hand (1) or default (0).
+         * Preserve native drag for held objects (2), walls/floors/pools/roofs (3),
+         * terrain brushes (4), sledgehammer/bulldoze (5), eyedropper/design (6), lot/inventory (7/8). */
+        return (tool == 1 || tool == 0);
     }
     return NO;
 }
@@ -138,11 +136,6 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @property (nonatomic, assign) int pan1PickResult;
 @property (nonatomic, assign) CGPoint pan1LastNorm;
 @property (nonatomic, assign) BOOL catalogRegionTouch;
-@property (nonatomic, assign) BOOL inventoryDragPickup;
-@property (nonatomic, assign) BOOL inventoryPickupReady;
-@property (nonatomic, assign) uint32_t inventoryPickupSeq;
-@property (nonatomic, assign) uint64_t inventoryRotCooldownUntilNs;
-@property (nonatomic, assign) CGPoint inventoryLockedPt;
 @property (nonatomic, assign) CGPoint lastTouchPt;
 @property (nonatomic, strong) dispatch_queue_t pickQueue;
 @property (nonatomic, assign) BOOL pan2Engaged;
@@ -459,16 +452,6 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     void_input_mouse_move(-1, 0);
 }
 
-/* Shared Buy Mode / Inventory "object held on cursor" anchor initializer. */
-- (void)beginBuyAnchorForTouch:(UITouch *)t atPoint:(CGPoint)pt {
-    unfreeze_held_object();
-    [self warpCursorTo:pt];
-    self.buyAnchorTouch = t;
-    self.buyAnchorStartNs = void_monotonic_ns();
-    self.buyRotateLocked = NO;
-    self.buyCancelled = NO;
-}
-
 - (void)endTilt2IfNeeded {
     if (self.tilt2Engaged) {
         void_input_mouse_button(2, 0); /* MiddleUp */
@@ -497,10 +480,6 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 
 - (void)resetTouchState {
     self.touchSeq++;
-    self.inventoryPickupSeq++;
-    self.inventoryDragPickup = NO;
-    self.inventoryPickupReady = YES;
-    self.inventoryRotCooldownUntilNs = 0;
     if (self.pointerButtonDown) {
         void_input_mouse_button(self.pointerButtonIndex, 0);
         self.pointerButtonDown = NO;
@@ -662,47 +641,27 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.pinch2Engaged = NO;
         self.rot2Engaged = NO;
         self.catalogRegionTouch = NO;
-        self.inventoryDragPickup = NO;
-        self.inventoryPickupReady = YES;
-        self.inventoryRotCooldownUntilNs = 0;
-        self.inventoryPickupSeq++;
         self.suppressTap2 = YES;
         if (self.draggingLeft) { void_input_mouse_button(0, 0); self.draggingLeft = NO; }
         return;
     }
     if (all.count == 2 && self.buyAnchorTouch && !self.buyCancelled) {
-        uint64_t nowNs = void_monotonic_ns();
-        uint64_t heldMs = (nowNs - self.buyAnchorStartNs) / 1000000ull;
+        uint64_t heldMs = (void_monotonic_ns() - self.buyAnchorStartNs) / 1000000ull;
         CGPoint cur = [self.buyAnchorTouch locationInView:self];
         CGFloat moved = hypot(cur.x - self.startPt.x, cur.y - self.startPt.y);
         if (heldMs >= 150 || moved >= 15.0) {
             unfreeze_held_object();
-            if (self.inventoryDragPickup) {
-                /* Freeze anchor coordinate and apply 100ms post-rotation cooldown so out-of-sync lift never nudges angle. */
-                self.inventoryLockedPt = self.lastTouchPt;
-                self.inventoryRotCooldownUntilNs = nowNs + 100000000ULL;
-                [self warpCursorTo:self.inventoryLockedPt];
-            } else {
-                [self warpCursorTo:cur];
-            }
+            [self warpCursorTo:cur];
             pulse_key(0xBE); /* '.' rotates furniture 90 deg clockwise */
             return;
         }
         /* Both fingers landed together: fall through to normal 2-finger camera tilt/zoom/rotate */
         self.buyAnchorTouch = nil;
-        self.inventoryDragPickup = NO;
-        self.inventoryPickupReady = YES;
-        self.inventoryRotCooldownUntilNs = 0;
-        self.inventoryPickupSeq++;
     }
     if (all.count == 2) {
         BOOL wasPan1 = self.pan1Engaged;
         self.pan1Engaged = NO;
         self.catalogRegionTouch = NO;
-        self.inventoryDragPickup = NO;
-        self.inventoryPickupReady = YES;
-        self.inventoryRotCooldownUntilNs = 0;
-        self.inventoryPickupSeq++;
         self.multiTouchActive = YES;
         self.pan2Engaged = NO;
         self.pinch2Engaged = NO;
@@ -735,25 +694,23 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     self.pan1Engaged = NO;
     self.pan1PickDone = NO;
     self.pan1PickResult = 0;
-    self.inventoryDragPickup = NO;
-    self.inventoryPickupReady = YES;
-    self.inventoryRotCooldownUntilNs = 0;
-    self.inventoryPickupSeq++;
     self.startPt = pt;
     self.lastTouchPt = pt;
     BOOL buyBuild = is_buy_or_build_mode();
-    BOOL invTool = is_inventory_tool();
-    /* Restrict Inventory hit-testing strictly to the bottom Inventory UI panel;
-     * world touches outside the panel pass straight through to standard camera pan/rotate/zoom. */
-    self.catalogRegionTouch = (buyBuild || invTool) && (pt.y >= self.bounds.size.height * 0.62);
+    self.catalogRegionTouch = buyBuild && (pt.y >= self.bounds.size.height * 0.62);
     if (is_holding_object()) {
-        [self beginBuyAnchorForTouch:t atPoint:pt];
+        unfreeze_held_object();
+        [self warpCursorTo:pt];
+        self.buyAnchorTouch = t;
+        self.buyAnchorStartNs = void_monotonic_ns();
+        self.buyRotateLocked = NO;
+        self.buyCancelled = NO;
         return;
     }
     [self warpCursorTo:pt];
     self.buyAnchorTouch = nil;
     uint32_t seq = self.touchSeq;
-    if (is_pan1_allowed_state() || buyBuild || invTool) {
+    if (is_pan1_allowed_state() || buyBuild) {
         int gx = 0, gy = 0;
         [self mapPoint:pt toX:&gx y:&gy];
         __weak typeof(self) weakSelf = self;
@@ -764,27 +721,25 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
                 if (!strongSelf || strongSelf.touchSeq != seq) return;
                 strongSelf.pan1PickResult = kind;
                 strongSelf.pan1PickDone = YES;
-                if (is_buy_or_build_mode() || is_inventory_tool()) {
+                if (is_buy_or_build_mode()) {
                     if ((kind & 64) != 0) {
                         strongSelf.catalogRegionTouch = YES;
                     } else if (((kind & 3) == 2) || ((kind & 8192) != 0)) {
-                        /* Explicitly picked 3D world floor/object rather than bottom catalog/inventory UI. */
+                        /* Explicitly picked 3D world floor/object rather than bottom catalog UI. */
                         strongSelf.catalogRegionTouch = NO;
                     }
                 }
             });
         });
     }
-    if (!invTool) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            if (self.touchSeq == seq && !self.multiTouchActive && !self.draggingLeft && !self.pan1Engaged &&
-                !self.rot2Engaged && !self.tilt2Engaged && !self.buyAnchorTouch) {
-                [self warpCursorTo:self.startPt];
-                void_input_mouse_button(0, 1);
-                self.draggingLeft = YES;
-            }
-        });
-    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        if (self.touchSeq == seq && !self.multiTouchActive && !self.draggingLeft && !self.pan1Engaged &&
+            !self.rot2Engaged && !self.tilt2Engaged) {
+            [self warpCursorTo:self.startPt];
+            void_input_mouse_button(0, 1);
+            self.draggingLeft = YES;
+        }
+    });
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
@@ -797,17 +752,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     NSArray<UITouch *> *all = e.allTouches.allObjects;
     if (self.buyAnchorTouch) {
         if (!self.buyCancelled) {
-            if (self.inventoryDragPickup) {
-                /* Ignore movement from non-primary fingers or within 100ms of 2nd-finger rotation/lift. */
-                if (![ts containsObject:self.buyAnchorTouch]) return;
-                if (void_monotonic_ns() < self.inventoryRotCooldownUntilNs) return;
-            }
-            CGPoint cur = [self.buyAnchorTouch locationInView:self];
-            if (self.inventoryDragPickup && !self.inventoryPickupReady) {
-                self.lastTouchPt = cur;
-                return;
-            }
             unfreeze_held_object();
+            CGPoint cur = [self.buyAnchorTouch locationInView:self];
             if (self.buyRotateLocked) {
                 [self moveCursorFrom:self.lastBuyPt to:cur];
                 self.lastBuyPt = cur;
@@ -910,7 +856,11 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         /* Finish the pickup click and promote this finger to Buy-mode anchor dragging. */
         void_input_mouse_button(0, 0);
         self.draggingLeft = NO;
-        [self beginBuyAnchorForTouch:t atPoint:pt];
+        unfreeze_held_object();
+        self.buyAnchorTouch = t;
+        self.buyAnchorStartNs = void_monotonic_ns();
+        self.buyRotateLocked = NO;
+        self.buyCancelled = NO;
         [self moveCursorFrom:prevPt to:pt];
         return;
     }
@@ -930,40 +880,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         !(self.pan1PickDone && (((self.pan1PickResult & 3) == 2) || ((self.pan1PickResult & 8192) != 0)));
     if (inCatalog && !self.draggingLeft && !is_holding_object()) {
         if (moved1 >= 10.0) {
-            if (is_inventory_tool()) {
-                /* Surgical Inventory drag hook: click the Inventory slot to attach the item to
-                 * the cursor, then immediately hand off to Buy Mode's exact buyAnchorTouch path
-                 * so dragging and 2nd-finger rotation work 100% identically to Buy Mode. */
-                uint32_t pseq = ++self.inventoryPickupSeq;
-                uint32_t tseq = self.touchSeq;
-                CGPoint originPt = self.startPt;
-                self.inventoryDragPickup = YES;
-                self.inventoryPickupReady = NO;
-                self.inventoryRotCooldownUntilNs = 0;
-                [self beginBuyAnchorForTouch:t atPoint:originPt];
-                void_input_mouse_button(0, 1);
-                __weak typeof(self) weakSelf = self;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    Sims2MetalView *s = weakSelf;
-                    if (!s || s.inventoryPickupSeq != pseq) {
-                        void_input_mouse_button(0, 0);
-                        return;
-                    }
-                    [s warpCursorTo:originPt];
-                    void_input_mouse_button(0, 0);
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                        Sims2MetalView *s2 = weakSelf;
-                        if (!s2 || s2.inventoryPickupSeq != pseq) return;
-                        s2.inventoryPickupReady = YES;
-                        if (s2.buyAnchorTouch && s2.touchSeq == tseq) {
-                            [s2 moveCursorFrom:originPt to:s2.lastTouchPt];
-                        }
-                    });
-                });
-                ilog("[inventory] handed off to Buy Mode anchor path");
-                return;
-            }
-            /* Direct Drag from Buy/Build Catalog to Floor: original 5f60a06 sequence untouched. */
+            /* Direct Drag from Catalog to Floor: LeftDown at initial catalog item, then smooth MouseMove. */
             [self warpCursorTo:self.startPt];
             void_input_mouse_button(0, 1);
             self.draggingLeft = YES;
@@ -1003,65 +920,33 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     if (self.buyAnchorTouch) {
         if (![ts containsObject:self.buyAnchorTouch]) {
-            /* 2nd/3rd finger lifted while primary anchor is still down:
-             * start 100ms post-rotation cooldown for Inventory so lifting two fingers out of sync never nudges angle. */
-            if (self.inventoryDragPickup) {
-                self.inventoryLockedPt = self.lastTouchPt;
-                self.inventoryRotCooldownUntilNs = void_monotonic_ns() + 100000000ULL;
-            }
+            /* 2nd/3rd finger lifted while primary anchor is still down */
             return;
         }
         CGPoint pt = [self.buyAnchorTouch locationInView:self];
         BOOL wasRot = self.buyRotateLocked;
         BOOL wasCancel = self.buyCancelled;
-        BOOL wasInvDrag = self.inventoryDragPickup;
-        BOOL invReady = self.inventoryPickupReady;
-        BOOL inRotCooldown = (void_monotonic_ns() < self.inventoryRotCooldownUntilNs);
-        CGPoint frozenInvPt = inRotCooldown ? self.inventoryLockedPt : self.lastTouchPt;
         CGFloat moved = hypot(pt.x - self.startPt.x, pt.y - self.startPt.y);
         self.buyAnchorTouch = nil;
         self.buyRotateLocked = NO;
         self.buyCancelled = NO;
         self.catalogRegionTouch = NO;
-        self.inventoryDragPickup = NO;
-        self.inventoryPickupReady = YES;
-        self.inventoryRotCooldownUntilNs = 0;
         if (wasCancel) return;
         unfreeze_held_object();
         if (wasRot) {
             [self warpCursorTo:pt];
             void_input_mouse_button(0, 0);
             ilog("[buy] anchor lifted -> placed after rotation");
-        } else if (wasInvDrag) {
-            /* Dragged out of Inventory panel: freeze final cursor coordinate (suppressing any final lift drift)
-             * and send an immediate, zero-movement stationary click (LeftDown + LeftUp with zero gap)
-             * so cTSUserToolInventoryObject places in the exact rotated orientation without spinning. */
-            if (frozenInvPt.y < self.bounds.size.height * 0.62) {
-                if (invReady) {
-                    [self warpCursorTo:frozenInvPt];
-                    void_input_mouse_button(0, 1);
-                    void_input_mouse_button(0, 0);
-                } else {
-                    __weak typeof(self) weakSelf = self;
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(55 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                        Sims2MetalView *s = weakSelf;
-                        if (!s) return;
-                        [s warpCursorTo:frozenInvPt];
-                        void_input_mouse_button(0, 1);
-                        void_input_mouse_button(0, 0);
-                    });
-                }
-            }
         } else if (moved < 10.0) {
             /* Clean immediate Left Click at exact tap coordinates (works for color swatches,
-             * switching catalog items, or tapping the 3D floor/surface to place the held object). */
+             * switching catalog items, Hand Tool button, or tapping the 3D floor to place the held object). */
             [self warpCursorTo:self.startPt];
             void_input_mouse_button(0, 1);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 void_input_mouse_button(0, 0);
             });
         } else {
-            /* Dragged held Buy object across 3D floor: update final cursor position and place cleanly. */
+            /* Dragged held object across 3D floor: update final cursor position and place cleanly. */
             [self moveCursorFrom:self.lastTouchPt to:pt];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(16 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 void_input_mouse_button(0, 1);
@@ -1113,16 +998,10 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         /* Direct Tap: immediately send a clean Left Click at the exact tap coordinates. */
         CGPoint clickPt = (moved < 10.0) ? self.startPt : pt;
         [self warpCursorTo:clickPt];
-        if (is_inventory_tool() && clickPt.y < self.bounds.size.height * 0.62) {
-            /* Zero-gap stationary placement click for Inventory items on the 3D lot. */
-            void_input_mouse_button(0, 1);
+        void_input_mouse_button(0, 1);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
             void_input_mouse_button(0, 0);
-        } else {
-            void_input_mouse_button(0, 1);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                void_input_mouse_button(0, 0);
-            });
-        }
+        });
     }
 }
 
