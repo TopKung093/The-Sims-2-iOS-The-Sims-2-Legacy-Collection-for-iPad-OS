@@ -13,8 +13,23 @@ static BOOL is_lot_mode(void) {
     return ctx == S2_TOUCH_LIVE || ctx == S2_TOUCH_BUY || ctx == S2_TOUCH_BUILD;
 }
 
+/* Live Mode with the Sim Inventory open: the game switches to the inventory-object (8) or
+ * held-object (2) tool and the simulation is paused (time index 0). Only then do we route
+ * touches through the Buy Mode controls. */
+static BOOL is_inventory_paused_mode(void) {
+    if (!is_live_mode()) return NO;
+    int tool = s2_touch_tool();
+    if (tool != 8 && tool != 2) return NO;
+    return s2_touch_time_index() == 0;
+}
+
+/* Single condition shared by every Buy Mode object pickup / drag / rotate / camera path. */
+static BOOL is_buy_path_mode(void) {
+    return is_buy_or_build_mode() || is_inventory_paused_mode();
+}
+
 static BOOL is_holding_object(void) {
-    return is_buy_or_build_mode() && s2_touch_tool() == 2;
+    return is_buy_path_mode() && s2_touch_tool() == 2;
 }
 
 static BOOL is_world_camera_context(void) {
@@ -147,6 +162,7 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
 @property (nonatomic, assign) BOOL liveInventoryItemAttached;
 @property (nonatomic, assign) BOOL liveLeftDown;
 @property (nonatomic, assign) BOOL liveRightDown;
+@property (nonatomic, assign) BOOL inventoryPausedActive;
 
 @property (nonatomic, assign) BOOL multiTouchActive;
 @property (nonatomic, assign) BOOL pan1Engaged;
@@ -186,6 +202,7 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
 @property (nonatomic, assign) CGFloat lastPinchDist;
 - (void)applyRenderScalePct:(int)pct;
 - (void)resetTouchState;
+- (void)syncInventoryPausedMode;
 - (void)clearCheatPreview;
 @end
 
@@ -622,6 +639,16 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
     }
 }
 
+/* Leaving the paused Sim Inventory (closed or unpaused): release any held mouse button and
+ * drop primaryTouch so Live Mode controls start untouched. */
+- (void)syncInventoryPausedMode {
+    BOOL active = is_inventory_paused_mode();
+    if (self.inventoryPausedActive && !active) {
+        [self resetTouchState];
+    }
+    self.inventoryPausedActive = active;
+}
+
 - (void)resetTouchState {
     self.touchSeq++;
     [self resetLiveTouchState];
@@ -760,6 +787,7 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+    [self syncInventoryPausedMode];
     atomic_store(&g_preview_touch_state, (void_monotonic_ns() & ~UINT64_C(1)) | 1u);
     if (self.onCanvasTouchBegan) self.onCanvasTouchBegan();
     self.touchSeq++;
@@ -777,7 +805,7 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
         }
     }
     NSArray<UITouch *> *all = e.allTouches.allObjects;
-    if (self.liveState != LiveTouchStateIdle || (!self.cameraOrbitMode && is_live_mode())) {
+    if (self.liveState != LiveTouchStateIdle || (!self.cameraOrbitMode && is_live_mode() && !is_inventory_paused_mode())) {
         if (self.liveState == LiveTouchStateWaitAllTouchesUp) {
             return;
         }

@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <time.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -42,6 +43,10 @@ static uint32_t g_window_serial = 1, g_window_acked = 0;
 static _Atomic int g_game_started = 0;
 static _Atomic uint64_t g_audio_pause_state = 0, g_preview_touch_state = 0;
 static _Atomic int g_memory_trim_pending = 0;
+/* Set while the app is resigning active / backgrounded (e.g. top-edge swipe on iPadOS): the render
+ * thread must not encode, present or commit anything, so the window surface is withheld. */
+static _Atomic int g_isAppSuspended = 0;
+static __weak UIViewController *g_root_vc = nil;
 static pthread_mutex_t g_win_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_win_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t g_game_thread;
@@ -239,14 +244,15 @@ uint64_t void_audio_pause_state(void) { return atomic_load_explicit(&g_audio_pau
 void void_android_gpu_strings(const char *r, const char *v) { void_log("[ios-gpu] %s | %s", r ? r : "", v ? v : ""); }
 void *void_android_window_current(uint32_t *serial, int wait) {
     pthread_mutex_lock(&g_win_lock);
-    while (wait && !g_metal_layer) pthread_cond_wait(&g_win_cond, &g_win_lock);
+    while (wait && (!g_metal_layer || atomic_load(&g_isAppSuspended))) pthread_cond_wait(&g_win_cond, &g_win_lock);
     if (serial) *serial = g_window_serial;
-    void *w = (__bridge void *)g_metal_layer;
+    /* Suspended: no window, so the renderer drops its surface and skips every present. */
+    void *w = atomic_load(&g_isAppSuspended) ? NULL : (__bridge void *)g_metal_layer;
     pthread_mutex_unlock(&g_win_lock);
     return w;
 }
 void *void_android_window_acquire(uint32_t *serial) { return void_android_window_current(serial, 0); }
-void void_android_window_ack(uint32_t serial) { pthread_mutex_lock(&g_win_lock); g_window_acked = serial; pthread_mutex_unlock(&g_win_lock); }
+void void_android_window_ack(uint32_t serial) { pthread_mutex_lock(&g_win_lock); g_window_acked = serial; pthread_cond_broadcast(&g_win_cond); pthread_mutex_unlock(&g_win_lock); }
 void void_android_screen_size(int *w, int *h) {
     pthread_mutex_lock(&g_win_lock);
     if (w) *w = g_native_w;
@@ -461,10 +467,11 @@ static void start_game_once(void) {
     Sims2MetalView *mv = [[Sims2MetalView alloc] initWithFrame:[UIScreen mainScreen].bounds];
     mv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.view = mv;
+    g_root_vc = self;
 }
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
-- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeTop | UIRectEdgeBottom; }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b { (void)a; (void)b; return YES; }
 
 - (UIButton *)makeToolbarIconBtn:(NSString *)symbolName accessibilityLabel:(NSString *)label tag:(NSInteger)tag {
@@ -593,6 +600,7 @@ static void start_game_once(void) {
             [self applyToolbarCollapsedStateAnimated:YES];
         }
         if (!void_android_game_started()) return;
+        if ([self.view isKindOfClass:[Sims2MetalView class]]) [(Sims2MetalView *)self.view syncInventoryPausedMode];
         int maxHz = [self displayMaxHz];
         s2_perf_resolved_t res = s2_ios_resolve_perf_mode(
             self.currentPerfMode, self.currentTargetFps, maxHz,
@@ -1283,9 +1291,31 @@ static void start_game_once(void) {
 
 @end
 
+/* Hand the renderer a "no window" state and wait (bounded) until it has dropped its surface. The
+ * renderer's synchronous Metal work finishes before it acks, so nothing is in flight on return,
+ * and while suspended nothing is encoded, presented or committed. */
+static void ios_detach_window_for_suspend(void) {
+    pthread_mutex_lock(&g_win_lock);
+    uint32_t serial = ++g_window_serial;
+    pthread_cond_broadcast(&g_win_cond);
+    if (void_android_game_started()) {
+        struct timespec dl;
+        clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_nsec += 500 * 1000000L;
+        dl.tv_sec += dl.tv_nsec / 1000000000L;
+        dl.tv_nsec %= 1000000000L;
+        while (g_window_acked != serial) {
+            if (pthread_cond_timedwait(&g_win_cond, &g_win_lock, &dl) != 0) break;
+        }
+    }
+    pthread_mutex_unlock(&g_win_lock);
+}
+
 static void set_app_paused(BOOL paused, UIWindow *window) {
     @autoreleasepool {
         int p = paused ? 1 : 0;
+        UIViewController *rootVC = [window.rootViewController isKindOfClass:[Sims2ViewController class]] ? window.rootViewController : g_root_vc;
+        int wasSuspended = atomic_exchange(&g_isAppSuspended, p);
         void_clock_pause(p);
         uint64_t state = atomic_load_explicit(&g_audio_pause_state, memory_order_acquire);
         uint64_t next;
@@ -1298,9 +1328,11 @@ static void set_app_paused(BOOL paused, UIWindow *window) {
         if (paused) {
             ios_audio_set_paused(1);
             s2_ios_request_memory_trim();
-            if ([window.rootViewController isKindOfClass:[Sims2ViewController class]]) {
-                [(Sims2ViewController *)window.rootViewController handleAppDidPause];
+            if ([rootVC isKindOfClass:[Sims2ViewController class]]) {
+                /* Releases any held mouse button, resets primaryTouch and pauses the display link. */
+                [(Sims2ViewController *)rootVC handleAppDidPause];
             }
+            if (!wasSuspended) ios_detach_window_for_suspend();
             if (void_android_game_started()) {
                 UIApplication *app = [UIApplication sharedApplication];
                 __block UIBackgroundTaskIdentifier bgTask = UIBackgroundTaskInvalid;
@@ -1327,8 +1359,15 @@ static void set_app_paused(BOOL paused, UIWindow *window) {
         } else {
             ios_audio_ensure_session();
             ios_audio_set_paused(0);
-            if ([window.rootViewController isKindOfClass:[Sims2ViewController class]]) {
-                [(Sims2ViewController *)window.rootViewController setDisplayLinkPaused:NO];
+            /* Hand the window back (new serial) so the renderer recreates its surface, then resume. */
+            if (wasSuspended) {
+                pthread_mutex_lock(&g_win_lock);
+                g_window_serial++;
+                pthread_cond_broadcast(&g_win_cond);
+                pthread_mutex_unlock(&g_win_lock);
+            }
+            if ([rootVC isKindOfClass:[Sims2ViewController class]]) {
+                [(Sims2ViewController *)rootVC setDisplayLinkPaused:NO];
             }
             void_log("[lifecycle] app active: AVAudioSession playback active and game resumed");
         }
