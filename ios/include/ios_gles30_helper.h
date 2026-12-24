@@ -18,6 +18,7 @@ extern int s2_ios_consume_memory_trim(void);
 extern GLuint s2_ios_metalfx_upscale(EGLDisplay dpy, EGLConfig cfg, GLuint src_tex,
                                      uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h);
 extern int s2_ios_framegen_active(void);
+extern int s2_ios_framegen_should_emit(uint64_t frame_dt_ns);
 extern GLuint s2_ios_framegen_interpolate(EGLDisplay dpy, EGLConfig cfg, GLuint curr_tex,
                                           uint32_t w, uint32_t h);
 extern void void_android_frame_presented(void);

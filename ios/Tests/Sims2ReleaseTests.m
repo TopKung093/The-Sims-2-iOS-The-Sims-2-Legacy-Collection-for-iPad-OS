@@ -66,17 +66,20 @@
     XCTAssertEqual(gx, 1366);
     XCTAssertEqual(gy, 1024);
 
-    /* Frame Gen active normally, bypassed under Low Power Mode or Serious thermal */
-    s2_perf_resolved_t ok = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 0, S2_THERMAL_NOMINAL, 1);
-    XCTAssertEqual(ok.base_sim_fps, 30);
-    XCTAssertEqual(ok.display_fps, 60);
+    /* Frame Gen active with unlocked 60 FPS base (120Hz ProMotion -> 120 FPS output), bypassed under LPM or Serious thermal */
+    s2_perf_resolved_t ok = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 120, 0, S2_THERMAL_NOMINAL, 1);
+    XCTAssertEqual(ok.base_sim_fps, 60);
+    XCTAssertEqual(ok.display_fps, 120);
     XCTAssertEqual(ok.frame_gen_active, 1);
+    XCTAssertEqual(ok.enforce_metalfx, 1);
 
-    s2_perf_resolved_t lpm = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 1, S2_THERMAL_NOMINAL, 1);
+    s2_perf_resolved_t lpm = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 120, 1, S2_THERMAL_NOMINAL, 1);
+    XCTAssertEqual(lpm.base_sim_fps, 60);
     XCTAssertEqual(lpm.frame_gen_active, 0);
     XCTAssertEqual(lpm.bypassed_for_power, 1);
 
-    s2_perf_resolved_t hot = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 0, S2_THERMAL_SERIOUS, 1);
+    s2_perf_resolved_t hot = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 120, 0, S2_THERMAL_SERIOUS, 1);
+    XCTAssertEqual(hot.base_sim_fps, 60);
     XCTAssertEqual(hot.frame_gen_active, 0);
     XCTAssertEqual(hot.bypassed_for_power, 1);
 }

@@ -189,31 +189,40 @@ static void test_upscaling_coords_and_framegen(void) {
     s2_ios_map_touch_to_game(683.0, 512.0, 1366.0, 1024.0, 2732, 1536, &gx, &gy);
     CHECK(gx == 1366 && gy == 768); /* Exact center */
 
-    /* Frame Gen + Low Power Mode + Thermal bypass resolution */
+    /* Frame Gen + Low Power Mode + Thermal bypass resolution (never artificially throttles FG to 30 FPS) */
     s2_perf_resolved_t r;
 
-    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 0, S2_THERMAL_NOMINAL, 1);
-    CHECK(r.base_sim_fps == 30 && r.display_fps == 60 && r.frame_gen_active == 1 && r.bypassed_for_power == 0);
+    /* 60Hz display: unlocked 60 FPS base + MetalFX enforced + adaptive dip smoothing */
+    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 60, 0, S2_THERMAL_NOMINAL, 1);
+    CHECK(r.base_sim_fps == 60 && r.display_fps == 60 && r.frame_gen_active == 1 && r.enforce_metalfx == 1 && r.bypassed_for_power == 0);
 
-    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 1, S2_THERMAL_NOMINAL, 1);
+    /* 120Hz ProMotion display: unlocked 60 FPS base -> 120 FPS interpolated output */
+    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 120, 0, S2_THERMAL_NOMINAL, 1);
+    CHECK(r.base_sim_fps == 60 && r.display_fps == 120 && r.frame_gen_active == 1 && r.enforce_metalfx == 1 && r.bypassed_for_power == 0);
+
+    /* Low Power Mode: bypasses FG cleanly while keeping smooth 60 FPS + MetalFX */
+    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 120, 1, S2_THERMAL_NOMINAL, 1);
+    CHECK(r.base_sim_fps == 60 && r.display_fps == 60 && r.frame_gen_active == 0 && r.enforce_metalfx == 1 && r.bypassed_for_power == 1);
+
+    /* Serious thermal: bypasses FG cleanly while keeping 60 FPS + MetalFX */
+    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 120, 0, S2_THERMAL_SERIOUS, 1);
+    CHECK(r.base_sim_fps == 60 && r.display_fps == 60 && r.frame_gen_active == 0 && r.bypassed_for_power == 1);
+
+    /* Critical thermal: drops to 30 FPS for device safety */
+    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 120, 0, S2_THERMAL_CRITICAL, 1);
     CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0 && r.bypassed_for_power == 1);
 
-    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 0, S2_THERMAL_SERIOUS, 1);
-    CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0 && r.bypassed_for_power == 1);
+    /* Unsupported GPU: stays smooth 60 FPS without FG */
+    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 60, 0, S2_THERMAL_NOMINAL, 0);
+    CHECK(r.base_sim_fps == 60 && r.display_fps == 60 && r.frame_gen_active == 0 && r.bypassed_for_power == 0);
 
-    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 0, S2_THERMAL_CRITICAL, 1);
-    CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0 && r.bypassed_for_power == 1);
+    r = s2_ios_resolve_perf_mode(S2_PERF_30_ECO, 60, 60, 0, S2_THERMAL_NOMINAL, 1);
+    CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0 && r.enforce_metalfx == 1);
 
-    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 0, S2_THERMAL_NOMINAL, 0);
-    CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0 && r.bypassed_for_power == 0);
-
-    r = s2_ios_resolve_perf_mode(S2_PERF_30_ECO, 60, 0, S2_THERMAL_NOMINAL, 1);
-    CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0);
-
-    r = s2_ios_resolve_perf_mode(S2_PERF_60_NATIVE, 120, 0, S2_THERMAL_SERIOUS, 1);
+    r = s2_ios_resolve_perf_mode(S2_PERF_60_NATIVE, 120, 120, 0, S2_THERMAL_SERIOUS, 1);
     CHECK(r.base_sim_fps == 60 && r.display_fps == 60 && r.frame_gen_active == 0);
 
-    r = s2_ios_resolve_perf_mode(S2_PERF_60_NATIVE, 60, 0, S2_THERMAL_CRITICAL, 1);
+    r = s2_ios_resolve_perf_mode(S2_PERF_60_NATIVE, 60, 60, 0, S2_THERMAL_CRITICAL, 1);
     CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0);
 }
 

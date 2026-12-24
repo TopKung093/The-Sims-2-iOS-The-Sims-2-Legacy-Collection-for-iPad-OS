@@ -25,6 +25,7 @@ int s2_ios_metalfx_mode_pct(int upscaling_mode) {
 
 s2_perf_resolved_t s2_ios_resolve_perf_mode(s2_perf_mode_t requested,
                                             int manual_target_fps,
+                                            int display_max_hz,
                                             int low_power_mode,
                                             s2_thermal_state_t thermal_state,
                                             int fg_supported) {
@@ -33,26 +34,41 @@ s2_perf_resolved_t s2_ios_resolve_perf_mode(s2_perf_mode_t requested,
     r.display_fps = 60;
     r.frame_gen_active = 0;
     r.bypassed_for_power = 0;
+    r.enforce_metalfx = 0;
 
     int constrained = (low_power_mode != 0) || (thermal_state >= S2_THERMAL_SERIOUS);
+    int max_hz = (display_max_hz >= 100) ? 120 : 60;
 
     if (requested == S2_PERF_30_ECO) {
         r.base_sim_fps = 30;
         r.display_fps = 30;
         r.frame_gen_active = 0;
+        r.enforce_metalfx = 1;
         return r;
     }
 
     if (requested == S2_PERF_30_TO_60_FG) {
-        if (constrained || !fg_supported) {
+        /* Smooth Performance + MetalFX + Frame Gen mode:
+         * Never artificially throttle the simulation down to a sluggish 30 FPS.
+         * Keep 60 FPS base unlocked with MetalFX Spatial Upscaling to cut GPU heat,
+         * and enable GPU Frame Gen for 60->120 ProMotion or adaptive dip smoothing. */
+        r.enforce_metalfx = 1;
+        if (thermal_state >= S2_THERMAL_CRITICAL) {
             r.base_sim_fps = 30;
             r.display_fps = 30;
+            r.frame_gen_active = 0;
+            r.bypassed_for_power = 1;
+            return r;
+        }
+        if (constrained || !fg_supported) {
+            r.base_sim_fps = 60;
+            r.display_fps = 60;
             r.frame_gen_active = 0;
             r.bypassed_for_power = constrained ? 1 : 0;
             return r;
         }
-        r.base_sim_fps = 30;
-        r.display_fps = 60;
+        r.base_sim_fps = 60;
+        r.display_fps = max_hz; /* 120Hz ProMotion gets 60->120 FG; 60Hz gets locked 60 + adaptive dip smoothing */
         r.frame_gen_active = 1;
         return r;
     }

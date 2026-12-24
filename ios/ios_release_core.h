@@ -25,10 +25,11 @@ typedef enum {
 } s2_thermal_state_t;
 
 typedef struct {
-    int base_sim_fps;       /* Internal simulation / render FPS (30 or 60/120) */
+    int base_sim_fps;       /* Internal simulation / render FPS (60/120 unlocked, or 30 in Eco/Critical) */
     int display_fps;        /* DisplayLink / output FPS (30, 60, or 120) */
-    int frame_gen_active;   /* 1 when GPU intermediate frame pass should run */
+    int frame_gen_active;   /* 1 when GPU motion-compensated Frame Gen pass is enabled */
     int bypassed_for_power; /* 1 when FG was requested but bypassed due to LPM or thermal */
+    int enforce_metalfx;    /* 1 when MetalFX Spatial Upscaling should stay active for thermal/battery efficiency */
 } s2_perf_resolved_t;
 
 /* Device-independent MetalFX render scale percentage (works identically on 2x iPad & 3x iPhone).
@@ -36,9 +37,10 @@ typedef struct {
 int s2_ios_metalfx_mode_pct(int upscaling_mode);
 
 /* Resolve active simulation FPS, display output FPS, and Frame Gen enablement
- * with automatic bypass when Low Power Mode is active or thermal >= Serious. */
+ * without artificially throttling Performance/FG mode down to 30 FPS. */
 s2_perf_resolved_t s2_ios_resolve_perf_mode(s2_perf_mode_t requested,
                                             int manual_target_fps,
+                                            int display_max_hz,
                                             int low_power_mode,
                                             s2_thermal_state_t thermal_state,
                                             int fg_supported);

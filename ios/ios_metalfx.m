@@ -234,6 +234,12 @@ void s2_ios_metalfx_reset(void) {
     }
 }
 
+static _Atomic int g_fg_display_hz = 60;
+
+void s2_ios_framegen_set_display_hz(int hz) {
+    atomic_store_explicit(&g_fg_display_hz, hz >= 100 ? 120 : 60, memory_order_release);
+}
+
 void s2_ios_framegen_set_active(int active) {
     int want = active ? 1 : 0;
     int prev = atomic_exchange_explicit(&g_fg_active, want, memory_order_acq_rel);
@@ -244,6 +250,18 @@ void s2_ios_framegen_set_active(int active) {
 
 int s2_ios_framegen_active(void) {
     return atomic_load_explicit(&g_fg_active, memory_order_acquire) ? 1 : 0;
+}
+
+int s2_ios_framegen_should_emit(uint64_t frame_dt_ns) {
+    if (!s2_ios_framegen_active()) return 0;
+    int hz = atomic_load_explicit(&g_fg_display_hz, memory_order_acquire);
+    /* On 120Hz ProMotion displays, smoothly interpolate 60 FPS -> 120 FPS. */
+    if (hz >= 100) {
+        return (frame_dt_ns >= 8000000ULL && frame_dt_ns <= 120000000ULL) ? 1 : 0;
+    }
+    /* On 60Hz displays, let native locked 60 FPS pass straight through with zero stall/ghosting;
+     * emit an interpolated frame ONLY during heavy-lot frame dips (> 20ms, i.e. < 50 FPS). */
+    return (frame_dt_ns > 20000000ULL && frame_dt_ns <= 120000000ULL) ? 1 : 0;
 }
 
 int s2_ios_framegen_supported(void) {
