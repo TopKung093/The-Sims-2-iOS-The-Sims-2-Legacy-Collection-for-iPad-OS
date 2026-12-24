@@ -1,0 +1,476 @@
+#include "ios_release_core.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* --------------------------------------------------------------------------
+ * Part 1: MetalFX Spatial Upscaling + Smart Frame Generation (30->60)
+ * -------------------------------------------------------------------------- */
+int s2_ios_metalfx_mode_pct(int upscaling_mode) {
+    switch (upscaling_mode) {
+        case 1: return 75; /* Ultra Quality: 0.75x native */
+        case 2: return 70; /* Quality (Default): 0.70x native */
+        case 3: return 65; /* Balanced: 0.65x native */
+        case 4: return 55; /* Performance: 0.55x native */
+        case 5: return 45; /* Ultra Performance: 0.45x native */
+        default: return 100;
+    }
+}
+
+s2_perf_resolved_t s2_ios_resolve_perf_mode(s2_perf_mode_t requested,
+                                            int manual_target_fps,
+                                            int low_power_mode,
+                                            s2_thermal_state_t thermal_state,
+                                            int fg_supported) {
+    s2_perf_resolved_t r;
+    r.base_sim_fps = 60;
+    r.display_fps = 60;
+    r.frame_gen_active = 0;
+    r.bypassed_for_power = 0;
+
+    int constrained = (low_power_mode != 0) || (thermal_state >= S2_THERMAL_SERIOUS);
+
+    if (requested == S2_PERF_30_ECO) {
+        r.base_sim_fps = 30;
+        r.display_fps = 30;
+        r.frame_gen_active = 0;
+        return r;
+    }
+
+    if (requested == S2_PERF_30_TO_60_FG) {
+        if (constrained || !fg_supported) {
+            r.base_sim_fps = 30;
+            r.display_fps = 30;
+            r.frame_gen_active = 0;
+            r.bypassed_for_power = constrained ? 1 : 0;
+            return r;
+        }
+        r.base_sim_fps = 30;
+        r.display_fps = 60;
+        r.frame_gen_active = 1;
+        return r;
+    }
+
+    /* S2_PERF_60_NATIVE (also respects manual 30/60/120 target when not constrained) */
+    int fps = (manual_target_fps == 30 || manual_target_fps == 60 || manual_target_fps == 120)
+                  ? manual_target_fps
+                  : 60;
+    if (constrained && fps > 60) fps = 60;
+    if (thermal_state >= S2_THERMAL_CRITICAL) fps = 30;
+    r.base_sim_fps = fps;
+    r.display_fps = fps;
+    r.frame_gen_active = 0;
+    return r;
+}
+
+void s2_ios_map_touch_to_game(double view_x, double view_y,
+                              double view_w, double view_h,
+                              int game_w, int game_h,
+                              int *out_gx, int *out_gy) {
+    if (!out_gx || !out_gy) return;
+    if (view_w <= 0.0 || view_h <= 0.0 || game_w <= 0 || game_h <= 0) {
+        *out_gx = 0;
+        *out_gy = 0;
+        return;
+    }
+    double sx = view_w / (double)game_w;
+    double sy = view_h / (double)game_h;
+    double scale = (sx < sy) ? sx : sy;
+    double fw = (double)game_w * scale;
+    double fh = (double)game_h * scale;
+    double ox = 0.0, oy = 0.0;
+    if (fw + 2.0 >= view_w && fh + 2.0 >= view_h) {
+        fw = view_w;
+        fh = view_h;
+    } else {
+        ox = (view_w - fw) * 0.5;
+        oy = (view_h - fh) * 0.5;
+    }
+    double fx = fw > 0.0 ? (view_x - ox) / fw : 0.0;
+    double fy = fh > 0.0 ? (view_y - oy) / fh : 0.0;
+    if (fx < 0.0) fx = 0.0;
+    if (fx > 1.0) fx = 1.0;
+    if (fy < 0.0) fy = 0.0;
+    if (fy > 1.0) fy = 1.0;
+    int gx = (int)lround(fx * (double)(game_w - 1));
+    int gy = (int)lround(fy * (double)(game_h - 1));
+    if (gx < 0) gx = 0;
+    if (gx >= game_w) gx = game_w - 1;
+    if (gy < 0) gy = 0;
+    if (gy >= game_h) gy = game_h - 1;
+    *out_gx = gx;
+    *out_gy = gy;
+}
+
+/* --------------------------------------------------------------------------
+ * Part 2: Save Game Path & Corruption-Proof Atomic Write + fsync
+ * -------------------------------------------------------------------------- */
+int s2_ios_build_save_paths(const char *documents_dir,
+                            char *out_game_dir, size_t game_sz,
+                            char *out_userdata_dir, size_t data_sz,
+                            char *out_runtime_dir, size_t rt_sz) {
+    if (!documents_dir || !documents_dir[0]) return 0;
+    size_t len = strlen(documents_dir);
+    while (len > 1 && documents_dir[len - 1] == '/') --len;
+    if (out_game_dir && game_sz > 0) {
+        int n = snprintf(out_game_dir, game_sz, "%.*s/Sims2/game", (int)len, documents_dir);
+        if (n < 0 || (size_t)n >= game_sz) return 0;
+    }
+    if (out_userdata_dir && data_sz > 0) {
+        int n = snprintf(out_userdata_dir, data_sz, "%.*s/Sims2/userdata", (int)len, documents_dir);
+        if (n < 0 || (size_t)n >= data_sz) return 0;
+    }
+    if (out_runtime_dir && rt_sz > 0) {
+        int n = snprintf(out_runtime_dir, rt_sz, "%.*s/Sims2/runtime", (int)len, documents_dir);
+        if (n < 0 || (size_t)n >= rt_sz) return 0;
+    }
+    return 1;
+}
+
+static int s2_full_sync_fd(int fd) {
+    int rc;
+#ifdef F_FULLFSYNC
+    rc = fcntl(fd, F_FULLFSYNC);
+    if (rc == 0) return 0;
+#endif
+    do {
+        rc = fsync(fd);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+int s2_ios_atomic_write_file(const char *dst_path, const void *data, size_t len) {
+    if (!dst_path || !dst_path[0] || (!data && len > 0)) return 0;
+    size_t plen = strlen(dst_path);
+    char *tmp_path = (char *)malloc(plen + 16);
+    if (!tmp_path) return 0;
+    snprintf(tmp_path, plen + 16, "%s.tmp.%d", dst_path, (int)getpid());
+
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        free(tmp_path);
+        return 0;
+    }
+    const uint8_t *p = (const uint8_t *)data;
+    size_t remaining = len;
+    while (remaining > 0) {
+        ssize_t w = write(fd, p, remaining);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(tmp_path);
+            free(tmp_path);
+            return 0;
+        }
+        p += (size_t)w;
+        remaining -= (size_t)w;
+    }
+    if (s2_full_sync_fd(fd) != 0) {
+        close(fd);
+        unlink(tmp_path);
+        free(tmp_path);
+        return 0;
+    }
+    if (close(fd) != 0) {
+        unlink(tmp_path);
+        free(tmp_path);
+        return 0;
+    }
+    if (rename(tmp_path, dst_path) != 0) {
+        unlink(tmp_path);
+        free(tmp_path);
+        return 0;
+    }
+    free(tmp_path);
+
+    /* Sync parent directory entry so rename is durable against abrupt termination. */
+    const char *slash = strrchr(dst_path, '/');
+    if (slash) {
+        size_t dlen = (size_t)(slash - dst_path);
+        char *dir_path = (char *)malloc(dlen + 2);
+        if (dir_path) {
+            if (dlen == 0) {
+                dir_path[0] = '/';
+                dir_path[1] = '\0';
+            } else {
+                memcpy(dir_path, dst_path, dlen);
+                dir_path[dlen] = '\0';
+            }
+            int dfd = open(dir_path, O_RDONLY);
+            if (dfd >= 0) {
+                (void)s2_full_sync_fd(dfd);
+                close(dfd);
+            }
+            free(dir_path);
+        }
+    }
+    return 1;
+}
+
+/* --------------------------------------------------------------------------
+ * Part 5: Top Toolbar Smart State & 6-Second Auto-Hide Logic
+ * -------------------------------------------------------------------------- */
+void s2_toolbar_sm_init(s2_toolbar_sm_t *sm) {
+    if (!sm) return;
+    sm->collapsed = 1; /* Hidden by default on launch */
+    sm->keyboard_focused = 0;
+    sm->last_activity_ns = 0;
+}
+
+void s2_toolbar_sm_toggle(s2_toolbar_sm_t *sm, uint64_t now_ns) {
+    if (!sm) return;
+    sm->collapsed = !sm->collapsed;
+    sm->last_activity_ns = now_ns;
+}
+
+void s2_toolbar_sm_user_action(s2_toolbar_sm_t *sm, uint64_t now_ns) {
+    if (!sm) return;
+    sm->last_activity_ns = now_ns;
+}
+
+void s2_toolbar_sm_set_keyboard_focused(s2_toolbar_sm_t *sm, int focused, uint64_t now_ns) {
+    if (!sm) return;
+    int f = focused ? 1 : 0;
+    if (sm->keyboard_focused != f) {
+        sm->keyboard_focused = f;
+        /* When keyboard is dismissed, resume the 6-second inactivity timer from now. */
+        if (!f) sm->last_activity_ns = now_ns;
+    }
+}
+
+int s2_toolbar_sm_outside_tap(s2_toolbar_sm_t *sm) {
+    if (!sm || sm->collapsed || sm->keyboard_focused) return 0;
+    sm->collapsed = 1;
+    return 1;
+}
+
+int s2_toolbar_sm_tick(s2_toolbar_sm_t *sm, uint64_t now_ns) {
+    if (!sm || sm->collapsed || sm->keyboard_focused) return 0;
+    if (now_ns >= sm->last_activity_ns && (now_ns - sm->last_activity_ns) >= S2_TOOLBAR_AUTOHIDE_NS) {
+        sm->collapsed = 1;
+        return 1;
+    }
+    return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * Part 6: Unified Touch State Machine (Unique UITouch Identity & Strict Locks)
+ * -------------------------------------------------------------------------- */
+static void tsm_emit(s2_touch_action_list_t *out, s2_touch_action_kind_t kind,
+                     int x, int y, int dx, int dy, uint32_t vk) {
+    if (!out || out->count >= 8) return;
+    s2_touch_action_t *a = &out->items[out->count++];
+    a->kind = kind;
+    a->x = x;
+    a->y = y;
+    a->dx = dx;
+    a->dy = dy;
+    a->vk = vk;
+}
+
+void s2_tsm_init(s2_touch_sm_t *sm) {
+    if (!sm) return;
+    memset(sm, 0, sizeof *sm);
+    sm->phase = S2_TSM_IDLE;
+}
+
+void s2_tsm_reset(s2_touch_sm_t *sm, s2_touch_action_list_t *out) {
+    if (out) out->count = 0;
+    if (!sm) return;
+    if (sm->phase == S2_TSM_CAMERA) {
+        tsm_emit(out, S2_TEV_CAMERA_STOP, 0, 0, 0, 0, 0);
+    }
+    unsigned prev_ctx = sm->last_context;
+    memset(sm, 0, sizeof *sm);
+    sm->phase = S2_TSM_IDLE;
+    sm->last_context = prev_ctx;
+}
+
+void s2_tsm_sync_context(s2_touch_sm_t *sm, unsigned current_context, s2_touch_action_list_t *out) {
+    if (out) out->count = 0;
+    if (!sm) return;
+    if (sm->last_context != 0 && current_context != 0 && sm->last_context != current_context) {
+        s2_tsm_reset(sm, out);
+    }
+    if (current_context != 0) sm->last_context = current_context;
+}
+
+void s2_tsm_touch_began(s2_touch_sm_t *sm, uintptr_t touch_id, int x, int y,
+                        unsigned context, int holding_obj, int is_inventory,
+                        int in_panel, int on_placed_obj,
+                        s2_touch_action_list_t *out) {
+    if (out) out->count = 0;
+    if (!sm || !touch_id) return;
+
+    /* Reset any stale drag state automatically on mode switch (Live <-> Buy <-> Build). */
+    if (sm->last_context != 0 && context != 0 && sm->last_context != context) {
+        s2_tsm_reset(sm, out);
+    }
+    if (context != 0) sm->last_context = context;
+
+    sm->active_finger_count++;
+
+    /* 2nd finger tap while actively dragging an object:
+     * Lock cursor strictly to 1st finger coordinates and inject a single '.' rotation key press! */
+    if (sm->phase == S2_TSM_OBJECT_DRAG && touch_id != sm->primary_id) {
+        if (sm->secondary_id == 0) {
+            sm->secondary_id = touch_id;
+            tsm_emit(out, S2_TEV_WARP, sm->primary_x, sm->primary_y, 0, 0, 0);
+            tsm_emit(out, S2_TEV_ROTATE_KEY, sm->primary_x, sm->primary_y, 0, 0, 0xBEu);
+        }
+        return;
+    }
+
+    /* 2nd finger added while NOT dragging an object -> enter strict camera gesture lock. */
+    if (sm->primary_id != 0 && touch_id != sm->primary_id) {
+        if (sm->phase != S2_TSM_CAMERA) {
+            sm->phase = S2_TSM_CAMERA;
+            sm->secondary_id = touch_id;
+            tsm_emit(out, S2_TEV_CAMERA_START, x, y, 0, 0, 0);
+        }
+        return;
+    }
+
+    /* First (primary) finger down */
+    sm->primary_id = touch_id;
+    sm->secondary_id = 0;
+    sm->start_x = x;
+    sm->start_y = y;
+    sm->primary_x = x;
+    sm->primary_y = y;
+    sm->started_in_panel = in_panel ? 1 : 0;
+    sm->started_on_placed = on_placed_obj ? 1 : 0;
+    sm->started_holding = holding_obj ? 1 : 0;
+    sm->is_inventory_mode = is_inventory ? 1 : 0;
+
+    tsm_emit(out, S2_TEV_WARP, x, y, 0, 0, 0);
+
+    if (holding_obj || (is_inventory && !in_panel)) {
+        /* Already holding a Buy/Build object or Inventory placement tool on the 3D lot:
+         * lock immediately into OBJECT_DRAG so camera gestures can never hijack it. */
+        sm->phase = S2_TSM_OBJECT_DRAG;
+    } else {
+        sm->phase = S2_TSM_PENDING;
+    }
+}
+
+void s2_tsm_touch_moved(s2_touch_sm_t *sm, uintptr_t touch_id, int x, int y,
+                        int drag_threshold_px, int can_world_pan,
+                        s2_touch_action_list_t *out) {
+    if (out) out->count = 0;
+    if (!sm || !touch_id) return;
+
+    /* Strict UITouch pointer identity: ignore movement from non-primary fingers during object drag! */
+    if (sm->phase == S2_TSM_OBJECT_DRAG) {
+        if (touch_id != sm->primary_id) return;
+        int dx = x - sm->primary_x;
+        int dy = y - sm->primary_y;
+        sm->primary_x = x;
+        sm->primary_y = y;
+        /* Pure cursor movement with NO mouse buttons held so object follows finger smoothly without spinning. */
+        tsm_emit(out, S2_TEV_MOVE, x, y, dx, dy, 0);
+        return;
+    }
+
+    if (sm->phase == S2_TSM_CAMERA) {
+        return;
+    }
+
+    if (sm->phase != S2_TSM_PENDING || touch_id != sm->primary_id) {
+        return;
+    }
+
+    int ddx = x - sm->start_x;
+    int ddy = y - sm->start_y;
+    int dist_sq = ddx * ddx + ddy * ddy;
+    int thresh = drag_threshold_px > 0 ? drag_threshold_px : 10;
+
+    if (dist_sq < thresh * thresh) {
+        return;
+    }
+
+    /* Unified Drag Promotion: Inventory item, Buy Mode catalog item, OR already-placed lot object!
+     * Send initial LeftDown + LeftUp at startPt to pick up onto cursor, then pure MouseMove! */
+    if (sm->started_in_panel || sm->started_on_placed) {
+        sm->phase = S2_TSM_OBJECT_DRAG;
+        tsm_emit(out, S2_TEV_LEFT_CLICK, sm->start_x, sm->start_y, 0, 0, 0);
+        sm->primary_x = x;
+        sm->primary_y = y;
+        tsm_emit(out, S2_TEV_MOVE, x, y, x - sm->start_x, y - sm->start_y, 0);
+        return;
+    }
+
+    /* Empty world floor drag -> engage camera pan lock */
+    if (can_world_pan) {
+        sm->phase = S2_TSM_CAMERA;
+        tsm_emit(out, S2_TEV_CAMERA_START, x, y, 0, 0, 0);
+        return;
+    }
+
+    int dx = x - sm->primary_x;
+    int dy = y - sm->primary_y;
+    sm->primary_x = x;
+    sm->primary_y = y;
+    tsm_emit(out, S2_TEV_MOVE, x, y, dx, dy, 0);
+}
+
+void s2_tsm_touch_ended(s2_touch_sm_t *sm, uintptr_t touch_id, int x, int y,
+                        int panel_top_y, s2_touch_action_list_t *out) {
+    if (out) out->count = 0;
+    if (!sm || !touch_id) return;
+
+    if (sm->active_finger_count > 0) sm->active_finger_count--;
+
+    /* Lifting 2nd (or 3rd) finger during OBJECT_DRAG: completely ignored by placement! */
+    if (sm->phase == S2_TSM_OBJECT_DRAG && touch_id != sm->primary_id) {
+        if (touch_id == sm->secondary_id) sm->secondary_id = 0;
+        return;
+    }
+
+    /* 1st finger release during OBJECT_DRAG: send clean LeftClick at 1st finger's coordinates
+     * (unless dragged from bottom panel and released back inside the bottom panel) and reset state. */
+    if (sm->phase == S2_TSM_OBJECT_DRAG && touch_id == sm->primary_id) {
+        int final_x = x;
+        int final_y = y;
+        int moved_x = final_x - sm->start_x;
+        int moved_y = final_y - sm->start_y;
+        int moved_small = (moved_x * moved_x + moved_y * moved_y) < (10 * 10);
+        int place_x = moved_small ? sm->start_x : final_x;
+        int place_y = moved_small ? sm->start_y : final_y;
+        int skip_place = (sm->started_in_panel && panel_top_y > 0 && place_y >= panel_top_y);
+        if (!skip_place) {
+            tsm_emit(out, S2_TEV_LEFT_CLICK, place_x, place_y, 0, 0, 0);
+        }
+        s2_tsm_reset(sm, NULL);
+        return;
+    }
+
+    if (sm->phase == S2_TSM_CAMERA) {
+        if (touch_id == sm->primary_id) sm->primary_id = 0;
+        if (touch_id == sm->secondary_id) sm->secondary_id = 0;
+        if (sm->active_finger_count <= 0) {
+            s2_tsm_reset(sm, out);
+        }
+        return;
+    }
+
+    /* Quick tap in PENDING state (catalog item, color swatch, inventory slot, placed object, Sim) */
+    if (sm->phase == S2_TSM_PENDING && touch_id == sm->primary_id) {
+        int moved_x = x - sm->start_x;
+        int moved_y = y - sm->start_y;
+        int click_x = (moved_x * moved_x + moved_y * moved_y) < (10 * 10) ? sm->start_x : x;
+        int click_y = (moved_x * moved_x + moved_y * moved_y) < (10 * 10) ? sm->start_y : y;
+        tsm_emit(out, S2_TEV_LEFT_CLICK, click_x, click_y, 0, 0, 0);
+        s2_tsm_reset(sm, NULL);
+    }
+}
+
+void s2_tsm_touch_cancelled(s2_touch_sm_t *sm, s2_touch_action_list_t *out) {
+    s2_tsm_reset(sm, out);
+}

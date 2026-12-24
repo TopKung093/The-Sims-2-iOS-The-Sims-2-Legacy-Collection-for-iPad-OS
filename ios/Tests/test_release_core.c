@@ -1,0 +1,324 @@
+#define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
+#include "../ios_release_core.h"
+
+#include <assert.h>
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int g_tests_run = 0;
+static int g_assertions = 0;
+
+#define CHECK(cond) do { \
+    g_assertions++; \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+static void test_touch_inventory_drag_and_rotate(void) {
+    g_tests_run++;
+    s2_touch_sm_t sm;
+    s2_touch_action_list_t acts;
+    s2_tsm_init(&sm);
+
+    const uintptr_t F1 = (uintptr_t)0x1001;
+    const uintptr_t F2 = (uintptr_t)0x2002;
+    const uintptr_t F3 = (uintptr_t)0x3003;
+    const unsigned CTX_LIVE = 0x10u;
+    const int PANEL_TOP_Y = 800;
+
+    /* 1. Touch down on Inventory item inside bottom panel */
+    s2_tsm_touch_began(&sm, F1, 300, 920, CTX_LIVE, 0, 1, 1, 0, &acts);
+    CHECK(sm.phase == S2_TSM_PENDING);
+    CHECK(acts.count == 1 && acts.items[0].kind == S2_TEV_WARP);
+    CHECK(acts.items[0].x == 300 && acts.items[0].y == 920);
+
+    /* Small jitter (< threshold) must not promote yet */
+    s2_tsm_touch_moved(&sm, F1, 304, 918, 20, 0, &acts);
+    CHECK(sm.phase == S2_TSM_PENDING && acts.count == 0);
+
+    /* 2. Drag out of Inventory panel -> promotes to OBJECT_DRAG with pickup click + pure MouseMove */
+    s2_tsm_touch_moved(&sm, F1, 360, 600, 20, 0, &acts);
+    CHECK(sm.phase == S2_TSM_OBJECT_DRAG);
+    CHECK(acts.count == 2);
+    CHECK(acts.items[0].kind == S2_TEV_LEFT_CLICK && acts.items[0].x == 300 && acts.items[0].y == 920);
+    CHECK(acts.items[1].kind == S2_TEV_MOVE && acts.items[1].x == 360 && acts.items[1].y == 600);
+
+    /* 3. Smooth drag on 3D floor -> pure MouseMove (NO buttons held) */
+    s2_tsm_touch_moved(&sm, F1, 520, 480, 20, 0, &acts);
+    CHECK(sm.phase == S2_TSM_OBJECT_DRAG);
+    CHECK(acts.count == 1 && acts.items[0].kind == S2_TEV_MOVE);
+    CHECK(acts.items[0].x == 520 && acts.items[0].y == 480);
+    CHECK(acts.items[0].dx == 160 && acts.items[0].dy == -120);
+
+    /* 4. 2nd finger tap at distant corner (900, 100) while dragging -> MUST NOT jump cursor;
+     * must warp to 1st finger (520, 480) and inject '.' (0xBE) rotation key! */
+    s2_tsm_touch_began(&sm, F2, 900, 100, CTX_LIVE, 1, 1, 0, 0, &acts);
+    CHECK(sm.phase == S2_TSM_OBJECT_DRAG);
+    CHECK(acts.count == 2);
+    CHECK(acts.items[0].kind == S2_TEV_WARP && acts.items[0].x == 520 && acts.items[0].y == 480);
+    CHECK(acts.items[1].kind == S2_TEV_ROTATE_KEY && acts.items[1].vk == 0xBEu);
+    CHECK(acts.items[1].x == 520 && acts.items[1].y == 480);
+
+    /* Moving 2nd finger must produce ZERO cursor movement */
+    s2_tsm_touch_moved(&sm, F2, 950, 150, 20, 0, &acts);
+    CHECK(acts.count == 0);
+    CHECK(sm.primary_x == 520 && sm.primary_y == 480);
+
+    /* 3rd finger touch & lift during drag must NOT drop object or jump cursor */
+    s2_tsm_touch_began(&sm, F3, 50, 50, CTX_LIVE, 1, 1, 0, 0, &acts);
+    CHECK(sm.phase == S2_TSM_OBJECT_DRAG && acts.count == 0);
+    s2_tsm_touch_ended(&sm, F3, 50, 50, PANEL_TOP_Y, &acts);
+    CHECK(sm.phase == S2_TSM_OBJECT_DRAG && acts.count == 0);
+
+    /* Lifting 2nd finger must NOT place or drop object */
+    s2_tsm_touch_ended(&sm, F2, 950, 150, PANEL_TOP_Y, &acts);
+    CHECK(sm.phase == S2_TSM_OBJECT_DRAG && acts.count == 0);
+
+    /* 2nd finger can tap again to rotate another 90 degrees */
+    s2_tsm_touch_began(&sm, F2, 880, 120, CTX_LIVE, 1, 1, 0, 0, &acts);
+    CHECK(acts.count == 2 && acts.items[1].kind == S2_TEV_ROTATE_KEY && acts.items[1].vk == 0xBEu);
+    s2_tsm_touch_ended(&sm, F2, 880, 120, PANEL_TOP_Y, &acts);
+    CHECK(sm.phase == S2_TSM_OBJECT_DRAG);
+
+    /* 5. 1st finger releases on valid lot tile (540, 490) -> clean LeftClick placement & full reset */
+    s2_tsm_touch_ended(&sm, F1, 540, 490, PANEL_TOP_Y, &acts);
+    CHECK(sm.phase == S2_TSM_IDLE);
+    CHECK(sm.primary_id == 0 && sm.secondary_id == 0);
+    CHECK(acts.count == 1 && acts.items[0].kind == S2_TEV_LEFT_CLICK);
+    CHECK(acts.items[0].x == 540 && acts.items[0].y == 490);
+}
+
+static void test_touch_placed_object_cancel_and_mode_switch(void) {
+    g_tests_run++;
+    s2_touch_sm_t sm;
+    s2_touch_action_list_t acts;
+    s2_tsm_init(&sm);
+
+    const uintptr_t F1 = (uintptr_t)0xA001;
+    const uintptr_t F2 = (uintptr_t)0xA002;
+    const unsigned CTX_BUY = 0x20u;
+    const unsigned CTX_LIVE = 0x10u;
+
+    /* 1. Already-placed object on 3D lot: pickup click + pure MouseMove + 2nd-finger rotate + release placement */
+    s2_tsm_touch_began(&sm, F1, 600, 400, CTX_BUY, 0, 0, 0, 1, &acts);
+    CHECK(sm.phase == S2_TSM_PENDING);
+    s2_tsm_touch_moved(&sm, F1, 700, 420, 20, 0, &acts);
+    CHECK(sm.phase == S2_TSM_OBJECT_DRAG);
+    CHECK(acts.count == 2);
+    CHECK(acts.items[0].kind == S2_TEV_LEFT_CLICK && acts.items[0].x == 600 && acts.items[0].y == 400);
+    CHECK(acts.items[1].kind == S2_TEV_MOVE && acts.items[1].x == 700 && acts.items[1].y == 420);
+
+    s2_tsm_touch_began(&sm, F2, 100, 100, CTX_BUY, 1, 0, 0, 0, &acts);
+    CHECK(acts.count == 2 && acts.items[1].kind == S2_TEV_ROTATE_KEY && acts.items[1].x == 700 && acts.items[1].y == 420);
+    s2_tsm_touch_ended(&sm, F2, 100, 100, 800, &acts);
+    CHECK(sm.phase == S2_TSM_OBJECT_DRAG);
+
+    s2_tsm_touch_ended(&sm, F1, 750, 450, 800, &acts);
+    CHECK(sm.phase == S2_TSM_IDLE);
+    CHECK(acts.count == 1 && acts.items[0].kind == S2_TEV_LEFT_CLICK && acts.items[0].x == 750 && acts.items[0].y == 450);
+
+    /* 2. Dragging back inside bottom panel cancels placement cleanly without stray click */
+    s2_tsm_touch_began(&sm, F1, 200, 900, CTX_BUY, 0, 0, 1, 0, &acts);
+    s2_tsm_touch_moved(&sm, F1, 250, 850, 20, 0, &acts);
+    CHECK(sm.phase == S2_TSM_OBJECT_DRAG);
+    s2_tsm_touch_ended(&sm, F1, 260, 860, 800, &acts);
+    CHECK(sm.phase == S2_TSM_IDLE && acts.count == 0);
+
+    /* 3. Camera pan lock & touchesCancelled reset */
+    s2_tsm_touch_began(&sm, F1, 400, 300, CTX_BUY, 0, 0, 0, 0, &acts);
+    s2_tsm_touch_moved(&sm, F1, 460, 300, 20, 1, &acts);
+    CHECK(sm.phase == S2_TSM_CAMERA);
+    CHECK(acts.count == 1 && acts.items[0].kind == S2_TEV_CAMERA_START);
+    s2_tsm_touch_cancelled(&sm, &acts);
+    CHECK(sm.phase == S2_TSM_IDLE);
+    CHECK(acts.count == 1 && acts.items[0].kind == S2_TEV_CAMERA_STOP);
+
+    /* 4. Mode switch (Buy -> Live) resets active drag state cleanly */
+    s2_tsm_touch_began(&sm, F1, 400, 300, CTX_BUY, 1, 0, 0, 0, &acts);
+    CHECK(sm.phase == S2_TSM_OBJECT_DRAG);
+    s2_tsm_sync_context(&sm, CTX_LIVE, &acts);
+    CHECK(sm.phase == S2_TSM_IDLE && sm.primary_id == 0);
+}
+
+static void test_upscaling_coords_and_framegen(void) {
+    g_tests_run++;
+
+    /* MetalFX render scale percentages: 0.65x-0.75x sweet spot across iPad (2x) and iPhone (3x) */
+    CHECK(s2_ios_metalfx_mode_pct(1) == 75);
+    CHECK(s2_ios_metalfx_mode_pct(2) == 70);
+    CHECK(s2_ios_metalfx_mode_pct(3) == 65);
+    CHECK(s2_ios_metalfx_mode_pct(4) == 55);
+    CHECK(s2_ios_metalfx_mode_pct(5) == 45);
+    CHECK(s2_ios_metalfx_mode_pct(0) == 100);
+
+    /* Coordinate mapping: iPad Pro 12.9" full screen (1366x1024 -> 2732x2048) */
+    int gx = -1, gy = -1;
+    s2_ios_map_touch_to_game(0.0, 0.0, 1366.0, 1024.0, 2732, 2048, &gx, &gy);
+    CHECK(gx == 0 && gy == 0);
+    s2_ios_map_touch_to_game(683.0, 512.0, 1366.0, 1024.0, 2732, 2048, &gx, &gy);
+    CHECK(gx == 1366 && gy == 1024);
+    s2_ios_map_touch_to_game(1366.0, 1024.0, 1366.0, 1024.0, 2732, 2048, &gx, &gy);
+    CHECK(gx == 2731 && gy == 2047);
+
+    /* Coordinate mapping: iPhone 15 Pro Max full screen (932x430 -> 2796x1290) */
+    s2_ios_map_touch_to_game(466.0, 215.0, 932.0, 430.0, 2796, 1290, &gx, &gy);
+    CHECK(gx == 1398 && gy == 645);
+
+    /* Coordinate mapping: iPhone 15 Pro Max in 4:3 pillarboxed mode (932x430 -> 1720x1290) */
+    s2_ios_map_touch_to_game(10.0, 215.0, 932.0, 430.0, 1720, 1290, &gx, &gy);
+    CHECK(gx == 0 && gy == 645); /* Left pillarbox clamps cleanly to 0 */
+    s2_ios_map_touch_to_game(466.0, 215.0, 932.0, 430.0, 1720, 1290, &gx, &gy);
+    CHECK(gx == 860 && gy == 645); /* Exact center with zero offset */
+    s2_ios_map_touch_to_game(925.0, 215.0, 932.0, 430.0, 1720, 1290, &gx, &gy);
+    CHECK(gx == 1719 && gy == 645); /* Right pillarbox clamps cleanly to game_w - 1 */
+
+    /* Coordinate mapping: iPad Pro in 16:9 letterboxed mode (1366x1024 -> 2732x1536) */
+    s2_ios_map_touch_to_game(683.0, 10.0, 1366.0, 1024.0, 2732, 1536, &gx, &gy);
+    CHECK(gx == 1366 && gy == 0); /* Top letterbox clamps to 0 */
+    s2_ios_map_touch_to_game(683.0, 512.0, 1366.0, 1024.0, 2732, 1536, &gx, &gy);
+    CHECK(gx == 1366 && gy == 768); /* Exact center */
+
+    /* Frame Gen + Low Power Mode + Thermal bypass resolution */
+    s2_perf_resolved_t r;
+
+    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 0, S2_THERMAL_NOMINAL, 1);
+    CHECK(r.base_sim_fps == 30 && r.display_fps == 60 && r.frame_gen_active == 1 && r.bypassed_for_power == 0);
+
+    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 1, S2_THERMAL_NOMINAL, 1);
+    CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0 && r.bypassed_for_power == 1);
+
+    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 0, S2_THERMAL_SERIOUS, 1);
+    CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0 && r.bypassed_for_power == 1);
+
+    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 0, S2_THERMAL_CRITICAL, 1);
+    CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0 && r.bypassed_for_power == 1);
+
+    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 0, S2_THERMAL_NOMINAL, 0);
+    CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0 && r.bypassed_for_power == 0);
+
+    r = s2_ios_resolve_perf_mode(S2_PERF_30_ECO, 60, 0, S2_THERMAL_NOMINAL, 1);
+    CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0);
+
+    r = s2_ios_resolve_perf_mode(S2_PERF_60_NATIVE, 120, 0, S2_THERMAL_SERIOUS, 1);
+    CHECK(r.base_sim_fps == 60 && r.display_fps == 60 && r.frame_gen_active == 0);
+
+    r = s2_ios_resolve_perf_mode(S2_PERF_60_NATIVE, 60, 0, S2_THERMAL_CRITICAL, 1);
+    CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0);
+}
+
+static void test_toolbar_autohide_timer(void) {
+    g_tests_run++;
+    s2_toolbar_sm_t tb;
+    s2_toolbar_sm_init(&tb);
+
+    const uint64_t SEC = 1000000000ULL;
+
+    /* Hidden by default on launch */
+    CHECK(tb.collapsed == 1);
+    CHECK(s2_toolbar_sm_tick(&tb, 10 * SEC) == 0);
+    CHECK(s2_toolbar_sm_outside_tap(&tb) == 0);
+
+    /* Expand at t = 10s */
+    s2_toolbar_sm_toggle(&tb, 10 * SEC);
+    CHECK(tb.collapsed == 0);
+
+    /* Stays open at 5.999s after expand */
+    CHECK(s2_toolbar_sm_tick(&tb, 16 * SEC - 1ULL) == 0);
+    CHECK(tb.collapsed == 0);
+
+    /* User taps a toolbar button at t = 15s -> resets 6s timer */
+    s2_toolbar_sm_user_action(&tb, 15 * SEC);
+    CHECK(s2_toolbar_sm_tick(&tb, 20 * SEC) == 0);
+    CHECK(tb.collapsed == 0);
+
+    /* Auto-collapses at t = 21s (6s after last activity at 15s) */
+    CHECK(s2_toolbar_sm_tick(&tb, 21 * SEC) == 1);
+    CHECK(tb.collapsed == 1);
+
+    /* Expand again, lock via cheat keyboard focus -> must NEVER auto-hide or close on outside tap */
+    s2_toolbar_sm_toggle(&tb, 30 * SEC);
+    s2_toolbar_sm_set_keyboard_focused(&tb, 1, 31 * SEC);
+    CHECK(s2_toolbar_sm_tick(&tb, 90 * SEC) == 0);
+    CHECK(tb.collapsed == 0);
+    CHECK(s2_toolbar_sm_outside_tap(&tb) == 0);
+    CHECK(tb.collapsed == 0);
+
+    /* Dismiss keyboard at t = 100s -> 6s timer resumes cleanly from 100s */
+    s2_toolbar_sm_set_keyboard_focused(&tb, 0, 100 * SEC);
+    CHECK(s2_toolbar_sm_tick(&tb, 105 * SEC) == 0);
+    CHECK(tb.collapsed == 0);
+    CHECK(s2_toolbar_sm_tick(&tb, 106 * SEC) == 1);
+    CHECK(tb.collapsed == 1);
+
+    /* Expand and tap outside canvas -> collapses immediately */
+    s2_toolbar_sm_toggle(&tb, 120 * SEC);
+    CHECK(tb.collapsed == 0);
+    CHECK(s2_toolbar_sm_outside_tap(&tb) == 1);
+    CHECK(tb.collapsed == 1);
+}
+
+static void test_save_paths_and_atomic_flush(void) {
+    g_tests_run++;
+
+    char gdir[256], ddir[256], rdir[256];
+    CHECK(s2_ios_build_save_paths("/var/mobile/Containers/Data/Application/UUID/Documents/",
+                                  gdir, sizeof gdir, ddir, sizeof ddir, rdir, sizeof rdir) == 1);
+    CHECK(strcmp(gdir, "/var/mobile/Containers/Data/Application/UUID/Documents/Sims2/game") == 0);
+    CHECK(strcmp(ddir, "/var/mobile/Containers/Data/Application/UUID/Documents/Sims2/userdata") == 0);
+    CHECK(strcmp(rdir, "/var/mobile/Containers/Data/Application/UUID/Documents/Sims2/runtime") == 0);
+    CHECK(s2_ios_build_save_paths("", gdir, sizeof gdir, ddir, sizeof ddir, rdir, sizeof rdir) == 0);
+    CHECK(s2_ios_build_save_paths("/docs", gdir, 4, ddir, sizeof ddir, rdir, sizeof rdir) == 0);
+
+    /* Atomic write + fsync verification on a real temporary directory */
+    char tmp_dir[] = "/tmp/s2_ios_save_test_XXXXXX";
+    CHECK(mkdtemp(tmp_dir) != NULL);
+
+    char pkg_path[512];
+    snprintf(pkg_path, sizeof pkg_path, "%s/N001_Neighborhood.package", tmp_dir);
+
+    const char payload1[] = "DBPF\x01\x00\x00\x00initial_neighborhood_save_v1";
+    CHECK(s2_ios_atomic_write_file(pkg_path, payload1, sizeof(payload1) - 1) == 1);
+
+    const char payload2[] = "DBPF\x01\x00\x00\x00updated_neighborhood_save_v2_durable";
+    CHECK(s2_ios_atomic_write_file(pkg_path, payload2, sizeof(payload2) - 1) == 1);
+
+    /* Verify exact bytes on disk */
+    FILE *f = fopen(pkg_path, "rb");
+    CHECK(f != NULL);
+    char buf[128];
+    size_t got = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    CHECK(got == sizeof(payload2) - 1);
+    CHECK(memcmp(buf, payload2, got) == 0);
+
+    /* Verify zero leftover .tmp.* sibling files in directory */
+    DIR *d = opendir(tmp_dir);
+    CHECK(d != NULL);
+    int tmp_leftovers = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strstr(ent->d_name, ".tmp.") != NULL) tmp_leftovers++;
+    }
+    closedir(d);
+    CHECK(tmp_leftovers == 0);
+
+    unlink(pkg_path);
+    rmdir(tmp_dir);
+}
+
+int main(void) {
+    test_touch_inventory_drag_and_rotate();
+    test_touch_placed_object_cancel_and_mode_switch();
+    test_upscaling_coords_and_framegen();
+    test_toolbar_autohide_timer();
+    test_save_paths_and_atomic_flush();
+    printf("PASS: %d test suites, %d assertions passed with 0 failures.\n", g_tests_run, g_assertions);
+    return 0;
+}

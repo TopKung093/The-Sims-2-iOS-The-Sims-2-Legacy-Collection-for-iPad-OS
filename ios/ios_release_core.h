@@ -1,0 +1,154 @@
+#ifndef S2_IOS_RELEASE_CORE_H
+#define S2_IOS_RELEASE_CORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* --------------------------------------------------------------------------
+ * Part 1: MetalFX Spatial Upscaling + Smart Frame Generation (30->60)
+ * -------------------------------------------------------------------------- */
+typedef enum {
+    S2_PERF_60_NATIVE = 0,
+    S2_PERF_30_TO_60_FG = 1,
+    S2_PERF_30_ECO = 2
+} s2_perf_mode_t;
+
+typedef enum {
+    S2_THERMAL_NOMINAL = 0,
+    S2_THERMAL_FAIR = 1,
+    S2_THERMAL_SERIOUS = 2,
+    S2_THERMAL_CRITICAL = 3
+} s2_thermal_state_t;
+
+typedef struct {
+    int base_sim_fps;       /* Internal simulation / render FPS (30 or 60/120) */
+    int display_fps;        /* DisplayLink / output FPS (30, 60, or 120) */
+    int frame_gen_active;   /* 1 when GPU intermediate frame pass should run */
+    int bypassed_for_power; /* 1 when FG was requested but bypassed due to LPM or thermal */
+} s2_perf_resolved_t;
+
+/* Device-independent MetalFX render scale percentage (works identically on 2x iPad & 3x iPhone).
+ * Quality (2) = 70%, Balanced (3) = 65%, Ultra Quality (1) = 75% (0.65x-0.75x sweet spot). */
+int s2_ios_metalfx_mode_pct(int upscaling_mode);
+
+/* Resolve active simulation FPS, display output FPS, and Frame Gen enablement
+ * with automatic bypass when Low Power Mode is active or thermal >= Serious. */
+s2_perf_resolved_t s2_ios_resolve_perf_mode(s2_perf_mode_t requested,
+                                            int manual_target_fps,
+                                            int low_power_mode,
+                                            s2_thermal_state_t thermal_state,
+                                            int fg_supported);
+
+/* Map a native screen point (view_x, view_y) in a view of (view_w, view_h)
+ * into game viewport coordinates [0, game_w - 1] x [0, game_h - 1] with exact
+ * aspect-fit centering (zero offset or stretching across iPhone & iPad aspect ratios). */
+void s2_ios_map_touch_to_game(double view_x, double view_y,
+                              double view_w, double view_h,
+                              int game_w, int game_h,
+                              int *out_gx, int *out_gy);
+
+/* --------------------------------------------------------------------------
+ * Part 2: Save Game Path & Corruption-Proof Atomic Write + fsync
+ * -------------------------------------------------------------------------- */
+int s2_ios_build_save_paths(const char *documents_dir,
+                            char *out_game_dir, size_t game_sz,
+                            char *out_userdata_dir, size_t data_sz,
+                            char *out_runtime_dir, size_t rt_sz);
+
+/* Atomically write bytes to dst_path via sibling temp file + fsync + rename + dir fsync.
+ * Returns 1 on success, 0 on failure. */
+int s2_ios_atomic_write_file(const char *dst_path, const void *data, size_t len);
+
+/* --------------------------------------------------------------------------
+ * Part 5: Top Toolbar Smart State & 6-Second Auto-Hide Logic
+ * -------------------------------------------------------------------------- */
+#define S2_TOOLBAR_AUTOHIDE_NS (6000000000ULL)
+
+typedef struct {
+    int collapsed;            /* 1 = hidden/collapsed by default */
+    int keyboard_focused;     /* 1 = cheat keyboard/input active (locks toolbar open) */
+    uint64_t last_activity_ns;
+} s2_toolbar_sm_t;
+
+void s2_toolbar_sm_init(s2_toolbar_sm_t *sm);
+void s2_toolbar_sm_toggle(s2_toolbar_sm_t *sm, uint64_t now_ns);
+void s2_toolbar_sm_user_action(s2_toolbar_sm_t *sm, uint64_t now_ns);
+void s2_toolbar_sm_set_keyboard_focused(s2_toolbar_sm_t *sm, int focused, uint64_t now_ns);
+/* Returns 1 if toolbar collapsed on outside canvas tap. */
+int s2_toolbar_sm_outside_tap(s2_toolbar_sm_t *sm);
+/* Returns 1 if toolbar auto-collapsed due to >= 6s inactivity. */
+int s2_toolbar_sm_tick(s2_toolbar_sm_t *sm, uint64_t now_ns);
+
+/* --------------------------------------------------------------------------
+ * Part 6: Unified Touch State Machine (Unique UITouch Identity & Strict Locks)
+ * -------------------------------------------------------------------------- */
+typedef enum {
+    S2_TSM_IDLE = 0,
+    S2_TSM_PENDING = 1,
+    S2_TSM_OBJECT_DRAG = 2,
+    S2_TSM_CAMERA = 3
+} s2_tsm_phase_t;
+
+typedef enum {
+    S2_TEV_NONE = 0,
+    S2_TEV_WARP = 1,
+    S2_TEV_MOVE = 2,          /* Pure cursor move with NO mouse buttons held */
+    S2_TEV_LEFT_CLICK = 3,    /* Clean LeftDown + LeftUp at (x, y) */
+    S2_TEV_ROTATE_KEY = 4,    /* Single '.' key Down + Up while cursor stays locked to 1st finger */
+    S2_TEV_CAMERA_START = 5,
+    S2_TEV_CAMERA_STOP = 6
+} s2_touch_action_kind_t;
+
+typedef struct {
+    s2_touch_action_kind_t kind;
+    int x, y;
+    int dx, dy;
+    uint32_t vk;
+} s2_touch_action_t;
+
+typedef struct {
+    s2_touch_action_t items[8];
+    int count;
+} s2_touch_action_list_t;
+
+typedef struct {
+    s2_tsm_phase_t phase;
+    uintptr_t primary_id;
+    uintptr_t secondary_id;
+    int start_x, start_y;
+    int primary_x, primary_y;
+    int started_in_panel;     /* 1 = bottom Buy/Inventory UI */
+    int started_on_placed;    /* 1 = already-placed object on 3D lot */
+    int started_holding;      /* 1 = already holding object (tool 2 or tool 8 on lot) */
+    int is_inventory_mode;    /* 1 = Inventory tool (8) active */
+    unsigned last_context;    /* Track Live <-> Buy <-> Build mode switches */
+    int active_finger_count;
+} s2_touch_sm_t;
+
+void s2_tsm_init(s2_touch_sm_t *sm);
+void s2_tsm_reset(s2_touch_sm_t *sm, s2_touch_action_list_t *out);
+void s2_tsm_sync_context(s2_touch_sm_t *sm, unsigned current_context, s2_touch_action_list_t *out);
+
+void s2_tsm_touch_began(s2_touch_sm_t *sm, uintptr_t touch_id, int x, int y,
+                        unsigned context, int holding_obj, int is_inventory,
+                        int in_panel, int on_placed_obj,
+                        s2_touch_action_list_t *out);
+
+void s2_tsm_touch_moved(s2_touch_sm_t *sm, uintptr_t touch_id, int x, int y,
+                        int drag_threshold_px, int can_world_pan,
+                        s2_touch_action_list_t *out);
+
+void s2_tsm_touch_ended(s2_touch_sm_t *sm, uintptr_t touch_id, int x, int y,
+                        int panel_top_y, s2_touch_action_list_t *out);
+
+void s2_tsm_touch_cancelled(s2_touch_sm_t *sm, s2_touch_action_list_t *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* S2_IOS_RELEASE_CORE_H */

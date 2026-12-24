@@ -982,6 +982,37 @@ def patch_darwin_text(name: str, text: str) -> str:
             1
         )
         text = text.replace(
+            "    if (count) {\n"
+            "        GLuint filtered = run_filters(image, passes, count, (uint32_t)w, (uint32_t)h);",
+            "    if (count) {\n"
+            "        GLuint filtered = run_filters(image, passes, count, (uint32_t)w, (uint32_t)h);",
+            1
+        )
+        text = text.replace(
+            "    glBindFramebuffer(GL_READ_FRAMEBUFFER, src);\n"
+            "    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);",
+            "    if (!G.present_failed && s2_ios_framegen_active() && w > 0 && h > 0) {\n"
+            "        GLuint fg_mid = s2_ios_framegen_interpolate(G.display, G.config, image, image_w, image_h);\n"
+            "        G.cur_fbo = (GLuint)-1; G.raster_valid = 0; G.tex_unit[31] = 0; G.active_unit = (GLuint)-1;\n"
+            "        if (fg_mid) {\n"
+            "            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);\n"
+            "            glDisable(GL_SCISSOR_TEST);\n"
+            "            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);\n"
+            "            glViewport(0, 0, sw, sh);\n"
+            "            glClearColor(0, 0, 0, 1);\n"
+            "            glClear(GL_COLOR_BUFFER_BIT);\n"
+            "            if (shader_present(fg_mid, image_w, image_h, x, y, w, h)) {\n"
+            "                if (G.swap_applied != 1) { eglSwapInterval(G.display, 1); G.swap_applied = 1; }\n"
+            "                if (eglSwapBuffers(G.display, surface)) void_android_frame_presented();\n"
+            "            }\n"
+            "            G.cur_fbo = (GLuint)-1; G.raster_valid = 0;\n"
+            "        }\n"
+            "    }\n"
+            "    glBindFramebuffer(GL_READ_FRAMEBUFFER, src);\n"
+            "    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);",
+            1
+        )
+        text = text.replace(
             "    /* RGBA8888 window buffers, as the Direct3D 9 layer asks (d3d9_gl.c) */",
             "    s2_ios_install_blob_cache(G.display);\n"
             "    /* RGBA8888 window buffers, as the Direct3D 9 layer asks (d3d9_gl.c) */",
@@ -1033,6 +1064,12 @@ def patch_darwin_text(name: str, text: str) -> str:
         )
     if name == "files.c":
         text = text.replace("syscall(__NR_renameat2, AT_FDCWD, a, AT_FDCWD, b, 1u)", "renameat(AT_FDCWD, a, AT_FDCWD, b)")
+        text = text.replace(
+            "    do { result = fsync(fd); } while (result < 0 && errno == EINTR);",
+            "    result = fcntl(fd, F_FULLFSYNC);\n"
+            "    if (result < 0) do { result = fsync(fd); } while (result < 0 && errno == EINTR);",
+            1
+        )
     if name == "sims2_shims.c":
         text = text.replace("syscall(SYS_getrandom, chunk, (size_t)n, 0u)", "getrandom(chunk, (size_t)n, 0u)")
     # 5. Darwin zip_files.c memfd_create -> tmpfile() fd
@@ -1143,7 +1180,8 @@ def main():
     )
     builtins.write_text(btxt, encoding="utf-8")
     headers = (
-        list((B.ROOT / "ios/include").rglob("*.h"))
+        list((B.ROOT / "ios").glob("*.h"))
+        + list((B.ROOT / "ios/include").rglob("*.h"))
         + list((stage_dir / "android").rglob("*.h"))
         + [builtins]
     )
@@ -1192,6 +1230,7 @@ def main():
     host_srcs = [stage_darwin_source(s, stage_dir) for s in B.host_sources() if s.name not in skip_android]
     jobs = [job(s, host_flags) for s in host_srcs]
     jobs.append(job(B.ROOT / "ios/ios_audio.c", host_flags))
+    jobs.append(job(B.ROOT / "ios/ios_release_core.c", host_flags))
     jobs.append(job(B.ROOT / "ios/ios_platform.m", objc_flags))
     
 

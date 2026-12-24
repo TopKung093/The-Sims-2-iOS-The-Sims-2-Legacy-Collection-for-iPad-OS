@@ -3,6 +3,11 @@ static BOOL is_buy_or_build_mode(void) {
     return ctx == S2_TOUCH_BUY || ctx == S2_TOUCH_BUILD;
 }
 
+static BOOL is_buy_mode(void) {
+    unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
+    return ctx == S2_TOUCH_BUY;
+}
+
 static BOOL is_lot_mode(void) {
     unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
     return ctx == S2_TOUCH_LIVE || ctx == S2_TOUCH_BUY || ctx == S2_TOUCH_BUILD;
@@ -120,17 +125,24 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 }
 
 @interface Sims2MetalView : UIView <UIKeyInput, UIGestureRecognizerDelegate>
-@property (nonatomic, assign) double renderScaleMultiplier;
+@property (nonatomic, assign) int renderScalePct;
 @property (nonatomic, assign) BOOL cheatReturnPressed;
+@property (nonatomic, copy) void (^onCanvasTouchBegan)(void);
+@property (nonatomic, copy) void (^onKeyboardFocusChanged)(BOOL focused);
+@property (nonatomic, copy) void (^onCheatBarDismissRequested)(void);
+@property (nonatomic, strong) UIView *cheatAccessoryBar;
+@property (nonatomic, strong) UILabel *cheatPreviewLabel;
+@property (nonatomic, strong) NSMutableString *cheatBuffer;
+
+@property (nonatomic, assign) s2_touch_sm_t tsm;
+@property (nonatomic, strong) UITouch *primaryTouch;
+@property (nonatomic, assign) BOOL pickupInFlight;
+@property (nonatomic, assign) uint32_t pickupSeq;
 @property (nonatomic, assign) BOOL multiTouchActive;
 @property (nonatomic, assign) BOOL pan1Engaged;
 @property (nonatomic, assign) BOOL pan1PickDone;
 @property (nonatomic, assign) int pan1PickResult;
 @property (nonatomic, assign) CGPoint pan1LastNorm;
-@property (nonatomic, assign) BOOL catalogRegionTouch;
-@property (nonatomic, assign) BOOL inventoryDragPickup;
-@property (nonatomic, assign) BOOL inventoryPickupReady;
-@property (nonatomic, assign) uint32_t inventoryPickupSeq;
 @property (nonatomic, assign) CGPoint lastTouchPt;
 @property (nonatomic, strong) dispatch_queue_t pickQueue;
 @property (nonatomic, assign) BOOL pan2Engaged;
@@ -146,11 +158,6 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @property (nonatomic, assign) BOOL cameraOrbitMode;
 @property (nonatomic, assign) BOOL pointerButtonDown;
 @property (nonatomic, assign) int pointerButtonIndex;
-@property (nonatomic, strong) UITouch *buyAnchorTouch;
-@property (nonatomic, assign) uint64_t buyAnchorStartNs;
-@property (nonatomic, assign) BOOL buyRotateLocked;
-@property (nonatomic, assign) BOOL buyCancelled;
-@property (nonatomic, assign) CGPoint lastBuyPt;
 @property (nonatomic, assign) uint32_t touchSeq;
 @property (nonatomic, assign) uint64_t twoFingerStartNs;
 @property (nonatomic, assign) CGPoint startPt;
@@ -159,26 +166,154 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @property (nonatomic, assign) CGPoint pan2LastNorm;
 @property (nonatomic, assign) CGFloat initialPinchDist;
 @property (nonatomic, assign) CGFloat lastPinchDist;
-- (void)applyRenderScaleMultiplier:(double)scale;
+- (void)applyRenderScalePct:(int)pct;
+- (void)resetTouchState;
+- (void)clearCheatPreview;
 @end
 
 @implementation Sims2MetalView
 + (Class)layerClass { return [CAMetalLayer class]; }
 - (BOOL)canBecomeFirstResponder { return YES; }
 - (BOOL)hasText { return YES; }
+
+- (BOOL)becomeFirstResponder {
+    BOOL ok = [super becomeFirstResponder];
+    if (ok && self.onKeyboardFocusChanged) self.onKeyboardFocusChanged(YES);
+    return ok;
+}
+
+- (BOOL)resignFirstResponder {
+    BOOL ok = [super resignFirstResponder];
+    if (ok) {
+        [self clearCheatPreview];
+        if (self.onKeyboardFocusChanged) self.onKeyboardFocusChanged(NO);
+    }
+    return ok;
+}
+
+- (UIView *)inputAccessoryView {
+    if (!self.cheatAccessoryBar) {
+        UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
+        bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        bar.backgroundColor = [UIColor clearColor];
+
+        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
+        blur.translatesAutoresizingMaskIntoConstraints = NO;
+        [bar addSubview:blur];
+
+        UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectZero];
+        lbl.translatesAutoresizingMaskIntoConstraints = NO;
+        lbl.font = [UIFont monospacedSystemFontOfSize:14 weight:UIFontWeightMedium];
+        lbl.textColor = [UIColor whiteColor];
+        lbl.text = @"Type cheat or text...";
+        lbl.alpha = 0.65;
+        lbl.lineBreakMode = NSLineBreakByTruncatingHead;
+        self.cheatPreviewLabel = lbl;
+
+        UIButtonConfiguration *sendCfg = [UIButtonConfiguration filledButtonConfiguration];
+        sendCfg.image = [UIImage systemImageNamed:@"return"];
+        sendCfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightSemibold];
+        sendCfg.baseBackgroundColor = [UIColor systemBlueColor];
+        sendCfg.baseForegroundColor = [UIColor whiteColor];
+        sendCfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+        UIButton *sendBtn = [UIButton buttonWithConfiguration:sendCfg primaryAction:nil];
+        sendBtn.translatesAutoresizingMaskIntoConstraints = NO;
+        sendBtn.accessibilityLabel = @"Send";
+        [sendBtn addTarget:self action:@selector(onAccessorySend) forControlEvents:UIControlEventTouchUpInside];
+
+        UIButtonConfiguration *doneCfg = [UIButtonConfiguration tintedButtonConfiguration];
+        doneCfg.image = [UIImage systemImageNamed:@"keyboard.chevron.compact.down"];
+        doneCfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightSemibold];
+        doneCfg.baseForegroundColor = [UIColor whiteColor];
+        doneCfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+        UIButton *doneBtn = [UIButton buttonWithConfiguration:doneCfg primaryAction:nil];
+        doneBtn.translatesAutoresizingMaskIntoConstraints = NO;
+        doneBtn.accessibilityLabel = @"Dismiss Keyboard";
+        [doneBtn addTarget:self action:@selector(onAccessoryDismiss) forControlEvents:UIControlEventTouchUpInside];
+
+        [blur.contentView addSubview:lbl];
+        [blur.contentView addSubview:sendBtn];
+        [blur.contentView addSubview:doneBtn];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [blur.topAnchor constraintEqualToAnchor:bar.topAnchor],
+            [blur.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor],
+            [blur.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
+            [blur.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor],
+
+            [lbl.leadingAnchor constraintEqualToAnchor:blur.contentView.safeAreaLayoutGuide.leadingAnchor constant:12],
+            [lbl.centerYAnchor constraintEqualToAnchor:blur.contentView.centerYAnchor],
+            [lbl.trailingAnchor constraintLessThanOrEqualToAnchor:sendBtn.leadingAnchor constant:-8],
+
+            [sendBtn.trailingAnchor constraintEqualToAnchor:doneBtn.leadingAnchor constant:-6],
+            [sendBtn.centerYAnchor constraintEqualToAnchor:blur.contentView.centerYAnchor],
+            [sendBtn.widthAnchor constraintGreaterThanOrEqualToConstant:44],
+            [sendBtn.heightAnchor constraintEqualToConstant:34],
+
+            [doneBtn.trailingAnchor constraintEqualToAnchor:blur.contentView.safeAreaLayoutGuide.trailingAnchor constant:-10],
+            [doneBtn.centerYAnchor constraintEqualToAnchor:blur.contentView.centerYAnchor],
+            [doneBtn.widthAnchor constraintGreaterThanOrEqualToConstant:44],
+            [doneBtn.heightAnchor constraintEqualToConstant:34],
+        ]];
+        self.cheatAccessoryBar = bar;
+    }
+    return self.cheatAccessoryBar;
+}
+
+- (void)updateCheatPreviewLabel {
+    if (!self.cheatPreviewLabel) return;
+    if (self.cheatBuffer.length > 0) {
+        self.cheatPreviewLabel.text = self.cheatBuffer;
+        self.cheatPreviewLabel.alpha = 1.0;
+    } else {
+        self.cheatPreviewLabel.text = @"Type cheat or text...";
+        self.cheatPreviewLabel.alpha = 0.65;
+    }
+}
+
+- (void)clearCheatPreview {
+    [self.cheatBuffer setString:@""];
+    [self updateCheatPreviewLabel];
+}
+
+- (void)onAccessorySend {
+    self.cheatReturnPressed = YES;
+    pulse_key(0x0D);
+    [self clearCheatPreview];
+}
+
+- (void)onAccessoryDismiss {
+    if (self.onCheatBarDismissRequested) {
+        self.onCheatBarDismissRequested();
+    } else {
+        [self resignFirstResponder];
+    }
+}
+
 - (void)insertText:(NSString *)text {
     for (NSUInteger i = 0; i < text.length; ++i) {
         unichar ch = [text characterAtIndex:i];
         if (ch == '\n' || ch == '\r') {
             self.cheatReturnPressed = YES;
             pulse_key(0x0D);
+            [self clearCheatPreview];
         } else {
             uint16_t u = (uint16_t)ch;
             void_input_text(&u, 1);
+            [self.cheatBuffer appendFormat:@"%C", ch];
         }
     }
+    [self updateCheatPreviewLabel];
 }
-- (void)deleteBackward { pulse_key(0x08); }
+
+- (void)deleteBackward {
+    pulse_key(0x08);
+    if (self.cheatBuffer.length > 0) {
+        [self.cheatBuffer deleteCharactersInRange:NSMakeRange(self.cheatBuffer.length - 1, 1)];
+        [self updateCheatPreviewLabel];
+    }
+}
+
 - (UITextAutocapitalizationType)autocapitalizationType { return UITextAutocapitalizationTypeNone; }
 - (UITextAutocorrectionType)autocorrectionType { return UITextAutocorrectionTypeNo; }
 - (UITextSpellCheckingType)spellCheckingType { return UITextSpellCheckingTypeNo; }
@@ -190,7 +325,9 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.multipleTouchEnabled = YES;
-        self.renderScaleMultiplier = load_effective_res_scale();
+        self.renderScalePct = load_effective_render_pct();
+        self.cheatBuffer = [NSMutableString string];
+        s2_tsm_init(&self->_tsm);
         self.pickQueue = dispatch_queue_create("com.sims2.ios.touchpick", DISPATCH_QUEUE_SERIAL);
         if (@available(iOS 13.4, *)) {
             UIHoverGestureRecognizer *hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(onPointerHover:)];
@@ -219,11 +356,16 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     return self;
 }
+
 - (void)layoutSubviews { [super layoutSubviews]; [self updateDrawableSize]; }
-- (void)applyRenderScaleMultiplier:(double)scale {
-    self.renderScaleMultiplier = scale;
+
+- (void)applyRenderScalePct:(int)pct {
+    if (pct < 25) pct = 25;
+    if (pct > 100) pct = 100;
+    self.renderScalePct = pct;
     [self updateDrawableSize];
 }
+
 - (void)updateDrawableSize {
     CGFloat nativeScale = [UIScreen mainScreen].nativeScale;
     if (nativeScale <= 0.0) nativeScale = 2.0;
@@ -232,9 +374,11 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     nw &= ~1;
     nh &= ~1;
 
-    int pct = res_scale_to_pct(self.renderScaleMultiplier);
+    int pct = self.renderScalePct;
+    if (pct < 25) pct = 25;
+    if (pct > 100) pct = 100;
 
-    /* Keep CAMetalLayer at native pixel resolution so MetalFX / CAS upscales lower render scales crisply to full Retina pixels. */
+    /* Keep CAMetalLayer at native pixel resolution so MetalFX / EASU+RCAS upscales cleanly to 100% native pixels. */
     self.contentScaleFactor = nativeScale;
     CAMetalLayer *ml = (CAMetalLayer *)self.layer;
     ml.contentsScale = nativeScale;
@@ -258,6 +402,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         s2_ios_update_physical_size(nw, nh);
     }
 }
+
 - (CGRect)fittedViewportRectForGameW:(int)sw h:(int)sh {
     CGSize b = self.bounds.size;
     if (b.width <= 0 || b.height <= 0 || sw <= 0 || sh <= 0) return self.bounds;
@@ -269,6 +414,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     return CGRectMake((b.width - fw) * 0.5, (b.height - fh) * 0.5, fw, fh);
 }
+
 - (CGPoint)normPoint:(CGPoint)pt {
     int sw = 0, sh = 0; void_input_screen_size(&sw, &sh);
     if (sw <= 0) sw = g_native_w; if (sh <= 0) sh = g_native_h;
@@ -279,41 +425,61 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     if (ny < 0.0f) ny = 0.0f; if (ny > 1.0f) ny = 1.0f;
     return CGPointMake(nx, ny);
 }
+
 - (void)mapPoint:(CGPoint)pt toX:(int *)gx y:(int *)gy {
     int sw = 0, sh = 0; void_input_screen_size(&sw, &sh);
     if (sw <= 0) sw = g_native_w; if (sh <= 0) sh = g_native_h;
-    CGRect vp = [self fittedViewportRectForGameW:sw h:sh];
-    double fx = vp.size.width > 0 ? (pt.x - vp.origin.x) / vp.size.width : 0.0;
-    double fy = vp.size.height > 0 ? (pt.y - vp.origin.y) / vp.size.height : 0.0;
-    if (fx < 0.0) fx = 0.0; if (fx > 1.0) fx = 1.0;
-    if (fy < 0.0) fy = 0.0; if (fy > 1.0) fy = 1.0;
-    int x = (int)lround(fx * (double)(sw - 1));
-    int y = (int)lround(fy * (double)(sh - 1));
-    if (x < 0) x = 0; if (x >= sw) x = sw - 1;
-    if (y < 0) y = 0; if (y >= sh) y = sh - 1;
-    *gx = x;
-    *gy = y;
+    s2_ios_map_touch_to_game(pt.x, pt.y, self.bounds.size.width, self.bounds.size.height, sw, sh, gx, gy);
 }
-- (void)warpCursorTo:(CGPoint)pt {
-    int x = 0, y = 0; [self mapPoint:pt toX:&x y:&y];
+
+- (int)panelTopGameY {
+    int gx = 0, gy = 0;
+    [self mapPoint:CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.62) toX:&gx y:&gy];
+    return gy;
+}
+
+- (int)gameDragThresholdPx:(CGFloat)points {
+    int sw = 0, sh = 0; void_input_screen_size(&sw, &sh);
+    if (sw <= 0) sw = g_native_w; if (sh <= 0) sh = g_native_h;
+    CGRect vp = [self fittedViewportRectForGameW:sw h:sh];
+    double scale = (vp.size.width > 0.0) ? ((double)sw / vp.size.width) : 2.0;
+    int px = (int)lround((double)points * scale);
+    return px < 8 ? 8 : px;
+}
+
+- (void)warpGameX:(int)x y:(int)y {
     void_input_set_cursor(x, y);
     void_input_mouse_warp(x, y);
 }
+
+- (void)warpCursorTo:(CGPoint)pt {
+    int x = 0, y = 0; [self mapPoint:pt toX:&x y:&y];
+    [self warpGameX:x y:y];
+}
+
 - (void)moveCursorFrom:(CGPoint)prevPt to:(CGPoint)pt {
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     [self mapPoint:prevPt toX:&x0 y:&y0];
     [self mapPoint:pt toX:&x1 y:&y1];
-    void_input_set_cursor(x1, y1);
-    void_input_mouse_warp(x1, y1);
+    [self warpGameX:x1 y:y1];
     if (x1 != x0 || y1 != y0) void_input_mouse_move(x1 - x0, y1 - y0);
 }
+
 - (void)moveCursorTo:(CGPoint)pt {
     int x = 0, y = 0; [self mapPoint:pt toX:&x y:&y];
-    void_input_set_cursor(x, y);
-    void_input_mouse_warp(x, y);
+    [self warpGameX:x y:y];
     void_input_mouse_move(1, 0);
     void_input_mouse_move(-1, 0);
 }
+
+- (void)sendCleanLeftClickAtGameX:(int)x y:(int)y holdMs:(int64_t)holdMs {
+    [self warpGameX:x y:y];
+    void_input_mouse_button(0, 1);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, holdMs * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        void_input_mouse_button(0, 0);
+    });
+}
+
 - (void)endTilt2IfNeeded {
     if (self.tilt2Engaged) {
         void_input_mouse_button(2, 0); /* MiddleUp */
@@ -322,6 +488,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         ilog("[tilt2] 2-finger middle-mouse vertical tilt ended");
     }
 }
+
 - (void)endAllCameraGestures {
     [self endTilt2IfNeeded];
     if (self.pan1Engaged || self.pan2Engaged || self.pinch2Engaged || self.rot2Engaged) {
@@ -330,7 +497,6 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     self.pan1Engaged = NO;
     self.pan1PickDone = NO;
     self.pan1PickResult = 0;
-    self.catalogRegionTouch = NO;
     self.pan2Engaged = NO;
     self.pinch2Engaged = NO;
     self.rot2Engaged = NO;
@@ -338,8 +504,99 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     self.tilt2Used = NO;
     self.suppressTap2 = NO;
 }
+
+- (void)resetTouchState {
+    self.touchSeq++;
+    self.pickupSeq++;
+    self.pickupInFlight = NO;
+    self.primaryTouch = nil;
+    if (self.pointerButtonDown) {
+        void_input_mouse_button(self.pointerButtonIndex, 0);
+        self.pointerButtonDown = NO;
+    }
+    if (self.draggingLeft) {
+        void_input_mouse_button(0, 0);
+        self.draggingLeft = NO;
+    }
+    if (self.cameraOrbitMode) s2_touch_camera_contact(0);
+    [self endAllCameraGestures];
+    self.multiTouchActive = NO;
+    s2_touch_action_list_t acts;
+    s2_tsm_reset(&self->_tsm, &acts);
+}
+
+- (void)executeTouchActions:(const s2_touch_action_list_t *)acts isPickupPromotion:(BOOL)isPickup {
+    if (!acts) return;
+    for (int i = 0; i < acts->count; ++i) {
+        const s2_touch_action_t *a = &acts->items[i];
+        switch (a->kind) {
+            case S2_TEV_WARP:
+                if (is_holding_object()) unfreeze_held_object();
+                [self warpGameX:a->x y:a->y];
+                break;
+            case S2_TEV_MOVE:
+                if (self.pickupInFlight) break;
+                if (is_holding_object()) unfreeze_held_object();
+                [self warpGameX:a->x y:a->y];
+                if (a->dx != 0 || a->dy != 0) void_input_mouse_move(a->dx, a->dy);
+                break;
+            case S2_TEV_LEFT_CLICK:
+                if (isPickup) {
+                    /* Unified pickup click: LeftDown -> 25ms -> LeftUp at origin, then resume pure MouseMove. */
+                    uint32_t pseq = ++self.pickupSeq;
+                    uint32_t tseq = self.touchSeq;
+                    int ox = a->x, oy = a->y;
+                    self.pickupInFlight = YES;
+                    [self warpGameX:ox y:oy];
+                    void_input_mouse_button(0, 1);
+                    __weak typeof(self) weakSelf = self;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                        Sims2MetalView *s = weakSelf;
+                        if (!s || s.pickupSeq != pseq) {
+                            void_input_mouse_button(0, 0);
+                            return;
+                        }
+                        [s warpGameX:ox y:oy];
+                        void_input_mouse_button(0, 0);
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                            Sims2MetalView *s2 = weakSelf;
+                            if (!s2 || s2.pickupSeq != pseq) return;
+                            s2.pickupInFlight = NO;
+                            if (s2.touchSeq == tseq && s2->_tsm.phase == S2_TSM_OBJECT_DRAG) {
+                                if (is_holding_object()) unfreeze_held_object();
+                                [s2 warpGameX:s2->_tsm.primary_x y:s2->_tsm.primary_y];
+                                int dx = s2->_tsm.primary_x - ox;
+                                int dy = s2->_tsm.primary_y - oy;
+                                if (dx != 0 || dy != 0) void_input_mouse_move(dx, dy);
+                            }
+                        });
+                    });
+                } else {
+                    if (is_holding_object()) unfreeze_held_object();
+                    [self sendCleanLeftClickAtGameX:a->x y:a->y holdMs:35];
+                }
+                break;
+            case S2_TEV_ROTATE_KEY:
+                if (is_holding_object()) unfreeze_held_object();
+                [self warpGameX:a->x y:a->y];
+                pulse_key(a->vk ? a->vk : 0xBEu);
+                break;
+            case S2_TEV_CAMERA_START:
+                s2_touch_camera_contact(1);
+                break;
+            case S2_TEV_CAMERA_STOP:
+                s2_touch_camera_contact(0);
+                break;
+            case S2_TEV_NONE:
+            default:
+                break;
+        }
+    }
+}
+
 - (void)onCameraRotate:(UIRotationGestureRecognizer *)gr {
-    if (self.buyAnchorTouch || self.tilt2Engaged || self.cameraOrbitMode || !is_world_camera_context()) {
+    /* Strict state lock: camera rotation NEVER hijacks an active object drag. */
+    if (self->_tsm.phase == S2_TSM_OBJECT_DRAG || self.tilt2Engaged || self.cameraOrbitMode || !is_world_camera_context()) {
         if (self.rot2Engaged) {
             self.rot2Engaged = NO;
             if (!self.pan1Engaged && !self.pan2Engaged && !self.pinch2Engaged) {
@@ -360,7 +617,6 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             self.rot2Used = YES;
             self.multiTouchActive = YES;
             self.pan1Engaged = NO;
-            self.catalogRegionTouch = NO;
             if (self.draggingLeft) {
                 void_input_mouse_button(0, 0);
                 self.draggingLeft = NO;
@@ -390,12 +646,14 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         }
     }
 }
+
 - (void)onPointerHover:(UIHoverGestureRecognizer *)gr API_AVAILABLE(ios(13.4)) {
     if (gr.state == UIGestureRecognizerStateBegan || gr.state == UIGestureRecognizerStateChanged) {
         if (is_holding_object()) unfreeze_held_object();
         [self moveCursorTo:[gr locationInView:self]];
     }
 }
+
 - (void)onTrackpadScroll:(UIPanGestureRecognizer *)gr API_AVAILABLE(ios(13.4)) {
     if (gr.state == UIGestureRecognizerStateChanged) {
         CGPoint t = [gr translationInView:self];
@@ -405,6 +663,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         }
     }
 }
+
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     BOOL handled = NO;
     if (@available(iOS 13.4, *)) {
@@ -420,6 +679,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     if (!handled) [super pressesBegan:presses withEvent:event];
 }
+
 - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     BOOL handled = NO;
     if (@available(iOS 13.4, *)) {
@@ -434,11 +694,21 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     if (!handled) [super pressesEnded:presses withEvent:event];
 }
+
 - (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     [self pressesEnded:presses withEvent:event];
 }
+
 - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     atomic_store(&g_preview_touch_state, (void_monotonic_ns() & ~UINT64_C(1)) | 1u);
+    if (self.onCanvasTouchBegan) self.onCanvasTouchBegan();
+
+    /* Automatically reset any stale drag state if the game switched modes (Live <-> Buy <-> Build). */
+    unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
+    if (self->_tsm.last_context != 0 && ctx != 0 && self->_tsm.last_context != ctx) {
+        [self resetTouchState];
+    }
+
     self.touchSeq++;
     if (@available(iOS 13.4, *)) {
         UITouch *ptTouch = [ts anyObject];
@@ -453,16 +723,27 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             return;
         }
     }
-    NSArray<UITouch *> *all = e.allTouches.allObjects;
-    if (self.buyAnchorTouch && all.count >= 3) {
-        self.buyCancelled = YES;
-        if (self.buyRotateLocked) { void_input_mouse_button(0, 0); self.buyRotateLocked = NO; }
-        pulse_key(0x1B); /* Esc to cancel placement */
-        ilog("[buy] 3-finger cancel");
+
+    /* STRICT OBJECT DRAG LOCK:
+     * When dragging an object (Inventory, Buy Catalog, or placed lot object),
+     * a 2nd distinct UITouch injects a single '.' rotation key while keeping cursor locked to 1st finger;
+     * a 3rd finger is ignored without jumping cursor or dropping the object. */
+    if (self->_tsm.phase == S2_TSM_OBJECT_DRAG && self.primaryTouch) {
+        for (UITouch *nt in ts) {
+            if (nt == self.primaryTouch) continue;
+            CGPoint p = [nt locationInView:self];
+            int gx = 0, gy = 0; [self mapPoint:p toX:&gx y:&gy];
+            s2_touch_action_list_t acts;
+            s2_tsm_touch_began(&self->_tsm, (uintptr_t)(__bridge void *)nt, gx, gy,
+                               ctx, is_holding_object(), is_inventory_tool(), 0, 0, &acts);
+            [self executeTouchActions:&acts isPickupPromotion:NO];
+        }
         return;
     }
+
+    NSArray<UITouch *> *all = e.allTouches.allObjects;
     if (all.count >= 3) {
-        /* 3-finger camera rotation gesture removed: cleanly release active drags/gestures without rotating. */
+        /* 3-finger camera rotation gesture removed: cleanly release non-drag camera gestures without rotating. */
         [self endTilt2IfNeeded];
         if (self.pan1Engaged || self.pan2Engaged || self.pinch2Engaged || self.rot2Engaged) {
             s2_touch_camera_contact(0);
@@ -472,37 +753,14 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.pan2Engaged = NO;
         self.pinch2Engaged = NO;
         self.rot2Engaged = NO;
-        self.catalogRegionTouch = NO;
-        self.inventoryDragPickup = NO;
-        self.inventoryPickupReady = YES;
-        self.inventoryPickupSeq++;
         self.suppressTap2 = YES;
         if (self.draggingLeft) { void_input_mouse_button(0, 0); self.draggingLeft = NO; }
         return;
     }
-    if (all.count == 2 && self.buyAnchorTouch && !self.buyCancelled) {
-        uint64_t heldMs = (void_monotonic_ns() - self.buyAnchorStartNs) / 1000000ull;
-        CGPoint cur = [self.buyAnchorTouch locationInView:self];
-        CGFloat moved = hypot(cur.x - self.startPt.x, cur.y - self.startPt.y);
-        if (heldMs >= 150 || moved >= 15.0) {
-            unfreeze_held_object();
-            [self warpCursorTo:cur];
-            pulse_key(0xBE); /* '.' rotates furniture 90 deg clockwise */
-            return;
-        }
-        /* Both fingers landed together: fall through to normal 2-finger camera tilt/zoom/rotate */
-        self.buyAnchorTouch = nil;
-        self.inventoryDragPickup = NO;
-        self.inventoryPickupReady = YES;
-        self.inventoryPickupSeq++;
-    }
+
     if (all.count == 2) {
         BOOL wasPan1 = self.pan1Engaged;
         self.pan1Engaged = NO;
-        self.catalogRegionTouch = NO;
-        self.inventoryDragPickup = NO;
-        self.inventoryPickupReady = YES;
-        self.inventoryPickupSeq++;
         self.multiTouchActive = YES;
         self.pan2Engaged = NO;
         self.pinch2Engaged = NO;
@@ -513,6 +771,19 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.suppressTap2 = wasPan1;
         self.twoFingerStartNs = void_monotonic_ns();
         if (self.draggingLeft) { void_input_mouse_button(0, 0); self.draggingLeft = NO; }
+
+        UITouch *second = nil;
+        for (UITouch *nt in ts) {
+            if (nt != self.primaryTouch) { second = nt; break; }
+        }
+        if (second) {
+            CGPoint sp = [second locationInView:self];
+            int sgx = 0, sgy = 0; [self mapPoint:sp toX:&sgx y:&sgy];
+            s2_touch_action_list_t acts;
+            s2_tsm_touch_began(&self->_tsm, (uintptr_t)(__bridge void *)second, sgx, sgy,
+                               ctx, 0, 0, 0, 0, &acts);
+        }
+
         CGPoint p0 = [all[0] locationInView:self], p1 = [all[1] locationInView:self];
         self.pan2StartCenter = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
         self.pan2LastNorm = [self normPoint:self.pan2StartCenter];
@@ -520,9 +791,10 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.tilt2AccumY = 0.0;
         self.initialPinchDist = hypot(p1.x - p0.x, p1.y - p0.y);
         self.lastPinchDist = self.initialPinchDist;
-        ilog("[pan2] 2-finger start");
+        ilog("[pan2] 2-finger camera start");
         return;
     }
+
     UITouch *t = [ts anyObject]; if (!t) return;
     CGPoint pt = [t locationInView:self];
     if (self.cameraOrbitMode) {
@@ -530,37 +802,36 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         s2_touch_camera_contact(1);
         return;
     }
+
+    self.primaryTouch = t;
     self.multiTouchActive = NO;
     self.draggingLeft = NO;
+    self.pickupInFlight = NO;
+    self.pickupSeq++;
     self.pan1Engaged = NO;
     self.pan1PickDone = NO;
     self.pan1PickResult = 0;
-    self.inventoryDragPickup = NO;
-    self.inventoryPickupReady = YES;
-    self.inventoryPickupSeq++;
     self.startPt = pt;
     self.lastTouchPt = pt;
+
     BOOL buyBuild = is_buy_or_build_mode();
     BOOL invTool = is_inventory_tool();
-    self.catalogRegionTouch = (buyBuild || invTool) && (pt.y >= self.bounds.size.height * 0.62);
-    if (is_holding_object() || (invTool && !self.catalogRegionTouch)) {
-        /* Buy/Build held object (tool == 2) OR Inventory placement/hand on the 3D lot (tool == 8):
-         * track finger smoothly across floors/surfaces with zero 160ms LeftDown or camera-pan interference,
-         * support 2nd-finger tap rotation ('.'), and confirm placement cleanly on tap/release. */
-        unfreeze_held_object();
-        [self warpCursorTo:pt];
-        self.buyAnchorTouch = t;
-        self.buyAnchorStartNs = void_monotonic_ns();
-        self.buyRotateLocked = NO;
-        self.buyCancelled = NO;
+    BOOL holdingObj = is_holding_object();
+    BOOL inPanel = (buyBuild || invTool) && (pt.y >= self.bounds.size.height * 0.62);
+
+    int gx = 0, gy = 0;
+    [self mapPoint:pt toX:&gx y:&gy];
+    s2_touch_action_list_t acts;
+    s2_tsm_touch_began(&self->_tsm, (uintptr_t)(__bridge void *)t, gx, gy,
+                       ctx, holdingObj ? 1 : 0, invTool ? 1 : 0, inPanel ? 1 : 0, 0, &acts);
+    [self executeTouchActions:&acts isPickupPromotion:NO];
+
+    if (self->_tsm.phase == S2_TSM_OBJECT_DRAG) {
         return;
     }
-    [self warpCursorTo:pt];
-    self.buyAnchorTouch = nil;
+
     uint32_t seq = self.touchSeq;
     if (is_pan1_allowed_state() || buyBuild || invTool) {
-        int gx = 0, gy = 0;
-        [self mapPoint:pt toX:&gx y:&gy];
         __weak typeof(self) weakSelf = self;
         dispatch_async(self.pickQueue, ^{
             int kind = s2_touch_pick(gx, gy);
@@ -571,26 +842,58 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
                 strongSelf.pan1PickDone = YES;
                 if (is_buy_or_build_mode() || is_inventory_tool()) {
                     if ((kind & 64) != 0) {
-                        strongSelf.catalogRegionTouch = YES;
+                        strongSelf->_tsm.started_in_panel = 1;
                     } else if (((kind & 3) == 2) || ((kind & 8192) != 0)) {
-                        /* Explicitly picked 3D world floor/object rather than bottom catalog/inventory UI. */
-                        strongSelf.catalogRegionTouch = NO;
+                        strongSelf->_tsm.started_in_panel = 0;
                     }
                 }
             });
         });
     }
+
     if (!invTool) {
+        __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            if (self.touchSeq == seq && !self.multiTouchActive && !self.draggingLeft && !self.pan1Engaged &&
-                !self.rot2Engaged && !self.tilt2Engaged && !self.buyAnchorTouch) {
-                [self warpCursorTo:self.startPt];
+            Sims2MetalView *s = weakSelf;
+            if (!s || s.touchSeq != seq || s.multiTouchActive || s.draggingLeft || s.pan1Engaged ||
+                s.rot2Engaged || s.tilt2Engaged || s->_tsm.phase != S2_TSM_PENDING) return;
+
+            /* In Buy Mode on the 3D lot with the Hand tool: send a clean pickup click (LeftDown+LeftUp)
+             * instead of leaving LMB held down, so picking up an already-placed object enters unified
+             * OBJECT_DRAG (pure MouseMove with NO mouse buttons held, preventing spinning-in-place). */
+            if (is_buy_mode() && !s->_tsm.started_in_panel && s2_touch_tool() == 1) {
+                uint32_t pseq = ++s.pickupSeq;
+                int ox = s->_tsm.start_x, oy = s->_tsm.start_y;
+                s.pickupInFlight = YES;
+                [s warpGameX:ox y:oy];
                 void_input_mouse_button(0, 1);
-                self.draggingLeft = YES;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    Sims2MetalView *s1 = weakSelf;
+                    void_input_mouse_button(0, 0);
+                    if (!s1 || s1.pickupSeq != pseq) return;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                        Sims2MetalView *s2 = weakSelf;
+                        if (!s2 || s2.pickupSeq != pseq) return;
+                        s2.pickupInFlight = NO;
+                        if (s2.touchSeq == seq && is_holding_object()) {
+                            s2->_tsm.phase = S2_TSM_OBJECT_DRAG;
+                            s2->_tsm.started_on_placed = 1;
+                            unfreeze_held_object();
+                            [s2 warpGameX:s2->_tsm.primary_x y:s2->_tsm.primary_y];
+                            ilog("[buy] placed object promoted to unified OBJECT_DRAG");
+                        }
+                    });
+                });
+                return;
             }
+
+            [s warpCursorTo:s.startPt];
+            void_input_mouse_button(0, 1);
+            s.draggingLeft = YES;
         });
     }
 }
+
 - (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     if (self.pointerButtonDown) {
         if (is_holding_object()) unfreeze_held_object();
@@ -598,29 +901,26 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         if (ptTouch) [self moveCursorTo:[ptTouch locationInView:self]];
         return;
     }
-    NSArray<UITouch *> *all = e.allTouches.allObjects;
-    if (self.buyAnchorTouch) {
-        if (!self.buyCancelled) {
-            CGPoint cur = [self.buyAnchorTouch locationInView:self];
-            if (self.inventoryDragPickup && !self.inventoryPickupReady) {
-                /* Wait briefly for the inventory slot pickup click (LeftDown+LeftUp) to finish before moving off the slot. */
-                self.lastTouchPt = cur;
-                return;
-            }
-            unfreeze_held_object();
-            if (self.buyRotateLocked) {
-                [self moveCursorFrom:self.lastBuyPt to:cur];
-                self.lastBuyPt = cur;
-            } else {
-                [self moveCursorFrom:self.lastTouchPt to:cur];
-            }
-            self.lastTouchPt = cur;
-        }
+
+    /* STRICT OBJECT DRAG LOCK & UNIQUE UITOUCH IDENTITY:
+     * Only the primary UITouch drives cursor movement; 2nd/3rd finger jitter is ignored completely. */
+    if (self->_tsm.phase == S2_TSM_OBJECT_DRAG && self.primaryTouch) {
+        if (![ts containsObject:self.primaryTouch]) return;
+        CGPoint cur = [self.primaryTouch locationInView:self];
+        self.lastTouchPt = cur;
+        int gx = 0, gy = 0; [self mapPoint:cur toX:&gx y:&gy];
+        s2_touch_action_list_t acts;
+        s2_tsm_touch_moved(&self->_tsm, (uintptr_t)(__bridge void *)self.primaryTouch, gx, gy,
+                           [self gameDragThresholdPx:10.0], 0, &acts);
+        [self executeTouchActions:&acts isPickupPromotion:NO];
         return;
     }
+
+    NSArray<UITouch *> *all = e.allTouches.allObjects;
     if (all.count >= 3) {
         return;
     }
+
     if (all.count == 2 || self.multiTouchActive) {
         if (all.count == 2) {
             CGPoint p0 = [all[0] locationInView:self], p1 = [all[1] locationInView:self];
@@ -639,11 +939,9 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
                     ilog("[pinch2] zoom engaged");
                 } else if (!self.rot2Engaged && is_world_camera_context() &&
                            fabs(vy) > 16.0 && fabs(vy) > fabs(vx) * 1.15 && fabs(distDelta) < 26.0) {
-                    /* Emulate Middle-Mouse-Button vertical drag from screen center for smooth pitch/tilt. */
                     int sw = 0, sh = 0; void_input_screen_size(&sw, &sh);
                     if (sw <= 0) sw = g_native_w; if (sh <= 0) sh = g_native_h;
-                    void_input_set_cursor(sw / 2, sh / 2);
-                    void_input_mouse_warp(sw / 2, sh / 2);
+                    [self warpGameX:sw / 2 y:sh / 2];
                     void_input_mouse_button(2, 1); /* MiddleDown */
                     self.tilt2Engaged = YES;
                     self.tilt2Used = YES;
@@ -668,7 +966,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
                 int stepY = (int)trunc(self.tilt2AccumY);
                 if (stepY != 0) {
                     self.tilt2AccumY -= (CGFloat)stepY;
-                    void_input_mouse_move(0, stepY); /* Pure vertical MMB drag */
+                    void_input_mouse_move(0, stepY);
                 }
                 return;
             }
@@ -693,10 +991,13 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         }
         return;
     }
-    UITouch *t = [ts anyObject]; if (!t) return;
+
+    UITouch *t = self.primaryTouch ? self.primaryTouch : [ts anyObject];
+    if (!t || ![ts containsObject:t]) return;
     CGPoint pt = [t locationInView:self];
     CGPoint prevPt = self.lastTouchPt;
     self.lastTouchPt = pt;
+
     if (self.cameraOrbitMode) {
         CGSize b = self.bounds.size;
         CGFloat rawDx = pt.x - self.lastOrbitPt.x, rawDy = pt.y - self.lastOrbitPt.y;
@@ -706,18 +1007,20 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         if (radians != 0.0f || pitch != 0.0f) s2_touch_camera(0.0f, 0.0f, radians, 0.0f, pitch);
         return;
     }
+
     if (self.draggingLeft && is_holding_object() && hypot(pt.x - self.startPt.x, pt.y - self.startPt.y) >= 10.0) {
-        /* Finish the pickup click and promote this finger to Buy-mode anchor dragging. */
+        /* Finish native hold and promote cleanly into unified OBJECT_DRAG (no LMB held). */
         void_input_mouse_button(0, 0);
         self.draggingLeft = NO;
         unfreeze_held_object();
-        self.buyAnchorTouch = t;
-        self.buyAnchorStartNs = void_monotonic_ns();
-        self.buyRotateLocked = NO;
-        self.buyCancelled = NO;
+        self->_tsm.phase = S2_TSM_OBJECT_DRAG;
+        int gx = 0, gy = 0; [self mapPoint:pt toX:&gx y:&gy];
+        self->_tsm.primary_x = gx;
+        self->_tsm.primary_y = gy;
         [self moveCursorFrom:prevPt to:pt];
         return;
     }
+
     if (self.pan1Engaged) {
         CGPoint curNorm = [self normPoint:pt];
         float dx = (float)(curNorm.x - self.pan1LastNorm.x);
@@ -729,54 +1032,23 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         }
         return;
     }
-    CGFloat moved1 = hypot(pt.x - self.startPt.x, pt.y - self.startPt.y);
-    BOOL inCatalog = self.catalogRegionTouch &&
+
+    int gx = 0, gy = 0; [self mapPoint:pt toX:&gx y:&gy];
+    BOOL inCatalog = (self->_tsm.started_in_panel != 0) &&
         !(self.pan1PickDone && (((self.pan1PickResult & 3) == 2) || ((self.pan1PickResult & 8192) != 0)));
     if (inCatalog && !self.draggingLeft && !is_holding_object()) {
-        if (moved1 >= 10.0) {
-            if (is_inventory_tool()) {
-                /* Direct Drag from Inventory Panel to Floor: click to pick up the inventory item at startPt,
-                 * then promote this finger to buyAnchorTouch to smoothly preview and place it on release. */
-                uint32_t pseq = ++self.inventoryPickupSeq;
-                uint32_t tseq = self.touchSeq;
-                CGPoint originPt = self.startPt;
-                self.inventoryDragPickup = YES;
-                self.inventoryPickupReady = NO;
-                self.buyAnchorTouch = t;
-                self.buyAnchorStartNs = void_monotonic_ns();
-                self.buyRotateLocked = NO;
-                self.buyCancelled = NO;
-                [self warpCursorTo:originPt];
-                void_input_mouse_button(0, 1);
-                __weak typeof(self) weakSelf = self;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    Sims2MetalView *s = weakSelf;
-                    if (!s || s.inventoryPickupSeq != pseq) {
-                        void_input_mouse_button(0, 0);
-                        return;
-                    }
-                    [s warpCursorTo:originPt];
-                    void_input_mouse_button(0, 0);
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                        Sims2MetalView *s2 = weakSelf;
-                        if (!s2 || s2.inventoryPickupSeq != pseq) return;
-                        s2.inventoryPickupReady = YES;
-                        if (s2.buyAnchorTouch && s2.touchSeq == tseq) {
-                            [s2 moveCursorFrom:originPt to:s2.lastTouchPt];
-                        }
-                    });
-                });
-                ilog("[inventory] drag-from-inventory pickup started");
-                return;
-            }
-            /* Direct Drag from Buy/Build Catalog to Floor: LeftDown at initial catalog item, then smooth MouseMove. */
-            [self warpCursorTo:self.startPt];
-            void_input_mouse_button(0, 1);
-            self.draggingLeft = YES;
-            [self moveCursorFrom:self.startPt to:pt];
+        s2_touch_action_list_t acts;
+        s2_tsm_touch_moved(&self->_tsm, (uintptr_t)(__bridge void *)t, gx, gy,
+                           [self gameDragThresholdPx:10.0], 0, &acts);
+        if (self->_tsm.phase == S2_TSM_OBJECT_DRAG) {
+            /* Unified drag from Buy Mode catalog OR Inventory panel: clean pickup click + pure MouseMove! */
+            [self executeTouchActions:&acts isPickupPromotion:YES];
+            ilog("[drag] unified catalog/inventory drag promoted");
         }
         return;
     }
+
+    CGFloat moved1 = hypot(pt.x - self.startPt.x, pt.y - self.startPt.y);
     if (moved1 >= 14.0 && !is_holding_object() && !inCatalog && is_pan1_allowed_state() && self.pan1PickDone) {
         BOOL pickAllowsWorldPan =
             ((self.pan1PickResult & 3) == 2) ||
@@ -789,13 +1061,18 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             }
             self.pan1Engaged = YES;
             self.pan1LastNorm = [self normPoint:pt];
+            self->_tsm.phase = S2_TSM_CAMERA;
             s2_touch_camera_contact(1);
             ilog("[pan1] 1-finger camera pan engaged (pick=%d)", self.pan1PickResult);
             return;
         }
     }
+
+    self->_tsm.primary_x = gx;
+    self->_tsm.primary_y = gy;
     [self moveCursorFrom:prevPt to:pt];
 }
+
 - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     atomic_store(&g_preview_touch_state, void_monotonic_ns() & ~UINT64_C(1));
     self.touchSeq++;
@@ -806,67 +1083,48 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.pointerButtonDown = NO;
         return;
     }
-    if (self.buyAnchorTouch) {
-        if (![ts containsObject:self.buyAnchorTouch]) {
-            /* 2nd/3rd finger lifted while primary anchor is still down */
+
+    if (self->_tsm.phase == S2_TSM_OBJECT_DRAG && self.primaryTouch) {
+        /* Process non-primary lifts first (ignored for placement so 2nd-finger lift never drops object). */
+        for (UITouch *nt in ts) {
+            if (nt == self.primaryTouch) continue;
+            s2_touch_action_list_t ign;
+            s2_tsm_touch_ended(&self->_tsm, (uintptr_t)(__bridge void *)nt, 0, 0, [self panelTopGameY], &ign);
+        }
+        if (![ts containsObject:self.primaryTouch]) {
             return;
         }
-        CGPoint pt = [self.buyAnchorTouch locationInView:self];
-        BOOL wasRot = self.buyRotateLocked;
-        BOOL wasCancel = self.buyCancelled;
-        BOOL wasInvDrag = self.inventoryDragPickup;
-        BOOL invReady = self.inventoryPickupReady;
-        CGFloat moved = hypot(pt.x - self.startPt.x, pt.y - self.startPt.y);
-        self.buyAnchorTouch = nil;
-        self.buyRotateLocked = NO;
-        self.buyCancelled = NO;
-        self.catalogRegionTouch = NO;
-        self.inventoryDragPickup = NO;
-        self.inventoryPickupReady = YES;
-        if (wasCancel) return;
-        unfreeze_held_object();
-        if (wasRot) {
-            [self warpCursorTo:pt];
-            void_input_mouse_button(0, 0);
-            ilog("[buy] anchor lifted -> placed after rotation");
-        } else if (wasInvDrag) {
-            /* Dragged out of Inventory panel: only send placement click if finger reached the 3D lot above the panel. */
-            if (pt.y < self.bounds.size.height * 0.62) {
-                int64_t waitMs = invReady ? 16 : 55;
-                __weak typeof(self) weakSelf = self;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, waitMs * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-                    Sims2MetalView *s = weakSelf;
-                    if (!s) return;
-                    [s warpCursorTo:pt];
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(16 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                        void_input_mouse_button(0, 1);
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                            void_input_mouse_button(0, 0);
-                        });
-                    });
-                });
-            }
-        } else if (moved < 10.0) {
-            /* Clean immediate Left Click at exact tap coordinates (works for color swatches,
-             * switching catalog items, or tapping the 3D floor/surface to place a Buy or Inventory object). */
-            [self warpCursorTo:self.startPt];
-            void_input_mouse_button(0, 1);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                void_input_mouse_button(0, 0);
-            });
-        } else {
-            /* Dragged held Buy or Inventory object across 3D floor/surfaces: update final cursor position and confirm placement. */
-            [self moveCursorFrom:self.lastTouchPt to:pt];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(16 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                void_input_mouse_button(0, 1);
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    void_input_mouse_button(0, 0);
+
+        CGPoint pt = [self.primaryTouch locationInView:self];
+        int gx = 0, gy = 0; [self mapPoint:pt toX:&gx y:&gy];
+        BOOL inFlight = self.pickupInFlight;
+        int panelTop = [self panelTopGameY];
+        s2_touch_action_list_t acts;
+        s2_tsm_touch_ended(&self->_tsm, (uintptr_t)(__bridge void *)self.primaryTouch, gx, gy, panelTop, &acts);
+        self.primaryTouch = nil;
+        self.pickupInFlight = NO;
+
+        if (acts.count > 0 && acts.items[0].kind == S2_TEV_LEFT_CLICK) {
+            int px = acts.items[0].x;
+            int py = acts.items[0].y;
+            int64_t waitMs = inFlight ? 55 : 16;
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, waitMs * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                Sims2MetalView *s = weakSelf;
+                if (!s) return;
+                if (is_holding_object()) unfreeze_held_object();
+                [s warpGameX:px y:py];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(16 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    [s sendCleanLeftClickAtGameX:px y:py holdMs:40];
                 });
             });
+            ilog("[drag] 1st finger released -> placed at %d,%d", px, py);
         }
         return;
     }
+
     if (self.cameraOrbitMode) { s2_touch_camera_contact(0); return; }
+
     if (self.multiTouchActive) {
         NSUInteger remaining = e.allTouches.count > ts.count ? (e.allTouches.count - ts.count) : 0;
         if (remaining < 2) {
@@ -884,58 +1142,45 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             }
             [self endAllCameraGestures];
             self.multiTouchActive = NO;
+            self.primaryTouch = nil;
+            s2_tsm_reset(&self->_tsm, NULL);
             ilog("[multi] all fingers lifted");
         }
         return;
     }
+
     if (self.pan1Engaged) {
         [self endAllCameraGestures];
+        self.primaryTouch = nil;
+        s2_tsm_reset(&self->_tsm, NULL);
         ilog("[pan1] 1-finger camera pan ended");
         return;
     }
-    self.catalogRegionTouch = NO;
+
     self.pan1PickDone = NO;
     self.pan1PickResult = 0;
-    UITouch *t = [ts anyObject];
+    UITouch *t = self.primaryTouch ? self.primaryTouch : [ts anyObject];
     CGPoint pt = t ? [t locationInView:self] : self.startPt;
-    CGFloat moved = hypot(pt.x - self.startPt.x, pt.y - self.startPt.y);
+    self.primaryTouch = nil;
+
     if (self.draggingLeft) {
         [self moveCursorFrom:self.lastTouchPt to:pt];
         void_input_mouse_button(0, 0);
         self.draggingLeft = NO;
+        s2_tsm_reset(&self->_tsm, NULL);
+    } else if (t) {
+        int gx = 0, gy = 0; [self mapPoint:pt toX:&gx y:&gy];
+        s2_touch_action_list_t acts;
+        s2_tsm_touch_ended(&self->_tsm, (uintptr_t)(__bridge void *)t, gx, gy, [self panelTopGameY], &acts);
+        [self executeTouchActions:&acts isPickupPromotion:NO];
     } else {
-        /* Direct Tap: immediately send a clean Left Click at the exact tap coordinates. */
-        CGPoint clickPt = (moved < 10.0) ? self.startPt : pt;
-        [self warpCursorTo:clickPt];
-        void_input_mouse_button(0, 1);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            void_input_mouse_button(0, 0);
-        });
+        s2_tsm_reset(&self->_tsm, NULL);
     }
 }
+
 - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     (void)ts; (void)e;
     atomic_store(&g_preview_touch_state, void_monotonic_ns() & ~UINT64_C(1));
-    self.touchSeq++;
-    self.inventoryPickupSeq++;
-    self.inventoryDragPickup = NO;
-    self.inventoryPickupReady = YES;
-    if (self.pointerButtonDown) {
-        void_input_mouse_button(self.pointerButtonIndex, 0);
-        self.pointerButtonDown = NO;
-    }
-    if (self.buyAnchorTouch) {
-        if (self.buyRotateLocked) void_input_mouse_button(0, 0);
-        self.buyAnchorTouch = nil;
-        self.buyRotateLocked = NO;
-        self.buyCancelled = NO;
-    }
-    if (self.draggingLeft) {
-        void_input_mouse_button(0, 0);
-        self.draggingLeft = NO;
-    }
-    if (self.cameraOrbitMode) s2_touch_camera_contact(0);
-    [self endAllCameraGestures];
-    self.multiTouchActive = NO;
+    [self resetTouchState];
 }
 @end

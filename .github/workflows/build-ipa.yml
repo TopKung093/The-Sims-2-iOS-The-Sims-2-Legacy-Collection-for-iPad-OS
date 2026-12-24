@@ -119,6 +119,18 @@ jobs:
           )
           xcrun --sdk iphoneos clang -fsyntax-only -fobjc-arc "${COMMON_FLAGS[@]}" ios/ios_platform.m
           xcrun --sdk iphoneos clang -fsyntax-only "${COMMON_FLAGS[@]}" ios/ios_audio.c
+          xcrun --sdk iphoneos clang -fsyntax-only "${COMMON_FLAGS[@]}" ios/ios_release_core.c
+
+      - name: Run automated release unit tests
+        run: |
+          cc -std=c11 -D_DARWIN_C_SOURCE -Wall -Wextra -Werror -O2 ios/ios_release_core.c ios/Tests/test_release_core.c -lm -o /tmp/test_release_core
+          /tmp/test_release_core
+          rm -f /tmp/test_release_core
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          DEV_DIR="$(xcode-select -p)"
+          PLATFORM_FWS="$DEV_DIR/Platforms/iPhoneOS.platform/Developer/Library/Frameworks"
+          xcrun --sdk iphoneos clang -fsyntax-only -fobjc-arc -target arm64-apple-ios15.0 -isysroot "$SDK_PATH" -iframework "$PLATFORM_FWS" ios/Tests/Sims2ReleaseTests.m
+          python3 -m py_compile tools/build_ios.py tools/package_ios.py
 
       - name: Download user-provided game binaries from secrets
         env:

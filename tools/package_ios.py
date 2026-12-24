@@ -130,6 +130,11 @@ def main():
         print(res.stderr[-6000:])
         sys.exit(1)
 
+    strip_tool = xcrun_path("strip", "iphoneos")
+    strip_res = subprocess.run([str(strip_tool), "-x", str(exe)], capture_output=True, text=True)
+    if strip_res.returncode != 0:
+        print(f"Warning: strip -x failed ({strip_res.returncode}): {strip_res.stderr[:200]}", flush=True)
+
     for item in [app_dir / "Frameworks/libEGL.framework", app_dir / "Frameworks/libGLESv2.framework", app_dir]:
         subprocess.run(["codesign", "--force", "--sign", "-", str(item)], check=False)
 
