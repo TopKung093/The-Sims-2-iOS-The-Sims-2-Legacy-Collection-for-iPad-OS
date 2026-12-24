@@ -128,8 +128,8 @@ jobs:
           rm -f /tmp/test_release_core
           SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
           DEV_DIR="$(xcode-select -p)"
-          PLATFORM_FWS="$DEV_DIR/Platforms/iPhoneOS.platform/Developer/Library/Frameworks"
-          xcrun --sdk iphoneos clang -fsyntax-only -fobjc-arc -target arm64-apple-ios15.0 -isysroot "$SDK_PATH" -iframework "$PLATFORM_FWS" ios/Tests/Sims2ReleaseTests.m
+          PLAT_DEV="$DEV_DIR/Platforms/iPhoneOS.platform/Developer"
+          xcrun --sdk iphoneos clang -fsyntax-only -fobjc-arc -target arm64-apple-ios15.0 -isysroot "$SDK_PATH" -iframework "$PLAT_DEV/Library/Frameworks" -iframework "$PLAT_DEV/Library/PrivateFrameworks" -I"$PLAT_DEV/usr/include" ios/Tests/Sims2ReleaseTests.m
           python3 -m py_compile tools/build_ios.py tools/package_ios.py
 
       - name: Download user-provided game binaries from secrets
