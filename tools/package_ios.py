@@ -113,9 +113,8 @@ def main():
         plistlib.dump(info, f)
 
     lto_cache = OUT / "lto_cache"
-    lto_cache.mkdir(parents=True, exist_ok=True)
     exe = app_dir / "Sims2"
-    link_cmd = [
+    base_link_cmd = [
         str(clangxx), "-target", "arm64-apple-ios15.0", "-isysroot", str(sdk_path),
         "-flto=thin", "-Wl,-cache_path_lto," + str(lto_cache),
         "-Wl,-dead_strip", "-Wl,-force_load", str(OUT / "libsims2_ios.a"),
@@ -125,9 +124,27 @@ def main():
         "-framework", "AVFoundation", "-framework", "AudioToolbox", "-framework", "CoreGraphics",
         "-Wl,-rpath,@executable_path/Frameworks", "-lz", "-lm", "-lpthread", "-o", str(exe),
     ]
-    res = subprocess.run(link_cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        print(res.stderr[-6000:])
+    link_attempts = [
+        ("default (ld-prime ThinLTO)", []),
+        ("ld_classic ThinLTO fallback", ["-Wl,-ld_classic"]),
+        ("ld-prime no_deduplicate fallback", ["-Wl,-no_deduplicate"]),
+    ]
+    last_stderr = ""
+    linked = False
+    for idx, (label, extra_flags) in enumerate(link_attempts):
+        if idx > 0 and lto_cache.exists():
+            shutil.rmtree(lto_cache, ignore_errors=True)
+        lto_cache.mkdir(parents=True, exist_ok=True)
+        cmd = base_link_cmd[:1] + extra_flags + base_link_cmd[1:]
+        print(f"Linking Sims2 ({label})...", flush=True)
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            linked = True
+            break
+        last_stderr = res.stderr
+        print(f"Link attempt '{label}' failed (rc={res.returncode}):\n{res.stderr[-2500:]}", flush=True)
+    if not linked:
+        print(last_stderr[-6000:], flush=True)
         sys.exit(1)
 
     strip_tool = xcrun_path("strip", "iphoneos")

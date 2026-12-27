@@ -1183,11 +1183,24 @@ def main():
     cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
     objects = []
 
+    def ios_included_fragments(src: Path, seen=None):
+        seen = set() if seen is None else seen
+        found = set()
+        pat = r'^\s*#\s*(?:include|import)\s*"([^"\n]+\.(?:m|mm|inc|c))"'
+        for name in re.findall(pat, src.read_text(encoding="utf-8", errors="replace"), re.M):
+            path = (src.parent / name).resolve()
+            if path in seen or not path.is_file():
+                continue
+            seen.add(path)
+            found.add(path)
+            found.update(ios_included_fragments(path, seen))
+        return sorted(found)
+
     def job(source, flags):
         rel_src = source.relative_to(stage_dir) if source.is_relative_to(stage_dir) else source.relative_to(B.ROOT)
         obj = B.OUT / "obj" / rel_src.with_suffix(".o")
         compiler = B.CLANGXX if source.suffix == ".cpp" else B.CLANG
-        fragments = [builtins] if source.name == "s2r_shaderlib.c" else B.included_fragments(B.ROOT / rel_src)
+        fragments = [builtins] if source.name == "s2r_shaderlib.c" else ios_included_fragments(B.ROOT / rel_src)
         fp = hashlib.sha256(json.dumps([
             B.sha_file(source), digest, compilers[str(compiler)], flags,
             [(str(f), B.sha_file(f)) for f in fragments]
