@@ -3124,9 +3124,17 @@ uint64_t s2_touch_slider_step(int x, int y, int delta)
     return touch_begin_command(x, y, delta, 0, 0, 0, 0);
 }
 
+#ifdef __APPLE__
+static int touch_placement_context(unsigned context);
+#endif
+
 uint64_t s2_touch_rotate_object(int x, int y, uint64_t tool, unsigned context, uint64_t size, unsigned epoch, int direction)
 {
+#ifdef __APPLE__
+    if ((direction != -1 && direction != 1) || !touch_placement_context(context) || !tool || (uint32_t)tool != 2 ||
+#else
     if ((direction != -1 && direction != 1) || (context != S2_TOUCH_BUY && context != S2_TOUCH_BUILD) || !tool || (uint32_t)tool != 2 ||
+#endif
         !touch_layout_matches(context, size, epoch)) return S2_SLIDER_REJECTED;
     return touch_begin_command(x, y, direction > 0 ? 3 : 0, tool, context, size, epoch);
 }
@@ -3346,6 +3354,18 @@ static double touch_height_read(uint32_t object)
     return height;
 }
 
+#ifdef __APPLE__
+static int touch_placement_context(unsigned context) {
+    unsigned mode = context & ~S2_TOUCH_FOCUSED_TEXT;
+    if (mode == S2_TOUCH_BUY || mode == S2_TOUCH_BUILD) return 1;
+    if (mode == S2_TOUCH_LIVE) {
+        int tool = s2_touch_tool();
+        return tool == 2 || tool == 8;
+    }
+    return 0;
+}
+#endif
+
 int s2_touch_object_preview(uint64_t token)
 {
     unsigned context=s2_touch_context();
@@ -3359,7 +3379,11 @@ int s2_touch_object_preview(uint64_t token)
         if (!context) context = s2_touch_cs_world_context();
     }
 #endif
+#ifdef __APPLE__
+    if (!touch_placement_context(context) || (uint32_t)token!=2 || token!=s2_touch_tool_token()) return 0;
+#else
     if ((context!=S2_TOUCH_BUY && context!=S2_TOUCH_BUILD) || (uint32_t)token!=2 || token!=s2_touch_tool_token()) return 0;
+#endif
     uint32_t object=atomic_load(&shown_object);
     if (!object) {
 #ifdef VOID_HAS_CASTAWAY
@@ -3375,7 +3399,11 @@ int s2_touch_object_preview(uint64_t token)
 static int touch_object_preview_frozen(uint32_t tool)
 {
     unsigned context=s2_touch_context();
+#ifdef __APPLE__
+    if (!touch_placement_context(context) || touch_object_kind(tool)!=2) return 0;
+#else
     if ((context!=S2_TOUCH_BUY && context!=S2_TOUCH_BUILD) || touch_object_kind(tool)!=2) return 0;
+#endif
     uint32_t selected=MEM32(tool+(MEM8(tool+0xFC)?0x68:0x64));
     return MEM32(selected+0x54)==3 && MEM32(selected+0x5C)!=atomic_load(&preview_object);
 }
@@ -3392,7 +3420,11 @@ void sub_A067D1BD_lifted(void);
 void sub_A067D1BD(void)
 {
     unsigned context = s2_touch_context();
+#ifdef __APPLE__
+    if (touch_placement_context(context) &&
+#else
     if ((context == S2_TOUCH_BUY || context == S2_TOUCH_BUILD) &&
+#endif
         void_vm_readable(g_ecx, 0x100) && MEM32(g_ecx) == 0xA0DE83FCu) {
         /* A stationary mouse pickup still quantizes its ray; touch rotation is explicit. */
         g_eax = 1; g_esp += 8; return;
@@ -3707,7 +3739,11 @@ static int touch_rotate_object_apply(uint64_t expected, int x, int y, unsigned e
     unsigned mode = s2_touch_context();
     uint32_t manager = s2_touch_owner_manager();
     if (!touch_layout_matches(expected_context, expected_size, expected_epoch) ||
+#ifdef __APPLE__
+        !touch_placement_context(mode) || !manager ||
+#else
         (mode != S2_TOUCH_BUY && mode != S2_TOUCH_BUILD) || !manager ||
+#endif
         manager != win_manager || !void_vm_readable(manager, 0x48) || MEM32(manager + 0x34) ||
         !expected || (uint32_t)expected != 2 || expected != s2_touch_tool_token() ||
         !tool_handler || !void_vm_readable(tool_handler, 0x24)) return 0;

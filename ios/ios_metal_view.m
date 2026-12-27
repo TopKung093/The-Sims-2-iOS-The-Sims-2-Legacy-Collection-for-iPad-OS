@@ -41,7 +41,7 @@ static BOOL is_pan1_allowed_state(void) {
          * and block panning while actively holding an object (tool == 2). */
         return (tool == 8 || tool == 1 || tool == 0);
     }
-    if (ctx == S2_TOUCH_LIVE) return YES;
+    if (ctx == S2_TOUCH_LIVE) return s2_touch_tool() != 2;
     if (ctx == S2_TOUCH_BUY || ctx == S2_TOUCH_BUILD) {
         int tool = s2_touch_tool();
         /* Allow 1-finger camera pan only with navigation/empty-hand (1) or default (0).
@@ -167,6 +167,9 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @property (nonatomic, assign) BOOL draggingLeft;
 @property (nonatomic, strong) UITouch *primaryDragTouch;
 @property (nonatomic, assign) uint64_t primaryTouchStartNs;
+@property (nonatomic, strong) UITouch *secondFingerTouch;
+@property (nonatomic, assign) uint64_t secondFingerStartNs;
+@property (nonatomic, assign) CGPoint secondFingerStartPt;
 @property (nonatomic, assign) BOOL wasInventoryBuyLikeMode;
 @property (nonatomic, assign) BOOL cameraOrbitMode;
 @property (nonatomic, assign) BOOL pointerButtonDown;
@@ -516,6 +519,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.draggingLeft = NO;
     }
     self.primaryDragTouch = nil;
+    self.secondFingerTouch = nil;
     if (self.cameraOrbitMode) s2_touch_camera_contact(0);
     [self endAllCameraGestures];
     self.multiTouchActive = NO;
@@ -524,13 +528,49 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 - (void)syncInventoryBuyLikeMode {
     BOOL nowInvBuyLike = is_inventory_buy_like_mode();
     if (self.wasInventoryBuyLikeMode && !nowInvBuyLike) {
-        [self resetTouchState];
+        if (self.buyRotateLocked || self.draggingLeft) {
+            void_input_mouse_button(0, 0);
+        }
+        self.buyAnchorTouch = nil;
+        self.buyRotateLocked = NO;
+        self.buyCancelled = NO;
+        self.draggingLeft = NO;
+        self.secondFingerTouch = nil;
+        self.catalogRegionTouch = NO;
     }
     self.wasInventoryBuyLikeMode = nowInvBuyLike;
 }
 
+- (void)handleSecondFingerLifted:(NSSet<UITouch *> *)ts allowUnfreeze:(BOOL)allowUnfreeze {
+    if (!self.secondFingerTouch || ![ts containsObject:self.secondFingerTouch]) return;
+    UITouch *second = self.secondFingerTouch;
+    uint64_t tapMs = (void_monotonic_ns() - self.secondFingerStartNs) / 1000000ull;
+    CGPoint endPt = [second locationInView:self];
+    CGFloat tapMoved = hypot(endPt.x - self.secondFingerStartPt.x, endPt.y - self.secondFingerStartPt.y);
+    BOOL didRotateCam = self.rot2Used;
+    self.secondFingerTouch = nil;
+    if (self.rot2Engaged) {
+        self.rot2Engaged = NO;
+        if (!self.pan1Engaged && !self.pan2Engaged && !self.pinch2Engaged) {
+            s2_touch_camera_contact(0);
+        }
+    }
+    self.rot2Used = NO;
+    if (!didRotateCam && tapMs < 250 && tapMoved < 15.0) {
+        if (allowUnfreeze && !self.buyCancelled) {
+            unfreeze_held_object();
+        }
+        if (!allowUnfreeze || !self.buyCancelled) {
+            [self warpCursorTo:self.lastTouchPt];
+            pulse_key(0xBE); /* '.' rotates furniture 90 deg clockwise */
+        }
+    }
+}
+
 - (void)onCameraRotate:(UIRotationGestureRecognizer *)gr {
-    if (self.buyAnchorTouch || (self.draggingLeft && self.primaryDragTouch) || self.tilt2Engaged || self.cameraOrbitMode || !is_world_camera_context()) {
+    BOOL itemHeld = (self.buyAnchorTouch != nil) || (self.draggingLeft && self.primaryDragTouch != nil);
+    BOOL holdingItemWithSecond = itemHeld && (self.secondFingerTouch != nil);
+    if ((itemHeld && !self.secondFingerTouch) || self.tilt2Engaged || self.cameraOrbitMode || !is_world_camera_context()) {
         if (self.rot2Engaged) {
             self.rot2Engaged = NO;
             if (!self.pan1Engaged && !self.pan2Engaged && !self.pinch2Engaged) {
@@ -549,12 +589,14 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             if (fabs(gr.rotation) < 0.08) return;
             self.rot2Engaged = YES;
             self.rot2Used = YES;
-            self.multiTouchActive = YES;
-            self.pan1Engaged = NO;
-            self.catalogRegionTouch = NO;
-            if (self.draggingLeft) {
-                void_input_mouse_button(0, 0);
-                self.draggingLeft = NO;
+            if (!holdingItemWithSecond) {
+                self.multiTouchActive = YES;
+                self.pan1Engaged = NO;
+                self.catalogRegionTouch = NO;
+                if (self.draggingLeft) {
+                    void_input_mouse_button(0, 0);
+                    self.draggingLeft = NO;
+                }
             }
             s2_touch_camera_contact(1);
             gr.rotation = 0.0;
@@ -655,6 +697,14 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     NSArray<UITouch *> *all = e.allTouches.allObjects;
     if (self.buyAnchorTouch && all.count >= 3) {
         self.buyCancelled = YES;
+        self.secondFingerTouch = nil;
+        if (self.rot2Engaged) {
+            self.rot2Engaged = NO;
+            if (!self.pan1Engaged && !self.pan2Engaged && !self.pinch2Engaged) {
+                s2_touch_camera_contact(0);
+            }
+        }
+        self.rot2Used = NO;
         if (self.buyRotateLocked) { void_input_mouse_button(0, 0); self.buyRotateLocked = NO; }
         pulse_key(0x1B); /* Esc to cancel placement */
         ilog("[buy] 3-finger cancel");
@@ -673,6 +723,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.rot2Engaged = NO;
         self.catalogRegionTouch = NO;
         self.suppressTap2 = YES;
+        self.secondFingerTouch = nil;
         if (self.draggingLeft) { void_input_mouse_button(0, 0); self.draggingLeft = NO; }
         return;
     }
@@ -681,9 +732,11 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         CGPoint cur = self.lastTouchPt;
         CGFloat moved = hypot(cur.x - self.startPt.x, cur.y - self.startPt.y);
         if (heldMs >= 150 || moved >= 15.0) {
-            unfreeze_held_object();
-            [self warpCursorTo:cur];
-            pulse_key(0xBE); /* '.' rotates furniture 90 deg clockwise */
+            UITouch *second = (all[0] == self.buyAnchorTouch) ? all[1] : all[0];
+            self.secondFingerTouch = second;
+            self.secondFingerStartNs = void_monotonic_ns();
+            self.secondFingerStartPt = [second locationInView:self];
+            self.rot2Used = NO;
             return;
         }
         /* Both fingers landed together: fall through to normal 2-finger camera tilt/zoom/rotate */
@@ -694,10 +747,13 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         CGPoint cur = self.lastTouchPt;
         CGFloat moved = hypot(cur.x - self.startPt.x, cur.y - self.startPt.y);
         if (heldMs >= 150 || moved >= 15.0) {
-            /* 2nd-finger tap while dragging an item in Live Mode / Inventory: rotate 90 deg clockwise
-             * just like Buy Mode without dropping the item or jumping the cursor. */
-            [self warpCursorTo:cur];
-            pulse_key(0xBE);
+            /* 2nd-finger landed while dragging an item in Live Mode / Inventory: defer rotate vs twist
+             * until 2nd finger lifts so 2-finger camera twist does not accidentally rotate the item. */
+            UITouch *second = (all[0] == self.primaryDragTouch) ? all[1] : all[0];
+            self.secondFingerTouch = second;
+            self.secondFingerStartNs = void_monotonic_ns();
+            self.secondFingerStartPt = [second locationInView:self];
+            self.rot2Used = NO;
             return;
         }
     }
@@ -706,6 +762,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.pan1Engaged = NO;
         self.catalogRegionTouch = NO;
         self.primaryDragTouch = nil;
+        self.secondFingerTouch = nil;
         self.multiTouchActive = YES;
         self.pan2Engaged = NO;
         self.pinch2Engaged = NO;
@@ -736,6 +793,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     self.multiTouchActive = NO;
     self.draggingLeft = NO;
     self.primaryDragTouch = t;
+    self.secondFingerTouch = nil;
     self.primaryTouchStartNs = void_monotonic_ns();
     self.pan1Engaged = NO;
     self.pan1PickDone = NO;
@@ -778,14 +836,20 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             });
         });
     }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        if (self.touchSeq == seq && !self.multiTouchActive && !self.draggingLeft && !self.pan1Engaged &&
-            !self.rot2Engaged && !self.tilt2Engaged) {
-            [self warpCursorTo:self.startPt];
-            void_input_mouse_button(0, 1);
-            self.draggingLeft = YES;
-        }
-    });
+    int curTool = s2_touch_tool();
+    BOOL allowAutoDrag = !placementMode || (curTool == 3 || curTool == 4 || curTool == 5 || curTool == 7);
+    if (allowAutoDrag) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            int laterTool = s2_touch_tool();
+            BOOL laterAllow = !is_object_placement_mode() || (laterTool == 3 || laterTool == 4 || laterTool == 5 || laterTool == 7);
+            if (self.touchSeq == seq && laterAllow && !self.multiTouchActive && !self.draggingLeft && !self.pan1Engaged &&
+                !self.rot2Engaged && !self.tilt2Engaged) {
+                [self warpCursorTo:self.startPt];
+                void_input_mouse_button(0, 1);
+                self.draggingLeft = YES;
+            }
+        });
+    }
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
@@ -798,6 +862,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     NSArray<UITouch *> *all = e.allTouches.allObjects;
     if (self.buyAnchorTouch) {
         if (![ts containsObject:self.buyAnchorTouch]) return;
+        if (self.rot2Engaged) return;
         if (!self.buyCancelled) {
             unfreeze_held_object();
             CGPoint cur = [self.buyAnchorTouch locationInView:self];
@@ -812,8 +877,9 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         return;
     }
     if (self.draggingLeft && self.primaryDragTouch && all.count == 2 && !self.multiTouchActive) {
-        /* 2nd finger tapped to rotate during an active Live Mode / Inventory drag:
-         * keep cursor movement strictly locked to primaryDragTouch. */
+        /* 2nd finger landed during an active Live Mode / Inventory drag:
+         * pause item movement while twisting the camera, and keep cursor locked to primaryDragTouch. */
+        if (self.rot2Engaged) return;
         if ([ts containsObject:self.primaryDragTouch]) {
             CGPoint cur = [self.primaryDragTouch locationInView:self];
             [self moveCursorFrom:self.lastTouchPt to:cur];
@@ -910,7 +976,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         if (radians != 0.0f || pitch != 0.0f) s2_touch_camera(0.0f, 0.0f, radians, 0.0f, pitch);
         return;
     }
-    if (self.draggingLeft && is_holding_object() && hypot(pt.x - self.startPt.x, pt.y - self.startPt.y) >= 10.0) {
+    if (self.draggingLeft && (is_holding_object() || is_inventory_buy_like_mode()) && hypot(pt.x - self.startPt.x, pt.y - self.startPt.y) >= 10.0) {
         /* Finish the pickup click and promote this finger to Buy-mode anchor dragging. */
         void_input_mouse_button(0, 0);
         self.draggingLeft = NO;
@@ -934,23 +1000,34 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         return;
     }
     CGFloat moved1 = hypot(pt.x - self.startPt.x, pt.y - self.startPt.y);
-    BOOL inCatalog = self.catalogRegionTouch &&
-        !(self.pan1PickDone && (((self.pan1PickResult & 3) == 2) || ((self.pan1PickResult & 8192) != 0)));
+    BOOL pickIsUI = self.pan1PickDone && (((self.pan1PickResult & 64) != 0) || ((self.pan1PickResult & 3) == 1));
+    BOOL pickIsWorld = self.pan1PickDone && (((self.pan1PickResult & 3) == 2) || ((self.pan1PickResult & 8192) != 0));
+    BOOL inBottomUIBand = (self.startPt.y >= self.bounds.size.height * 0.78);
+    BOOL inCatalog = self.catalogRegionTouch && !pickIsWorld;
     if (inCatalog && !self.draggingLeft && !is_holding_object()) {
         if (moved1 >= 10.0) {
-            /* Direct Drag from Catalog or Inventory to Floor: LeftDown at initial item, then smooth MouseMove. */
+            /* Drag out of Catalog/Inventory: send a pickup click (LeftDown -> 25ms -> LeftUp)
+             * and promote to buyAnchorTouch instead of holding draggingLeft. */
             [self warpCursorTo:self.startPt];
             void_input_mouse_button(0, 1);
-            self.draggingLeft = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                void_input_mouse_button(0, 0);
+            });
+            self.draggingLeft = NO;
+            self.buyAnchorTouch = t;
+            self.buyAnchorStartNs = void_monotonic_ns();
+            self.buyRotateLocked = NO;
+            self.buyCancelled = NO;
+            self.catalogRegionTouch = NO;
             [self moveCursorFrom:self.startPt to:pt];
         }
         return;
     }
-    if (moved1 >= 14.0 && !is_holding_object() && !inCatalog && is_pan1_allowed_state() && self.pan1PickDone) {
+    if (moved1 >= 14.0 && !is_holding_object() && !inCatalog && is_pan1_allowed_state()) {
         BOOL pickAllowsWorldPan =
-            ((self.pan1PickResult & 3) == 2) ||
-            ((self.pan1PickResult & 8192) != 0) ||
-            (self.pan1PickResult == 0 && self.startPt.y < self.bounds.size.height * 0.72);
+            pickIsWorld ||
+            (self.pan1PickDone && !pickIsUI) ||
+            (!self.pan1PickDone && !inBottomUIBand);
         if (pickAllowsWorldPan) {
             if (self.draggingLeft) {
                 void_input_mouse_button(0, 0);
@@ -959,7 +1036,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             self.pan1Engaged = YES;
             self.pan1LastNorm = [self normPoint:pt];
             s2_touch_camera_contact(1);
-            ilog("[pan1] 1-finger camera pan engaged (pick=%d)", self.pan1PickResult);
+            ilog("[pan1] 1-finger camera pan engaged (pick=%d done=%d)", self.pan1PickResult, self.pan1PickDone);
             return;
         }
     }
@@ -979,6 +1056,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     if (self.buyAnchorTouch) {
         if (![ts containsObject:self.buyAnchorTouch]) {
             /* 2nd/3rd finger lifted while primary anchor is still down */
+            [self handleSecondFingerLifted:ts allowUnfreeze:YES];
             return;
         }
         CGPoint pt = self.lastTouchPt;
@@ -987,6 +1065,14 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         CGFloat moved = hypot(pt.x - self.startPt.x, pt.y - self.startPt.y);
         self.buyAnchorTouch = nil;
         self.primaryDragTouch = nil;
+        self.secondFingerTouch = nil;
+        if (self.rot2Engaged) {
+            self.rot2Engaged = NO;
+            if (!self.pan1Engaged && !self.pan2Engaged && !self.pinch2Engaged) {
+                s2_touch_camera_contact(0);
+            }
+        }
+        self.rot2Used = NO;
         self.buyRotateLocked = NO;
         self.buyCancelled = NO;
         self.catalogRegionTouch = NO;
@@ -1015,7 +1101,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         return;
     }
     if (self.draggingLeft && self.primaryDragTouch && ![ts containsObject:self.primaryDragTouch]) {
-        /* 2nd rotation finger lifted while primary finger is still dragging an item: keep dragging. */
+        /* 2nd finger lifted while primary finger is still dragging an item: rotate if quick tap, keep dragging. */
+        [self handleSecondFingerLifted:ts allowUnfreeze:NO];
         return;
     }
     if (self.cameraOrbitMode) { s2_touch_camera_contact(0); return; }
@@ -1037,6 +1124,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             [self endAllCameraGestures];
             self.multiTouchActive = NO;
             self.primaryDragTouch = nil;
+            self.secondFingerTouch = nil;
             ilog("[multi] all fingers lifted");
         }
         return;
@@ -1044,12 +1132,21 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     if (self.pan1Engaged) {
         [self endAllCameraGestures];
         self.primaryDragTouch = nil;
+        self.secondFingerTouch = nil;
         ilog("[pan1] 1-finger camera pan ended");
         return;
     }
     self.catalogRegionTouch = NO;
     self.pan1PickDone = NO;
     self.pan1PickResult = 0;
+    self.secondFingerTouch = nil;
+    if (self.rot2Engaged) {
+        self.rot2Engaged = NO;
+        if (!self.pan1Engaged && !self.pan2Engaged && !self.pinch2Engaged) {
+            s2_touch_camera_contact(0);
+        }
+    }
+    self.rot2Used = NO;
     UITouch *t = self.primaryDragTouch ? self.primaryDragTouch : [ts anyObject];
     self.primaryDragTouch = nil;
     CGPoint pt = t ? [t locationInView:self] : self.startPt;
