@@ -600,7 +600,7 @@ static void start_game_once(void) {
             [self applyToolbarCollapsedStateAnimated:YES];
         }
         if (!void_android_game_started()) return;
-        if ([self.view isKindOfClass:[Sims2MetalView class]]) [(Sims2MetalView *)self.view syncInventoryPausedMode];
+        if ([self.view isKindOfClass:[Sims2MetalView class]]) [(Sims2MetalView *)self.view syncInventoryBuyLikeMode];
         int maxHz = [self displayMaxHz];
         s2_perf_resolved_t res = s2_ios_resolve_perf_mode(
             self.currentPerfMode, self.currentTargetFps, maxHz,

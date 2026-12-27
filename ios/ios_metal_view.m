@@ -3,33 +3,28 @@ static BOOL is_buy_or_build_mode(void) {
     return ctx == S2_TOUCH_BUY || ctx == S2_TOUCH_BUILD;
 }
 
-static BOOL is_live_mode(void) {
-    unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
-    return ctx == S2_TOUCH_LIVE;
-}
-
 static BOOL is_lot_mode(void) {
     unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
     return ctx == S2_TOUCH_LIVE || ctx == S2_TOUCH_BUY || ctx == S2_TOUCH_BUILD;
 }
 
-/* Live Mode with the Sim Inventory open: the game switches to the inventory-object (8) or
- * held-object (2) tool and the simulation is paused (time index 0). Only then do we route
- * touches through the Buy Mode controls. */
-static BOOL is_inventory_paused_mode(void) {
-    if (!is_live_mode()) return NO;
-    int tool = s2_touch_tool();
-    if (tool != 8 && tool != 2) return NO;
-    return s2_touch_time_index() == 0;
+static BOOL is_live_mode(void) {
+    unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
+    return ctx == S2_TOUCH_LIVE;
 }
 
-/* Single condition shared by every Buy Mode object pickup / drag / rotate / camera path. */
-static BOOL is_buy_path_mode(void) {
-    return is_buy_or_build_mode() || is_inventory_paused_mode();
+static BOOL is_inventory_buy_like_mode(void) {
+    if (!is_live_mode()) return NO;
+    int tool = s2_touch_tool();
+    return (tool == 8 || tool == 2);
+}
+
+static BOOL is_object_placement_mode(void) {
+    return is_buy_or_build_mode() || is_inventory_buy_like_mode();
 }
 
 static BOOL is_holding_object(void) {
-    return is_buy_path_mode() && s2_touch_tool() == 2;
+    return is_object_placement_mode() && s2_touch_tool() == 2;
 }
 
 static BOOL is_world_camera_context(void) {
@@ -39,7 +34,14 @@ static BOOL is_world_camera_context(void) {
 
 static BOOL is_pan1_allowed_state(void) {
     unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
-    if (ctx == S2_TOUCH_TOWN || ctx == S2_TOUCH_LIVE) return YES;
+    if (ctx == S2_TOUCH_TOWN) return YES;
+    if (is_inventory_buy_like_mode()) {
+        int tool = s2_touch_tool();
+        /* Allow 1-finger camera pan via s2_touch_camera when empty-handed in Sim Inventory (8),
+         * and block panning while actively holding an object (tool == 2). */
+        return (tool == 8 || tool == 1 || tool == 0);
+    }
+    if (ctx == S2_TOUCH_LIVE) return YES;
     if (ctx == S2_TOUCH_BUY || ctx == S2_TOUCH_BUILD) {
         int tool = s2_touch_tool();
         /* Allow 1-finger camera pan only with navigation/empty-hand (1) or default (0).
@@ -135,15 +137,6 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
 }
 
-typedef NS_ENUM(NSInteger, LiveTouchState) {
-    LiveTouchStateIdle = 0,
-    LiveTouchStatePending,
-    LiveTouchStateDraggingObject,
-    LiveTouchStatePanningCamera,
-    LiveTouchStateMultiTouchGesture,
-    LiveTouchStateWaitAllTouchesUp,
-};
-
 @interface Sims2MetalView : UIView <UIKeyInput, UIGestureRecognizerDelegate>
 @property (nonatomic, assign) int renderScalePct;
 @property (nonatomic, assign) BOOL cheatReturnPressed;
@@ -153,16 +146,6 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
 @property (nonatomic, strong) UIView *cheatAccessoryBar;
 @property (nonatomic, strong) UILabel *cheatPreviewLabel;
 @property (nonatomic, strong) NSMutableString *cheatBuffer;
-
-@property (nonatomic, assign) LiveTouchState liveState;
-@property (nonatomic, strong) UITouch *livePrimaryTouch;
-@property (nonatomic, assign) CGPoint liveStartPt;
-@property (nonatomic, assign) CGPoint liveLastPt;
-@property (nonatomic, assign) BOOL liveStartedInBottomPanel;
-@property (nonatomic, assign) BOOL liveInventoryItemAttached;
-@property (nonatomic, assign) BOOL liveLeftDown;
-@property (nonatomic, assign) BOOL liveRightDown;
-@property (nonatomic, assign) BOOL inventoryPausedActive;
 
 @property (nonatomic, assign) BOOL multiTouchActive;
 @property (nonatomic, assign) BOOL pan1Engaged;
@@ -184,6 +167,7 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
 @property (nonatomic, assign) BOOL draggingLeft;
 @property (nonatomic, strong) UITouch *primaryDragTouch;
 @property (nonatomic, assign) uint64_t primaryTouchStartNs;
+@property (nonatomic, assign) BOOL wasInventoryBuyLikeMode;
 @property (nonatomic, assign) BOOL cameraOrbitMode;
 @property (nonatomic, assign) BOOL pointerButtonDown;
 @property (nonatomic, assign) int pointerButtonIndex;
@@ -202,7 +186,7 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
 @property (nonatomic, assign) CGFloat lastPinchDist;
 - (void)applyRenderScalePct:(int)pct;
 - (void)resetTouchState;
-- (void)syncInventoryPausedMode;
+- (void)syncInventoryBuyLikeMode;
 - (void)clearCheatPreview;
 @end
 
@@ -515,143 +499,8 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
     self.suppressTap2 = NO;
 }
 
-- (BOOL)isPointInBottomHUD:(CGPoint)pt {
-    return self.bounds.size.height > 0.0 && pt.y >= self.bounds.size.height * 0.62;
-}
-
-- (BOOL)isLiveInventoryItemOnCursor {
-    int tool = s2_touch_tool();
-    return self.liveInventoryItemAttached || tool == 2 || tool == 8;
-}
-
-- (void)releaseLiveButtons {
-    if (self.liveLeftDown) {
-        void_input_mouse_button(0, 0); /* LeftUp */
-        self.liveLeftDown = NO;
-    }
-    if (self.liveRightDown) {
-        void_input_mouse_button(1, 0); /* RightUp */
-        self.liveRightDown = NO;
-    }
-}
-
-- (void)resetLiveTouchState {
-    [self releaseLiveButtons];
-    self.liveState = LiveTouchStateIdle;
-    self.livePrimaryTouch = nil;
-    self.liveStartedInBottomPanel = NO;
-    self.liveInventoryItemAttached = NO;
-}
-
-- (void)beginLiveMultiTouchWithTouches:(NSArray<UITouch *> *)all {
-    [self releaseLiveButtons];
-    self.liveState = LiveTouchStateMultiTouchGesture;
-    self.livePrimaryTouch = nil;
-    self.liveStartedInBottomPanel = NO;
-    self.pan1Engaged = NO;
-    self.catalogRegionTouch = NO;
-    self.multiTouchActive = YES;
-    self.pan2Engaged = NO;
-    self.pinch2Engaged = NO;
-    self.rot2Engaged = NO;
-    self.rot2Used = NO;
-    [self endTilt2IfNeeded];
-    self.tilt2Used = NO;
-    self.suppressTap2 = YES;
-    self.twoFingerStartNs = void_monotonic_ns();
-    CGPoint p0 = [all[0] locationInView:self], p1 = [all[1] locationInView:self];
-    self.pan2StartCenter = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
-    self.pan2LastNorm = [self normPoint:self.pan2StartCenter];
-    self.tilt2LastY = self.pan2StartCenter.y;
-    self.tilt2AccumY = 0.0;
-    self.initialPinchDist = hypot(p1.x - p0.x, p1.y - p0.y);
-    self.lastPinchDist = self.initialPinchDist;
-    ilog("[live] entered MultiTouchGesture");
-}
-
-- (void)handleTwoFingerMovedWithTouches:(NSArray<UITouch *> *)all {
-    CGPoint p0 = [all[0] locationInView:self], p1 = [all[1] locationInView:self];
-    CGFloat dist = hypot(p1.x - p0.x, p1.y - p0.y);
-    CGPoint c = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
-    CGFloat distDelta = dist - self.initialPinchDist;
-    CGFloat vx = c.x - self.pan2StartCenter.x;
-    CGFloat vy = c.y - self.pan2StartCenter.y;
-    CGFloat moveDelta = hypot(vx, vy);
-
-    if (!self.pan2Engaged && !self.pinch2Engaged && !self.tilt2Engaged) {
-        if (fabs(distDelta) > 26.0 && fabs(distDelta) > moveDelta * 1.2) {
-            self.pinch2Engaged = YES;
-            self.lastPinchDist = dist;
-            s2_touch_camera_contact(1);
-            ilog("[pinch2] zoom engaged");
-        } else if (!self.rot2Engaged && is_world_camera_context() &&
-                   fabs(vy) > 16.0 && fabs(vy) > fabs(vx) * 1.15 && fabs(distDelta) < 26.0) {
-            /* Emulate Middle-Mouse-Button vertical drag from screen center for smooth pitch/tilt. */
-            int sw = 0, sh = 0; void_input_screen_size(&sw, &sh);
-            if (sw <= 0) sw = g_native_w; if (sh <= 0) sh = g_native_h;
-            void_input_set_cursor(sw / 2, sh / 2);
-            void_input_mouse_warp(sw / 2, sh / 2);
-            void_input_mouse_button(2, 1); /* MiddleDown */
-            self.tilt2Engaged = YES;
-            self.tilt2Used = YES;
-            self.tilt2LastY = c.y;
-            self.tilt2AccumY = 0.0;
-            ilog("[tilt2] 2-finger middle-mouse vertical tilt engaged");
-        } else if (!self.rot2Engaged && fabs(vx) > 22.0 && fabs(vx) > fabs(vy) * 1.3) {
-            self.pan2Engaged = YES;
-            self.pan2LastNorm = [self normPoint:c];
-            s2_touch_camera_contact(1);
-            ilog("[pan2] native 1:1 pan engaged");
-        }
-        return;
-    }
-    if (self.tilt2Engaged) {
-        CGFloat dyPt = c.y - self.tilt2LastY;
-        self.tilt2LastY = c.y;
-        int sw = 0, sh = 0; void_input_screen_size(&sw, &sh);
-        if (sh <= 0) sh = g_native_h;
-        CGFloat scaleY = self.bounds.size.height > 0 ? ((CGFloat)sh / self.bounds.size.height) : 1.0;
-        self.tilt2AccumY += dyPt * scaleY * 0.85;
-        int stepY = (int)trunc(self.tilt2AccumY);
-        if (stepY != 0) {
-            self.tilt2AccumY -= (CGFloat)stepY;
-            void_input_mouse_move(0, stepY); /* Pure vertical MMB drag */
-        }
-        return;
-    }
-    if (self.pinch2Engaged) {
-        CGFloat d = dist - self.lastPinchDist;
-        if (fabs(d) >= 4.0) {
-            void_input_mouse_wheel((int)(d * 3.0));
-            self.lastPinchDist = dist;
-        }
-        return;
-    }
-    if (self.pan2Engaged) {
-        CGPoint curNorm = [self normPoint:c];
-        float dx = (float)(curNorm.x - self.pan2LastNorm.x);
-        float dy = (float)(curNorm.y - self.pan2LastNorm.y);
-        if (fabsf(dx) > 0.0015f || fabsf(dy) > 0.0015f) {
-            if (s2_touch_camera(dx, dy, 0.0f, 0.0f, 0.0f)) {
-                self.pan2LastNorm = curNorm;
-            }
-        }
-    }
-}
-
-/* Leaving the paused Sim Inventory (closed or unpaused): release any held mouse button and
- * drop primaryTouch so Live Mode controls start untouched. */
-- (void)syncInventoryPausedMode {
-    BOOL active = is_inventory_paused_mode();
-    if (self.inventoryPausedActive && !active) {
-        [self resetTouchState];
-    }
-    self.inventoryPausedActive = active;
-}
-
 - (void)resetTouchState {
     self.touchSeq++;
-    [self resetLiveTouchState];
     if (self.pointerButtonDown) {
         void_input_mouse_button(self.pointerButtonIndex, 0);
         self.pointerButtonDown = NO;
@@ -672,12 +521,16 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
     self.multiTouchActive = NO;
 }
 
+- (void)syncInventoryBuyLikeMode {
+    BOOL nowInvBuyLike = is_inventory_buy_like_mode();
+    if (self.wasInventoryBuyLikeMode && !nowInvBuyLike) {
+        [self resetTouchState];
+    }
+    self.wasInventoryBuyLikeMode = nowInvBuyLike;
+}
+
 - (void)onCameraRotate:(UIRotationGestureRecognizer *)gr {
-    if (self.buyAnchorTouch ||
-        self.liveState == LiveTouchStateDraggingObject ||
-        self.liveState == LiveTouchStateWaitAllTouchesUp ||
-        (self.draggingLeft && self.primaryDragTouch) ||
-        self.tilt2Engaged || self.cameraOrbitMode || !is_world_camera_context()) {
+    if (self.buyAnchorTouch || (self.draggingLeft && self.primaryDragTouch) || self.tilt2Engaged || self.cameraOrbitMode || !is_world_camera_context()) {
         if (self.rot2Engaged) {
             self.rot2Engaged = NO;
             if (!self.pan1Engaged && !self.pan2Engaged && !self.pinch2Engaged) {
@@ -694,11 +547,6 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
     if (gr.state == UIGestureRecognizerStateChanged) {
         if (!self.rot2Engaged) {
             if (fabs(gr.rotation) < 0.08) return;
-            if (self.liveState == LiveTouchStatePending || self.liveState == LiveTouchStatePanningCamera) {
-                [self releaseLiveButtons];
-                self.liveState = LiveTouchStateMultiTouchGesture;
-                self.livePrimaryTouch = nil;
-            }
             self.rot2Engaged = YES;
             self.rot2Used = YES;
             self.multiTouchActive = YES;
@@ -787,9 +635,9 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
-    [self syncInventoryPausedMode];
     atomic_store(&g_preview_touch_state, (void_monotonic_ns() & ~UINT64_C(1)) | 1u);
     if (self.onCanvasTouchBegan) self.onCanvasTouchBegan();
+    [self syncInventoryBuyLikeMode];
     self.touchSeq++;
     if (@available(iOS 13.4, *)) {
         UITouch *ptTouch = [ts anyObject];
@@ -805,62 +653,6 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
         }
     }
     NSArray<UITouch *> *all = e.allTouches.allObjects;
-    if (self.liveState != LiveTouchStateIdle || (!self.cameraOrbitMode && is_live_mode() && !is_inventory_paused_mode())) {
-        if (self.liveState == LiveTouchStateWaitAllTouchesUp) {
-            return;
-        }
-        if (self.liveState == LiveTouchStateDraggingObject) {
-            if (all.count == 2) {
-                /* Keep primaryTouch coordinates frozen; emit a single rotation tap without jumping cursor. */
-                pulse_key(0xBE); /* '.' rotates furniture 90 deg clockwise */
-                ilog("[live] 2nd-finger rotate tap during DraggingObject");
-            }
-            return;
-        }
-        if (self.liveState == LiveTouchStatePending || self.liveState == LiveTouchStatePanningCamera) {
-            if (all.count == 2) {
-                [self beginLiveMultiTouchWithTouches:all];
-                return;
-            }
-            if (all.count >= 3) {
-                [self releaseLiveButtons];
-                [self endAllCameraGestures];
-                self.multiTouchActive = NO;
-                self.livePrimaryTouch = nil;
-                self.liveStartedInBottomPanel = NO;
-                self.liveState = LiveTouchStateWaitAllTouchesUp;
-            }
-            return;
-        }
-        if (self.liveState == LiveTouchStateMultiTouchGesture) {
-            if (all.count >= 3) {
-                [self endAllCameraGestures];
-                self.multiTouchActive = NO;
-                self.liveState = LiveTouchStateWaitAllTouchesUp;
-            }
-            return;
-        }
-        /* LiveTouchStateIdle: fresh touch in Live Mode */
-        if (all.count >= 3) {
-            self.liveState = LiveTouchStateWaitAllTouchesUp;
-            return;
-        }
-        if (all.count == 2) {
-            [self beginLiveMultiTouchWithTouches:all];
-            return;
-        }
-        UITouch *t = [ts anyObject]; if (!t) return;
-        CGPoint pt = [t locationInView:self];
-        self.liveState = LiveTouchStatePending;
-        self.livePrimaryTouch = t;
-        self.liveStartPt = pt;
-        self.liveLastPt = pt;
-        self.liveStartedInBottomPanel = [self isPointInBottomHUD:pt];
-        self.liveLeftDown = NO;
-        self.liveRightDown = NO;
-        self.multiTouchActive = NO;
-        return;
-    }
     if (self.buyAnchorTouch && all.count >= 3) {
         self.buyCancelled = YES;
         if (self.buyRotateLocked) { void_input_mouse_button(0, 0); self.buyRotateLocked = NO; }
@@ -886,7 +678,7 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
     }
     if (all.count == 2 && self.buyAnchorTouch && !self.buyCancelled) {
         uint64_t heldMs = (void_monotonic_ns() - self.buyAnchorStartNs) / 1000000ull;
-        CGPoint cur = [self.buyAnchorTouch locationInView:self];
+        CGPoint cur = self.lastTouchPt;
         CGFloat moved = hypot(cur.x - self.startPt.x, cur.y - self.startPt.y);
         if (heldMs >= 150 || moved >= 15.0) {
             unfreeze_held_object();
@@ -899,7 +691,7 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
     }
     if (all.count == 2 && self.draggingLeft && self.primaryDragTouch && !self.pan1Engaged && is_lot_mode()) {
         uint64_t heldMs = (void_monotonic_ns() - self.primaryTouchStartNs) / 1000000ull;
-        CGPoint cur = [self.primaryDragTouch locationInView:self];
+        CGPoint cur = self.lastTouchPt;
         CGFloat moved = hypot(cur.x - self.startPt.x, cur.y - self.startPt.y);
         if (heldMs >= 150 || moved >= 15.0) {
             /* 2nd-finger tap while dragging an item in Live Mode / Inventory: rotate 90 deg clockwise
@@ -950,8 +742,8 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
     self.pan1PickResult = 0;
     self.startPt = pt;
     self.lastTouchPt = pt;
-    BOOL lotMode = is_lot_mode();
-    self.catalogRegionTouch = lotMode && (pt.y >= self.bounds.size.height * 0.62);
+    BOOL placementMode = is_object_placement_mode();
+    self.catalogRegionTouch = placementMode && (pt.y >= self.bounds.size.height * 0.62);
     if (is_holding_object()) {
         unfreeze_held_object();
         [self warpCursorTo:pt];
@@ -964,7 +756,7 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
     [self warpCursorTo:pt];
     self.buyAnchorTouch = nil;
     uint32_t seq = self.touchSeq;
-    if (is_pan1_allowed_state() || lotMode) {
+    if (is_pan1_allowed_state() || placementMode) {
         int gx = 0, gy = 0;
         [self mapPoint:pt toX:&gx y:&gy];
         __weak typeof(self) weakSelf = self;
@@ -975,7 +767,7 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
                 if (!strongSelf || strongSelf.touchSeq != seq) return;
                 strongSelf.pan1PickResult = kind;
                 strongSelf.pan1PickDone = YES;
-                if (is_lot_mode()) {
+                if (is_object_placement_mode()) {
                     if ((kind & 64) != 0) {
                         strongSelf.catalogRegionTouch = YES;
                     } else if (((kind & 3) == 2) || ((kind & 8192) != 0)) {
@@ -1004,73 +796,8 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
         return;
     }
     NSArray<UITouch *> *all = e.allTouches.allObjects;
-    if (self.liveState != LiveTouchStateIdle) {
-        switch (self.liveState) {
-            case LiveTouchStateWaitAllTouchesUp:
-                return;
-            case LiveTouchStateMultiTouchGesture:
-                if (all.count == 2) {
-                    [self handleTwoFingerMovedWithTouches:all];
-                }
-                return;
-            case LiveTouchStateDraggingObject:
-                if (all.count >= 2) {
-                    /* Keep primaryTouch coordinates frozen while 2nd finger is down. */
-                    return;
-                }
-                if (self.livePrimaryTouch && [ts containsObject:self.livePrimaryTouch]) {
-                    CGPoint cur = [self.livePrimaryTouch locationInView:self];
-                    [self moveCursorFrom:self.liveLastPt to:cur];
-                    self.liveLastPt = cur;
-                }
-                return;
-            case LiveTouchStatePanningCamera:
-                if (self.livePrimaryTouch && [ts containsObject:self.livePrimaryTouch]) {
-                    CGPoint cur = [self.livePrimaryTouch locationInView:self];
-                    [self moveCursorFrom:self.liveLastPt to:cur];
-                    self.liveLastPt = cur;
-                }
-                return;
-            case LiveTouchStatePending: {
-                if (!self.livePrimaryTouch || ![ts containsObject:self.livePrimaryTouch]) return;
-                CGPoint cur = [self.livePrimaryTouch locationInView:self];
-                CGFloat dist = hypot(cur.x - self.liveStartPt.x, cur.y - self.liveStartPt.y);
-                if (dist < 10.0) return;
-                if (self.liveStartedInBottomPanel) {
-                    if (![self isPointInBottomHUD:cur]) {
-                        /* Dragged upward out of bottom HUD / Sim Inventory panel onto 3D world. */
-                        [self moveCursorTo:self.liveStartPt];
-                        void_input_mouse_button(0, 1);
-                        void_input_mouse_button(0, 0);
-                        self.liveInventoryItemAttached = YES;
-                        self.liveState = LiveTouchStateDraggingObject;
-                        [self moveCursorFrom:self.liveStartPt to:cur];
-                        self.liveLastPt = cur;
-                        ilog("[live] bottom panel drag -> DraggingObject");
-                    }
-                    return;
-                }
-                if ([self isLiveInventoryItemOnCursor]) {
-                    self.liveState = LiveTouchStateDraggingObject;
-                    [self moveCursorFrom:self.liveStartPt to:cur];
-                    self.liveLastPt = cur;
-                    ilog("[live] 3D drag with held item -> DraggingObject");
-                } else {
-                    self.liveState = LiveTouchStatePanningCamera;
-                    [self warpCursorTo:self.liveStartPt];
-                    void_input_mouse_button(1, 1); /* RightDown */
-                    self.liveRightDown = YES;
-                    [self moveCursorFrom:self.liveStartPt to:cur];
-                    self.liveLastPt = cur;
-                    ilog("[live] 3D drag -> PanningCamera (RightDown)");
-                }
-                return;
-            }
-            case LiveTouchStateIdle:
-                break;
-        }
-    }
     if (self.buyAnchorTouch) {
+        if (![ts containsObject:self.buyAnchorTouch]) return;
         if (!self.buyCancelled) {
             unfreeze_held_object();
             CGPoint cur = [self.buyAnchorTouch locationInView:self];
@@ -1099,11 +826,78 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
     }
     if (all.count == 2 || self.multiTouchActive) {
         if (all.count == 2) {
-            [self handleTwoFingerMovedWithTouches:all];
+            CGPoint p0 = [all[0] locationInView:self], p1 = [all[1] locationInView:self];
+            CGFloat dist = hypot(p1.x - p0.x, p1.y - p0.y);
+            CGPoint c = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+            CGFloat distDelta = dist - self.initialPinchDist;
+            CGFloat vx = c.x - self.pan2StartCenter.x;
+            CGFloat vy = c.y - self.pan2StartCenter.y;
+            CGFloat moveDelta = hypot(vx, vy);
+
+            if (!self.pan2Engaged && !self.pinch2Engaged && !self.tilt2Engaged) {
+                if (fabs(distDelta) > 26.0 && fabs(distDelta) > moveDelta * 1.2) {
+                    self.pinch2Engaged = YES;
+                    self.lastPinchDist = dist;
+                    s2_touch_camera_contact(1);
+                    ilog("[pinch2] zoom engaged");
+                } else if (!self.rot2Engaged && is_world_camera_context() &&
+                           fabs(vy) > 16.0 && fabs(vy) > fabs(vx) * 1.15 && fabs(distDelta) < 26.0) {
+                    /* Emulate Middle-Mouse-Button vertical drag from screen center for smooth pitch/tilt. */
+                    int sw = 0, sh = 0; void_input_screen_size(&sw, &sh);
+                    if (sw <= 0) sw = g_native_w; if (sh <= 0) sh = g_native_h;
+                    void_input_set_cursor(sw / 2, sh / 2);
+                    void_input_mouse_warp(sw / 2, sh / 2);
+                    void_input_mouse_button(2, 1); /* MiddleDown */
+                    self.tilt2Engaged = YES;
+                    self.tilt2Used = YES;
+                    self.tilt2LastY = c.y;
+                    self.tilt2AccumY = 0.0;
+                    ilog("[tilt2] 2-finger middle-mouse vertical tilt engaged");
+                } else if (!self.rot2Engaged && fabs(vx) > 22.0 && fabs(vx) > fabs(vy) * 1.3) {
+                    self.pan2Engaged = YES;
+                    self.pan2LastNorm = [self normPoint:c];
+                    s2_touch_camera_contact(1);
+                    ilog("[pan2] native 1:1 pan engaged");
+                }
+                return;
+            }
+            if (self.tilt2Engaged) {
+                CGFloat dyPt = c.y - self.tilt2LastY;
+                self.tilt2LastY = c.y;
+                int sw = 0, sh = 0; void_input_screen_size(&sw, &sh);
+                if (sh <= 0) sh = g_native_h;
+                CGFloat scaleY = self.bounds.size.height > 0 ? ((CGFloat)sh / self.bounds.size.height) : 1.0;
+                self.tilt2AccumY += dyPt * scaleY * 0.85;
+                int stepY = (int)trunc(self.tilt2AccumY);
+                if (stepY != 0) {
+                    self.tilt2AccumY -= (CGFloat)stepY;
+                    void_input_mouse_move(0, stepY); /* Pure vertical MMB drag */
+                }
+                return;
+            }
+            if (self.pinch2Engaged) {
+                CGFloat d = dist - self.lastPinchDist;
+                if (fabs(d) >= 4.0) {
+                    void_input_mouse_wheel((int)(d * 3.0));
+                    self.lastPinchDist = dist;
+                }
+                return;
+            }
+            if (self.pan2Engaged) {
+                CGPoint curNorm = [self normPoint:c];
+                float dx = (float)(curNorm.x - self.pan2LastNorm.x);
+                float dy = (float)(curNorm.y - self.pan2LastNorm.y);
+                if (fabsf(dx) > 0.0015f || fabsf(dy) > 0.0015f) {
+                    if (s2_touch_camera(dx, dy, 0.0f, 0.0f, 0.0f)) {
+                        self.pan2LastNorm = curNorm;
+                    }
+                }
+            }
         }
         return;
     }
-    UITouch *t = [ts anyObject]; if (!t) return;
+    UITouch *t = self.primaryDragTouch ? self.primaryDragTouch : [ts anyObject];
+    if (!t || ![ts containsObject:t]) return;
     CGPoint pt = [t locationInView:self];
     CGPoint prevPt = self.lastTouchPt;
     self.lastTouchPt = pt;
@@ -1182,79 +976,12 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
         self.pointerButtonDown = NO;
         return;
     }
-    if (self.liveState != LiveTouchStateIdle) {
-        NSUInteger remaining = e.allTouches.count > ts.count ? (e.allTouches.count - ts.count) : 0;
-        switch (self.liveState) {
-            case LiveTouchStateWaitAllTouchesUp:
-                if (remaining == 0) [self resetLiveTouchState];
-                return;
-            case LiveTouchStateMultiTouchGesture:
-                if (remaining < 2) {
-                    [self endAllCameraGestures];
-                    self.multiTouchActive = NO;
-                }
-                if (remaining == 0) {
-                    [self resetLiveTouchState];
-                } else {
-                    self.liveState = LiveTouchStateWaitAllTouchesUp;
-                }
-                return;
-            case LiveTouchStateDraggingObject:
-                if (self.livePrimaryTouch && ![ts containsObject:self.livePrimaryTouch]) {
-                    /* 2nd finger lifted after rotation tap: keep tracking primaryTouch smoothly. */
-                    return;
-                }
-                if (remaining == 0) {
-                    [self resetLiveTouchState];
-                } else {
-                    self.livePrimaryTouch = nil;
-                    self.liveInventoryItemAttached = NO;
-                    self.liveState = LiveTouchStateWaitAllTouchesUp;
-                }
-                return;
-            case LiveTouchStatePanningCamera:
-                if (self.livePrimaryTouch && ![ts containsObject:self.livePrimaryTouch]) {
-                    return;
-                }
-                [self releaseLiveButtons]; /* RightUp */
-                if (remaining == 0) {
-                    [self resetLiveTouchState];
-                } else {
-                    self.livePrimaryTouch = nil;
-                    self.liveState = LiveTouchStateWaitAllTouchesUp;
-                }
-                ilog("[live] PanningCamera ended (RightUp)");
-                return;
-            case LiveTouchStatePending: {
-                if (self.livePrimaryTouch && ![ts containsObject:self.livePrimaryTouch]) {
-                    return;
-                }
-                CGPoint pt = self.livePrimaryTouch ? [self.livePrimaryTouch locationInView:self] : self.liveStartPt;
-                CGFloat dist = hypot(pt.x - self.liveStartPt.x, pt.y - self.liveStartPt.y);
-                CGPoint clickPt = (dist < 10.0) ? self.liveStartPt : pt;
-                [self moveCursorTo:clickPt];
-                void_input_mouse_button(0, 1); /* LeftDown */
-                void_input_mouse_button(0, 0); /* LeftUp */
-                if (remaining == 0) {
-                    [self resetLiveTouchState];
-                } else {
-                    self.livePrimaryTouch = nil;
-                    self.liveStartedInBottomPanel = NO;
-                    self.liveInventoryItemAttached = NO;
-                    self.liveState = LiveTouchStateWaitAllTouchesUp;
-                }
-                return;
-            }
-            case LiveTouchStateIdle:
-                break;
-        }
-    }
     if (self.buyAnchorTouch) {
         if (![ts containsObject:self.buyAnchorTouch]) {
             /* 2nd/3rd finger lifted while primary anchor is still down */
             return;
         }
-        CGPoint pt = [self.buyAnchorTouch locationInView:self];
+        CGPoint pt = self.lastTouchPt;
         BOOL wasRot = self.buyRotateLocked;
         BOOL wasCancel = self.buyCancelled;
         CGFloat moved = hypot(pt.x - self.startPt.x, pt.y - self.startPt.y);
@@ -1278,13 +1005,11 @@ typedef NS_ENUM(NSInteger, LiveTouchState) {
                 void_input_mouse_button(0, 0);
             });
         } else {
-            /* Dragged held object across 3D floor: update final cursor position and place cleanly. */
-            [self moveCursorFrom:self.lastTouchPt to:pt];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(16 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                void_input_mouse_button(0, 1);
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    void_input_mouse_button(0, 0);
-                });
+            /* Dragged held object across 3D floor: lock to lastTouchPt and click immediately (no 16ms delay). */
+            [self warpCursorTo:pt];
+            void_input_mouse_button(0, 1);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                void_input_mouse_button(0, 0);
             });
         }
         return;
