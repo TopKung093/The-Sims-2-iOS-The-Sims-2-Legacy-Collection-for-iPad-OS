@@ -46,7 +46,7 @@ extern "C" {
 
 #define S2R_LOG(...) void_log("[s2r] " __VA_ARGS__)
 
-enum { S2R_BACKEND_NONE = 0, S2R_BACKEND_GLES = 1, S2R_BACKEND_VULKAN = 2 };
+enum { S2R_BACKEND_NONE = 0, S2R_BACKEND_GLES = 1, S2R_BACKEND_VULKAN = 2, S2R_BACKEND_METAL = 3 };
 /* The launcher's choice (GameActivity.nativeRenderer, s2r_core.c); retired NONE maps to native GLES. */
 int s2r_selected_backend(void);
 const char *s2r_backend_name(int backend);
@@ -218,6 +218,9 @@ typedef struct s2r_backend {
 
 extern const s2r_backend s2r_gles_backend;
 extern const s2r_backend s2r_vulkan_backend;
+#ifdef __APPLE__
+extern const s2r_backend s2r_metal_backend;
+#endif
 /* The Vulkan driver (s2r_vkdriver.c; S2R_VK_* of s2r_vkdriver.h): the launcher's choice, the one running. */
 enum { S2R_VK_SYSTEM = 0, S2R_VK_TURNIP = 1, S2R_VK_PANVK = 2 };
 void s2r_set_vk_driver(int kind, const char *native_dir);

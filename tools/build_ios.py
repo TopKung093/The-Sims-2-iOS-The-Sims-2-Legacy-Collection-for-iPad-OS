@@ -1238,6 +1238,7 @@ def main():
     jobs.append(job(B.ROOT / "ios/ios_audio.c", host_flags))
     jobs.append(job(B.ROOT / "ios/ios_release_core.c", host_flags))
     jobs.append(job(B.ROOT / "ios/ios_platform.m", objc_flags))
+    jobs.append(job(B.ROOT / "ios/s2r_metal.m", objc_flags + ["-I" + str(B.RENDER_GEN), "-I" + B.MOJO_DIR]))
     
 
     mojo_defs = [f for f in B.MOJO_FLAGS if f.startswith("-D")]

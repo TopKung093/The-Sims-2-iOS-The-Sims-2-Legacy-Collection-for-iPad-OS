@@ -117,9 +117,12 @@ static s2r_device device;
 s2r_device *s2r_dev;
 static char cache_dir[600];
 
-/* Anything that is not native Vulkan is native OpenGL ES. Never the old layer. */
+/* Anything that is not native Vulkan (or opt-in Metal on Apple) is native OpenGL ES. */
 static int s2r_native_backend(int backend)
 {
+#ifdef __APPLE__
+    if (backend == S2R_BACKEND_METAL) return S2R_BACKEND_METAL;
+#endif
     return backend == S2R_BACKEND_VULKAN ? S2R_BACKEND_VULKAN : S2R_BACKEND_GLES;
 }
 
@@ -142,6 +145,9 @@ int s2r_selected_backend(void) { return selected; }
 void s2r_set_mode(int backend) { selected = s2r_native_backend(backend); }
 const char *s2r_backend_name(int backend)
 {
+#ifdef __APPLE__
+    if (backend == S2R_BACKEND_METAL) return "Metal";
+#endif
     return backend == S2R_BACKEND_VULKAN ? "Vulkan" : "OpenGL ES";
 }
 const char *s2r_cache_dir(void) { return cache_dir; }
@@ -178,6 +184,9 @@ static int property_override(int launcher)
     int backend = launcher;
     int vk_kind = -1;
     if (!strcmp(v, "gles")) backend = S2R_BACKEND_GLES;
+#ifdef __APPLE__
+    else if (!strcmp(v, "metal")) backend = S2R_BACKEND_METAL;
+#endif
     else {
         int turnip = !strcmp(v, "vulkan-turnip") || !strcmp(v, "turnip");
         int panvk = !strcmp(v, "vulkan-panvk") || !strcmp(v, "panvk");
@@ -186,10 +195,20 @@ static int property_override(int launcher)
             backend = S2R_BACKEND_VULKAN;
         }
     }
+#ifdef __APPLE__
+    if (!v[0]) {
+        const char *ios_be = getenv("S2_IOS_BACKEND");
+        if (ios_be && !strcmp(ios_be, "metal")) backend = S2R_BACKEND_METAL;
+    }
+#endif
     backend = s2r_native_backend(backend);
     if (vk_kind >= 0) s2r_set_vk_kind(vk_kind);
     if (v[0] && strcmp(v, "gles") && strcmp(v, "vulkan") && strcmp(v, "vulkan-turnip") && strcmp(v, "turnip")
-        && strcmp(v, "vulkan-panvk") && strcmp(v, "panvk"))
+        && strcmp(v, "vulkan-panvk") && strcmp(v, "panvk")
+#ifdef __APPLE__
+        && strcmp(v, "metal")
+#endif
+        )
         S2R_LOG("debug.s2.renderer=%s is not a native renderer and is ignored; staying on %s", v, s2r_backend_name(backend));
     return backend;
 }
@@ -210,7 +229,12 @@ int s2r_init(d3d_device *mirror)
     memset(&device, 0, sizeof device);
     device.dev = mirror;
     device.backend_kind = selected;
+#ifdef __APPLE__
+    device.be = selected == S2R_BACKEND_METAL ? &s2r_metal_backend
+              : selected == S2R_BACKEND_VULKAN ? &s2r_vulkan_backend : &s2r_gles_backend;
+#else
     device.be = selected == S2R_BACKEND_VULKAN ? &s2r_vulkan_backend : &s2r_gles_backend;
+#endif
     device.gamma_identity = 1;
     for (int i = 0; i < 256; ++i) {
         device.gamma_lut[4 * i] = device.gamma_lut[4 * i + 1] = device.gamma_lut[4 * i + 2] = (uint8_t)i;
@@ -226,6 +250,16 @@ int s2r_init(d3d_device *mirror)
     s2r_lib_load();
     uint64_t start = s2r_now_ns();
     if (!device.be->init(&device)) {
+#ifdef __APPLE__
+        if (selected == S2R_BACKEND_METAL) {
+            S2R_LOG("Metal backend init failed (%s); falling back to OpenGL ES (ANGLE)", fail_reason[0] ? fail_reason : "unknown");
+            fail_reason[0] = 0;
+            selected = S2R_BACKEND_GLES;
+            device.backend_kind = selected;
+            device.be = &s2r_gles_backend;
+            if (device.be->init(&device)) goto init_ok;
+        }
+#endif
         /* No other renderer takes over: the launcher offers its next one (renderer_failure.h). */
         char reason[PORT_RENDERER_FAILURE_REASON_MAX];
         snprintf(reason, sizeof reason, "%s", fail_reason[0] ? fail_reason : selected == S2R_BACKEND_VULKAN
@@ -233,6 +267,9 @@ int s2r_init(d3d_device *mirror)
         S2R_LOG("the native %s renderer could not start: %s", s2r_backend_name(selected), reason);
         s2r_renderer_failed(reason, 0);
     }
+#ifdef __APPLE__
+init_ok:
+#endif
     /* Constant limits the front end reports in the device caps: the uniform blocks hold the whole register files. */
     d3d_gl_limits.max_vs_vectors = 256;
     d3d_gl_limits.max_ps_vectors = 224;
