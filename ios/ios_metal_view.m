@@ -381,7 +381,19 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 
         CAMetalLayer *ml = (CAMetalLayer *)self.layer;
         ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        ml.framebufferOnly = YES;
+        {
+            char prop[92] = "";
+            __system_property_get("debug.s2.renderer", prop);
+            const char *env_be = getenv("S2_IOS_BACKEND");
+            BOOL want_metal = (!strcmp(prop, "metal")) || (!prop[0] && env_be && !strcmp(env_be, "metal"));
+            if (want_metal) {
+                id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+                if (dev) ml.device = dev;
+                ml.framebufferOnly = NO;
+            } else {
+                ml.framebufferOnly = YES;
+            }
+        }
         ml.maximumDrawableCount = 3;
         [self updateDrawableSize];
         pthread_mutex_lock(&g_win_lock);
