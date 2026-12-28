@@ -225,12 +225,14 @@ void s2_ios_metalfx_reset(void) {
         g_mfx.dpy = EGL_NO_DISPLAY;
         g_mfx.pbuf_cfg = NULL;
         g_mfx.disabled_runtime = 0;
-        g_mfx.probed = 0;
-        g_mfx.available = 0;
         g_fg.dpy = EGL_NO_DISPLAY;
         g_fg.disabled_runtime = 0;
-        g_fg.probed = 0;
-        g_fg.available = 0;
+        if (!g_mfx_device || !g_mfx_queue) {
+            g_mfx.probed = 0;
+            g_mfx.available = 0;
+            g_fg.probed = 0;
+            g_fg.available = 0;
+        }
     }
 }
 

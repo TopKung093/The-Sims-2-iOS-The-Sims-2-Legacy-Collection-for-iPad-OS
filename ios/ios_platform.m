@@ -43,6 +43,7 @@ static uint32_t g_window_serial = 1, g_window_acked = 0;
 static _Atomic int g_game_started = 0;
 static _Atomic uint64_t g_audio_pause_state = 0, g_preview_touch_state = 0;
 static _Atomic int g_memory_trim_pending = 0;
+static _Atomic int g_bg_trim_done = 0;
 /* Set while the app is resigning active / backgrounded (e.g. top-edge swipe on iPadOS): the render
  * thread must not encode, present or commit anything, so the window surface is withheld. */
 static _Atomic int g_isAppSuspended = 0;
@@ -1327,7 +1328,6 @@ static void set_app_paused(BOOL paused, UIWindow *window) {
 
         if (paused) {
             ios_audio_set_paused(1);
-            s2_ios_request_memory_trim();
             if ([rootVC isKindOfClass:[Sims2ViewController class]]) {
                 /* Releases any held mouse button, resets primaryTouch and pauses the display link. */
                 [(Sims2ViewController *)rootVC handleAppDidPause];
@@ -1355,8 +1355,9 @@ static void set_app_paused(BOOL paused, UIWindow *window) {
                     }
                 });
             }
-            void_log("[lifecycle] app paused: flushed saves with background guard, paused clock/audio, trimmed caches");
+            void_log("[lifecycle] app paused: flushed saves with background guard, paused clock/audio");
         } else {
+            atomic_store_explicit(&g_bg_trim_done, 0, memory_order_release);
             ios_audio_ensure_session();
             ios_audio_set_paused(0);
             /* Hand the window back (new serial) so the renderer recreates its surface, then resume. */
@@ -1393,6 +1394,9 @@ static void set_app_paused(BOOL paused, UIWindow *window) {
 - (void)sceneDidEnterBackground:(UIScene *)s {
     (void)s;
     set_app_paused(YES, self.window);
+    if (!atomic_exchange_explicit(&g_bg_trim_done, 1, memory_order_acq_rel)) {
+        s2_ios_request_memory_trim();
+    }
 }
 - (void)sceneDidBecomeActive:(UIScene *)s {
     (void)s;
@@ -1442,6 +1446,9 @@ static void set_app_paused(BOOL paused, UIWindow *window) {
 - (void)applicationDidEnterBackground:(UIApplication *)a {
     (void)a;
     set_app_paused(YES, nil);
+    if (!atomic_exchange_explicit(&g_bg_trim_done, 1, memory_order_acq_rel)) {
+        s2_ios_request_memory_trim();
+    }
 }
 - (void)applicationDidBecomeActive:(UIApplication *)a {
     (void)a;

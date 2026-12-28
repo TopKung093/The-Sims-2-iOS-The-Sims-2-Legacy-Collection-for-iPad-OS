@@ -73,10 +73,11 @@ s2_perf_resolved_t s2_ios_resolve_perf_mode(s2_perf_mode_t requested,
         return r;
     }
 
-    /* S2_PERF_60_NATIVE (also respects manual 30/60/120 target when not constrained) */
+    /* S2_PERF_60_NATIVE (also respects manual 30/60/120 target clamped to display max_hz when not constrained) */
     int fps = (manual_target_fps == 30 || manual_target_fps == 60 || manual_target_fps == 120)
                   ? manual_target_fps
                   : 60;
+    if (fps > max_hz) fps = max_hz;
     if (constrained && fps > 60) fps = 60;
     if (thermal_state >= S2_THERMAL_CRITICAL) fps = 30;
     r.base_sim_fps = fps;

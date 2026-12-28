@@ -140,6 +140,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 
 @interface Sims2MetalView : UIView <UIKeyInput, UIGestureRecognizerDelegate>
 @property (nonatomic, assign) int renderScalePct;
+@property (nonatomic, assign) int lastSentRenderScalePct;
 @property (nonatomic, assign) BOOL cheatReturnPressed;
 @property (nonatomic, copy) void (^onCanvasTouchBegan)(void);
 @property (nonatomic, copy) void (^onKeyboardFocusChanged)(BOOL focused);
@@ -154,6 +155,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @property (nonatomic, assign) int pan1PickResult;
 @property (nonatomic, assign) CGPoint pan1LastNorm;
 @property (nonatomic, assign) BOOL catalogRegionTouch;
+@property (nonatomic, assign) BOOL pickupClickPending;
+@property (nonatomic, assign) uint32_t pickupClickSeq;
 @property (nonatomic, assign) CGPoint lastTouchPt;
 @property (nonatomic, strong) dispatch_queue_t pickQueue;
 @property (nonatomic, assign) BOOL pan2Engaged;
@@ -349,6 +352,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     if ((self = [super initWithFrame:frame])) {
         self.multipleTouchEnabled = YES;
         self.renderScalePct = load_effective_render_pct();
+        self.lastSentRenderScalePct = -1;
         self.cheatBuffer = [NSMutableString string];
         self.pickQueue = dispatch_queue_create("com.sims2.ios.touchpick", DISPATCH_QUEUE_SERIAL);
         if (@available(iOS 13.4, *)) {
@@ -419,7 +423,10 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         g_window_serial++;
     }
     pthread_mutex_unlock(&g_win_lock);
-    s2_ios_set_render_scale(pct);
+    if (self.lastSentRenderScalePct != pct) {
+        self.lastSentRenderScalePct = pct;
+        s2_ios_set_render_scale(pct);
+    }
     if (nativeChanged && void_android_game_started()) {
         s2_ios_update_physical_size(nw, nh);
     }
@@ -464,9 +471,22 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     [self mapPoint:prevPt toX:&x0 y:&y0];
     [self mapPoint:pt toX:&x1 y:&y1];
-    void_input_set_cursor(x1, y1);
-    void_input_mouse_warp(x1, y1);
-    if (x1 != x0 || y1 != y0) void_input_mouse_move(x1 - x0, y1 - y0);
+    if (x1 != x0 || y1 != y0) {
+        /* Set cursor to (x0, y0) before relative move so void_input_mouse_move lands at (x1, y1) without doubling the delta. */
+        void_input_set_cursor(x0, y0);
+        void_input_mouse_move(x1 - x0, y1 - y0);
+    } else {
+        void_input_set_cursor(x1, y1);
+        void_input_mouse_warp(x1, y1);
+    }
+}
+
+- (void)releasePendingPickupClickIfNeeded {
+    if (self.pickupClickPending) {
+        self.pickupClickSeq++;
+        self.pickupClickPending = NO;
+        void_input_mouse_button(0, 0);
+    }
 }
 
 - (void)moveCursorTo:(CGPoint)pt {
@@ -505,6 +525,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 
 - (void)resetTouchState {
     self.touchSeq++;
+    [self releasePendingPickupClickIfNeeded];
     if (self.pointerButtonDown) {
         void_input_mouse_button(self.pointerButtonIndex, 0);
         self.pointerButtonDown = NO;
@@ -529,6 +550,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 - (void)syncInventoryBuyLikeMode {
     BOOL nowInvBuyLike = is_inventory_buy_like_mode();
     if (self.wasInventoryBuyLikeMode && !nowInvBuyLike) {
+        [self releasePendingPickupClickIfNeeded];
         if (self.buyRotateLocked || self.draggingLeft) {
             void_input_mouse_button(0, 0);
         }
@@ -698,6 +720,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     NSArray<UITouch *> *all = e.allTouches.allObjects;
     if (self.buyAnchorTouch && all.count >= 3) {
         self.buyCancelled = YES;
+        [self releasePendingPickupClickIfNeeded];
         self.secondFingerTouch = nil;
         if (self.rot2Engaged) {
             self.rot2Engaged = NO;
@@ -741,6 +764,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             return;
         }
         /* Both fingers landed together: fall through to normal 2-finger camera tilt/zoom/rotate */
+        [self releasePendingPickupClickIfNeeded];
         self.buyAnchorTouch = nil;
     }
     if (all.count == 2 && self.draggingLeft && self.primaryDragTouch && !self.pan1Engaged &&
@@ -864,6 +888,10 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     NSArray<UITouch *> *all = e.allTouches.allObjects;
     if (self.buyAnchorTouch) {
         if (![ts containsObject:self.buyAnchorTouch]) return;
+        if (self.pickupClickPending) {
+            self.lastTouchPt = [self.buyAnchorTouch locationInView:self];
+            return;
+        }
         if (self.rot2Engaged) return;
         if (!self.buyCancelled) {
             unfreeze_held_object();
@@ -1008,14 +1036,17 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         ((self.pan1PickResult & 64) != 0) ||
         (((self.pan1PickResult & 3) == 1) && !(self.pan1PickResult & 8192) && (self.startPt.y >= self.bounds.size.height * 0.62))
     );
+    BOOL pickIsLiveCatalogThumb = self.pan1PickDone && is_live_mode() && ((self.pan1PickResult & 64) != 0);
     BOOL inBottomZone = (self.startPt.y >= self.bounds.size.height * 0.62);
-    BOOL inCatalog = placementMode && !pickIsWorld && pickIsCatalogUI;
+    BOOL inCatalog = !pickIsWorld && ((placementMode && pickIsCatalogUI) || pickIsLiveCatalogThumb);
     static uint32_t lastDiagSeq = UINT32_MAX;
     if (inCatalog && !self.draggingLeft && !is_holding_object()) {
         if (moved1 >= 10.0) {
             /* Drag out of Catalog/Inventory: send clean pickup click (LeftDown -> 25ms -> LeftUp)
              * without moving cursor while LeftDown is held, then move to lastTouchPt. */
             uint32_t seq = self.touchSeq;
+            uint32_t pseq = ++self.pickupClickSeq;
+            self.pickupClickPending = YES;
             [self warpCursorTo:self.startPt];
             void_input_mouse_button(0, 1);
             self.draggingLeft = NO;
@@ -1031,6 +1062,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
                      inCatalog, 0, self.buyAnchorTouch != nil);
             }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                if (self.pickupClickSeq != pseq || !self.pickupClickPending) return;
+                self.pickupClickPending = NO;
                 void_input_mouse_button(0, 0);
                 if (self.touchSeq == seq && self.buyAnchorTouch) {
                     [self moveCursorFrom:self.startPt to:self.lastTouchPt];
@@ -1043,7 +1076,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         !is_holding_object() &&
         !inCatalog &&
         is_pan1_allowed_state() &&
-        (self.pan1PickDone ? (pickIsWorld || !pickIsCatalogUI) : (!inBottomZone || !placementMode));
+        (self.pan1PickDone ? (pickIsWorld || !pickIsCatalogUI) : (!inBottomZone || !is_lot_mode()));
     if (canPan1) {
         if (self.draggingLeft) {
             void_input_mouse_button(0, 0);
@@ -1085,6 +1118,10 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             [self handleSecondFingerLifted:ts allowUnfreeze:YES];
             return;
         }
+        BOOL flushedPickup = self.pickupClickPending;
+        if (flushedPickup) {
+            [self releasePendingPickupClickIfNeeded];
+        }
         CGPoint pt = self.lastTouchPt;
         BOOL wasRot = self.buyRotateLocked;
         BOOL wasCancel = self.buyCancelled;
@@ -1108,6 +1145,18 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             [self warpCursorTo:pt];
             void_input_mouse_button(0, 0);
             ilog("[buy] anchor lifted -> placed after rotation");
+        } else if (flushedPickup) {
+            /* Quick flick out of Catalog/Inventory before 25ms pickup completed:
+             * finish pickup LeftUp first, then click at pt so Down/Up never overlap. */
+            if (moved >= 10.0) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(16 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    [self warpCursorTo:pt];
+                    void_input_mouse_button(0, 1);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                        void_input_mouse_button(0, 0);
+                    });
+                });
+            }
         } else if (moved < 10.0) {
             /* Clean immediate Left Click at exact tap coordinates (works for color swatches,
              * switching catalog items, Hand Tool button, or tapping the 3D floor to place the held object). */

@@ -224,6 +224,14 @@ static void test_upscaling_coords_and_framegen(void) {
 
     r = s2_ios_resolve_perf_mode(S2_PERF_60_NATIVE, 60, 60, 0, S2_THERMAL_CRITICAL, 1);
     CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0);
+
+    /* 60Hz display: manual 120 FPS target must clamp to display max_hz (60) */
+    r = s2_ios_resolve_perf_mode(S2_PERF_60_NATIVE, 120, 60, 0, S2_THERMAL_NOMINAL, 1);
+    CHECK(r.base_sim_fps == 60 && r.display_fps == 60 && r.frame_gen_active == 0);
+
+    /* 120Hz display: manual 120 FPS target stays 120 FPS under nominal thermals */
+    r = s2_ios_resolve_perf_mode(S2_PERF_60_NATIVE, 120, 120, 0, S2_THERMAL_NOMINAL, 1);
+    CHECK(r.base_sim_fps == 120 && r.display_fps == 120 && r.frame_gen_active == 0);
 }
 
 static void test_toolbar_autohide_timer(void) {

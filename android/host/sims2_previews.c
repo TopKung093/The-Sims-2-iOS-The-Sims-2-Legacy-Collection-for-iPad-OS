@@ -231,12 +231,13 @@ void sub_A072A65B(void)
         g_esp += 28;   /* return address and six arguments */
         return;
     }
+    static unsigned renders, loads;
+    if (renders >= 400) { sub_A072A65B_lifted(); return; }
     uint32_t words[4]; for (unsigned i = 0; i < 4; ++i) words[i] = MEM32(key + 4 * i);
     int force = MEM8(g_esp + 24) != 0, before = thumb_lookup(key, NULL);
     uint64_t start = void_monotonic_ns();
     sub_A072A65B_lifted();
     uint64_t end = void_monotonic_ns();
-    static unsigned renders, loads;
     if (before && !force && end - start < 250000000ull) { ++loads; return; }
     if (++renders > 400) return;
     uint32_t result = g_eax;
