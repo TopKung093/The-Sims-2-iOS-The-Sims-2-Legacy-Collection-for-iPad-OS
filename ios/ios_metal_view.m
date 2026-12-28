@@ -36,15 +36,14 @@ static BOOL is_world_camera_context(void) {
 static BOOL is_pan1_allowed_state(void) {
     unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
     if (ctx == S2_TOUCH_TOWN) return YES;
-    if (is_inventory_buy_like_mode()) {
-        int tool = s2_touch_tool();
-        /* Allow 1-finger camera pan via s2_touch_camera when empty-handed in Sim Inventory (8),
-         * and block panning while actively holding an object (tool == 2). */
-        return (tool == 8 || tool == 1 || tool == 0);
+    int tool = s2_touch_tool();
+    if (tool == 2 || tool == 8) {
+        /* Never 1-finger camera pan while holding an object (2) or using the Inventory
+         * Hand/Object tool (8); use 2-finger pan/twist/pinch/tilt for camera control. */
+        return NO;
     }
-    if (ctx == S2_TOUCH_LIVE) return s2_touch_tool() != 2;
+    if (ctx == S2_TOUCH_LIVE) return YES;
     if (ctx == S2_TOUCH_BUY || ctx == S2_TOUCH_BUILD) {
-        int tool = s2_touch_tool();
         /* Allow 1-finger camera pan only with navigation/empty-hand (1) or default (0).
          * Preserve native drag for held objects (2), walls/floors/pools/roofs (3),
          * terrain brushes (4), sledgehammer/bulldoze (5), eyedropper/design (6), lot (7). */
@@ -155,6 +154,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @property (nonatomic, assign) int pan1PickResult;
 @property (nonatomic, assign) CGPoint pan1LastNorm;
 @property (nonatomic, assign) BOOL catalogRegionTouch;
+@property (nonatomic, assign) BOOL topEdgeGuardTouch;
 @property (nonatomic, assign) BOOL pickupClickPending;
 @property (nonatomic, assign) uint32_t pickupClickSeq;
 @property (nonatomic, assign) BOOL pendingAutoLeftUp;
@@ -620,6 +620,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.draggingLeft = NO;
     }
     [self releaseVirtualHoldIfNeeded];
+    self.topEdgeGuardTouch = NO;
     self.primaryDragTouch = nil;
     self.secondFingerTouch = nil;
     if (self.cameraOrbitMode) s2_touch_camera_contact(0);
@@ -869,6 +870,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         BOOL wasPan1 = self.pan1Engaged;
         self.pan1Engaged = NO;
         self.catalogRegionTouch = NO;
+        self.topEdgeGuardTouch = NO;
         self.primaryDragTouch = nil;
         self.secondFingerTouch = nil;
         self.multiTouchActive = YES;
@@ -908,9 +910,18 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     self.pan1PickResult = 0;
     self.startPt = pt;
     self.lastTouchPt = pt;
+    self.topEdgeGuardTouch = (s2_ios_is_top_system_edge(pt.y, self.bounds.size.height, self.safeAreaInsets.top) != 0);
+    if (self.topEdgeGuardTouch) {
+        /* Top system bezel (Control Center / Notification Center pull-down):
+         * prevent immediate camera pan or drag before iPadOS delivers touchesCancelled. */
+        self.catalogRegionTouch = NO;
+        self.buyAnchorTouch = nil;
+        return;
+    }
     BOOL placementMode = is_object_placement_mode();
     self.catalogRegionTouch = placementMode && (pt.y >= self.bounds.size.height * 0.62);
-    if (is_holding_object()) {
+    BOOL isInvWorldTouch = (s2_touch_tool() == 8) && !self.catalogRegionTouch;
+    if (is_holding_object() || isInvWorldTouch) {
         unfreeze_held_object();
         [self warpCursorTo:pt];
         self.buyAnchorTouch = t;
@@ -1079,6 +1090,9 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     CGPoint pt = [t locationInView:self];
     CGPoint prevPt = self.lastTouchPt;
     self.lastTouchPt = pt;
+    if (self.topEdgeGuardTouch) {
+        return;
+    }
     if (self.cameraOrbitMode) {
         CGSize b = self.bounds.size;
         CGFloat rawDx = pt.x - self.lastOrbitPt.x, rawDy = pt.y - self.lastOrbitPt.y;
@@ -1156,6 +1170,17 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
                 }
             });
         }
+        return;
+    }
+    if (s2_touch_tool() == 8 && pickIsWorld && !self.draggingLeft && !self.pan1Engaged && moved1 >= 10.0) {
+        /* Inventory tool dragging on lower 3D world strip: promote to buyAnchorTouch so
+         * 2nd-finger rotate (0xBE) and 3-finger cancel work identically across the whole lot. */
+        self.buyAnchorTouch = t;
+        self.buyAnchorStartNs = self.primaryTouchStartNs;
+        self.buyRotateLocked = NO;
+        self.buyCancelled = NO;
+        self.catalogRegionTouch = NO;
+        [self moveCursorFrom:prevPt to:pt];
         return;
     }
     BOOL canPan1 = moved1 >= 14.0 &&
@@ -1303,6 +1328,13 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     self.primaryDragTouch = nil;
     CGPoint pt = t ? [t locationInView:self] : self.startPt;
     CGFloat moved = hypot(pt.x - self.startPt.x, pt.y - self.startPt.y);
+    if (self.topEdgeGuardTouch) {
+        self.topEdgeGuardTouch = NO;
+        if (moved < 10.0) {
+            [self sendTrackedLeftClickAt:self.startPt releaseAfterMs:35];
+        }
+        return;
+    }
     if (self.draggingLeft) {
         [self moveCursorFrom:self.lastTouchPt to:pt];
         if (!self.virtualHoldLeftDown) void_input_mouse_button(0, 0);

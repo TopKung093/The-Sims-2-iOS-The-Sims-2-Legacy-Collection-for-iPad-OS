@@ -176,6 +176,9 @@ s2_analog_out_t s2_ios_analog_stick_eval(double dx, double dy,
                                          double deadzone_frac,
                                          double curve_exp);
 
+/* Returns 1 when a touch starts inside the top system gesture bezel (Control Center / Notification Center). */
+int s2_ios_is_top_system_edge(double y, double view_h, double safe_top);
+
 #ifdef __cplusplus
 }
 #endif

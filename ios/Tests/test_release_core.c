@@ -392,6 +392,14 @@ static void test_virtual_cursor_math_helpers(void) {
     /* Invalid radius returns inactive */
     a = s2_ios_analog_stick_eval(10.0, 10.0, 0.0, 0.15, 1.6);
     CHECK(a.active == 0);
+
+    /* Top system-edge guard (Control Center / Notification Center pull-down) */
+    CHECK(s2_ios_is_top_system_edge(8.0, 1024.0, 0.0) == 1);
+    CHECK(s2_ios_is_top_system_edge(23.9, 1024.0, 0.0) == 1);
+    CHECK(s2_ios_is_top_system_edge(24.0, 1024.0, 0.0) == 0);
+    CHECK(s2_ios_is_top_system_edge(28.0, 1024.0, 24.0) == 1); /* safe_top=24 -> guard=30 */
+    CHECK(s2_ios_is_top_system_edge(31.0, 1024.0, 24.0) == 0);
+    CHECK(s2_ios_is_top_system_edge(10.0, 0.0, 0.0) == 0);
 }
 
 int main(void) {

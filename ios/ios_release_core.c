@@ -574,3 +574,13 @@ s2_analog_out_t s2_ios_analog_stick_eval(double dx, double dy,
     out.active = 1;
     return out;
 }
+
+int s2_ios_is_top_system_edge(double y, double view_h, double safe_top) {
+    if (view_h <= 0.0) return 0;
+    if (safe_top < 0.0) safe_top = 0.0;
+    double guard = safe_top + 6.0;
+    if (guard < 24.0) guard = 24.0;
+    double cap = view_h * 0.12;
+    if (guard > cap) guard = cap;
+    return (y >= 0.0 && y < guard) ? 1 : 0;
+}
