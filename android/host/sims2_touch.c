@@ -459,11 +459,12 @@ static int touch_camera_queue(float dx, float dy, float radians, float zoom, flo
     }
 #endif
     unsigned context = s2_touch_context();
+    unsigned mode = context & ~S2_TOUCH_FOCUSED_TEXT;
     if (!isfinite(dx) || !isfinite(dy) || !isfinite(radians) || !isfinite(zoom) || !isfinite(pitch) || __builtin_fabsf(zoom) > 1 ||
         __builtin_fabsf(pitch) > 1.570797f ||
         __builtin_fabsf(dx) > 1 || __builtin_fabsf(dy) > 1 || __builtin_fabsf(radians) > 3.141593f ||
-        (!dx && !dy && !radians && !zoom && !pitch) || (context != S2_TOUCH_TOWN && context != S2_TOUCH_LIVE &&
-        context != S2_TOUCH_BUY && context != S2_TOUCH_BUILD)) return 0;
+        (!dx && !dy && !radians && !zoom && !pitch) || (mode != S2_TOUCH_TOWN && mode != S2_TOUCH_LIVE &&
+        mode != S2_TOUCH_BUY && mode != S2_TOUCH_BUILD)) return 0;
     struct timespec expiry;
     if (clock_gettime(CLOCK_MONOTONIC, &expiry)) return 0;
     expiry.tv_nsec += 500000000;
@@ -483,8 +484,8 @@ static int touch_camera_queue(float dx, float dy, float radians, float zoom, flo
         if (!serial) ++serial;
         accepted = void_input_touch_barrier(serial);
         if (accepted) {
-            if (ui_command_kind != S2_UI_CAMERA || camera_request.epoch != epoch || camera_request.size != size || camera_request.context != context ||
-                camera_request.absolute)
+            if (ui_command_kind != S2_UI_CAMERA || camera_request.epoch != epoch || camera_request.size != size ||
+                (camera_request.context & ~S2_TOUCH_FOCUSED_TEXT) != mode || camera_request.absolute)
                 memset(&camera_request, 0, sizeof camera_request);
             camera_request.dx = __builtin_fmaxf(-1, __builtin_fminf(1, camera_request.dx + dx));
             camera_request.dy = __builtin_fmaxf(-1, __builtin_fminf(1, camera_request.dy + dy));
@@ -3563,13 +3564,37 @@ void s2_touch_pump(void)
     if(lot_camera&&!strcmp(type,".?AVcTSUserToolStandardAction@@")&&MEM32(tool)==0xA0DE9374u)input|=S2_TOUCH_LIVE;
     else if(!strcmp(type,".?AVcTSUserToolObject@@")&&MEM32(tool)==0xA0DE83FCu&&
         (last_world_context==S2_TOUCH_BUY||last_world_context==S2_TOUCH_BUILD))input|=last_world_context;
+#ifdef __APPLE__
+    else if(lot_camera&&!strcmp(type,".?AVcTSUserToolInventoryObject@@")&&
+        (last_world_context==S2_TOUCH_LIVE||last_world_context==S2_TOUCH_BUY||last_world_context==S2_TOUCH_BUILD))
+        input|=last_world_context;
+#endif
     else if(touch_town_navigation()) input |= S2_TOUCH_TOWN;
     s2_touch_input_context(input);
 #ifdef __ANDROID__
     if (s2_touch_context() & (S2_TOUCH_TOWN | S2_TOUCH_LIVE | S2_TOUCH_BUY | S2_TOUCH_BUILD))
         s2_cheats_sample_testing();
 #endif
-    if (strncmp(type, ".?AVcTSUserTool", 15)) { touch_tool_clear(); return; }
+#ifdef __APPLE__
+    static unsigned inv_diag_ctx = ~0u;
+    static uint32_t inv_diag_tool = 0, inv_diag_vt = 0, inv_diag_obj = ~0u;
+    static int inv_diag_kind = -99;
+#endif
+    if (strncmp(type, ".?AVcTSUserTool", 15)) {
+#ifdef __APPLE__
+        unsigned cur_ctx = s2_touch_context();
+        uint32_t d_vt = (tool && void_vm_readable(tool, 4)) ? MEM32(tool) : 0;
+        if (cur_ctx != inv_diag_ctx || tool != inv_diag_tool || d_vt != inv_diag_vt ||
+            0 != inv_diag_kind || 0 != inv_diag_obj) {
+            inv_diag_ctx = cur_ctx; inv_diag_tool = tool; inv_diag_vt = d_vt;
+            inv_diag_kind = 0; inv_diag_obj = 0;
+            void_log("[inv-diag] ctx=%X tool=%08X vt=%08X type=%s kind=%d obj=%08X",
+                cur_ctx, tool, d_vt, type, 0, 0u);
+        }
+#endif
+        touch_tool_clear();
+        return;
+    }
     uint32_t vtable = MEM32(tool);
     if (tool != shown_pointer || vtable != shown_vtable) {
         shown_pointer = tool; shown_vtable = vtable;
@@ -3586,6 +3611,18 @@ void s2_touch_pump(void)
         if (!++tool_generation) ++tool_generation;
     }
     atomic_store(&shown_tool, (uint64_t)tool_generation << 32 | (unsigned)kind);
+#ifdef __APPLE__
+    {
+        unsigned cur_ctx = s2_touch_context();
+        if (cur_ctx != inv_diag_ctx || tool != inv_diag_tool || vtable != inv_diag_vt ||
+            kind != inv_diag_kind || object != inv_diag_obj) {
+            inv_diag_ctx = cur_ctx; inv_diag_tool = tool; inv_diag_vt = vtable;
+            inv_diag_kind = kind; inv_diag_obj = object;
+            void_log("[inv-diag] ctx=%X tool=%08X vt=%08X type=%s kind=%d obj=%08X",
+                cur_ctx, tool, vtable, type, kind, object);
+        }
+    }
+#endif
     uint32_t height_target = kind == 2 ? touch_height_target(tool) : 0;
     atomic_store(&shown_height_tool, height_target ? atomic_load(&shown_tool) : 0);
     if (object_changed && height_trace_object) {
@@ -5789,11 +5826,11 @@ void s2_touch_barrier(unsigned serial)
         void_regs_save(&saved);
         int applied = 0;
         if (command == S2_UI_SCALE) applied = s2_ui_scale_apply((int)command_value);
-        else if (command == S2_UI_CAMERA && s2_touch_context() == camera_context && camera_absolute) {
+        else if (command == S2_UI_CAMERA && (s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT) == (camera_context & ~S2_TOUCH_FOCUSED_TEXT) && camera_absolute) {
             applied = touch_camera_pose_apply(camera_pose, camera_epoch, camera_size);
             void_log("[camera] camset applied=%d", applied);
         }
-        else if (command == S2_UI_CAMERA && s2_touch_context() == camera_context) applied = touch_camera_apply(camera_dx, camera_dy, camera_radians, camera_zoom, camera_pitch, camera_epoch, camera_size);
+        else if (command == S2_UI_CAMERA && (s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT) == (camera_context & ~S2_TOUCH_FOCUSED_TEXT)) applied = touch_camera_apply(camera_dx, camera_dy, camera_radians, camera_zoom, camera_pitch, camera_epoch, camera_size);
         else if (command == S2_UI_CATALOG) applied = catalog_info == 3 ?
             touch_fling_apply(catalog_x, catalog_y, catalog_amount, catalog_context, catalog_size, catalog_epoch, catalog_owner) :
             touch_catalog_apply(catalog_x, catalog_y, catalog_amount, catalog_info, catalog_context, catalog_size, catalog_epoch);

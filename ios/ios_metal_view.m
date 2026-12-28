@@ -14,9 +14,10 @@ static BOOL is_live_mode(void) {
 }
 
 static BOOL is_inventory_buy_like_mode(void) {
-    if (!is_live_mode()) return NO;
+    unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
     int tool = s2_touch_tool();
-    return (tool == 8 || tool == 2);
+    return (ctx == S2_TOUCH_LIVE && (tool == 8 || tool == 2)) ||
+           (ctx == S2_TOUCH_BUY && tool == 8);
 }
 
 static BOOL is_object_placement_mode(void) {
@@ -742,7 +743,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         /* Both fingers landed together: fall through to normal 2-finger camera tilt/zoom/rotate */
         self.buyAnchorTouch = nil;
     }
-    if (all.count == 2 && self.draggingLeft && self.primaryDragTouch && !self.pan1Engaged && is_lot_mode()) {
+    if (all.count == 2 && self.draggingLeft && self.primaryDragTouch && !self.pan1Engaged &&
+        (is_holding_object() || is_inventory_buy_like_mode() || self.catalogRegionTouch)) {
         uint64_t heldMs = (void_monotonic_ns() - self.primaryTouchStartNs) / 1000000ull;
         CGPoint cur = self.lastTouchPt;
         CGFloat moved = hypot(cur.x - self.startPt.x, cur.y - self.startPt.y);
@@ -1000,45 +1002,69 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         return;
     }
     CGFloat moved1 = hypot(pt.x - self.startPt.x, pt.y - self.startPt.y);
-    BOOL pickIsUI = self.pan1PickDone && (((self.pan1PickResult & 64) != 0) || ((self.pan1PickResult & 3) == 1));
+    BOOL placementMode = is_object_placement_mode();
     BOOL pickIsWorld = self.pan1PickDone && (((self.pan1PickResult & 3) == 2) || ((self.pan1PickResult & 8192) != 0));
-    BOOL inBottomUIBand = (self.startPt.y >= self.bounds.size.height * 0.78);
-    BOOL inCatalog = self.catalogRegionTouch && !pickIsWorld;
+    BOOL pickIsCatalogUI = self.pan1PickDone && (
+        ((self.pan1PickResult & 64) != 0) ||
+        (((self.pan1PickResult & 3) == 1) && !(self.pan1PickResult & 8192) && (self.startPt.y >= self.bounds.size.height * 0.62))
+    );
+    BOOL inBottomZone = (self.startPt.y >= self.bounds.size.height * 0.62);
+    BOOL inCatalog = placementMode && !pickIsWorld && pickIsCatalogUI;
+    static uint32_t lastDiagSeq = UINT32_MAX;
     if (inCatalog && !self.draggingLeft && !is_holding_object()) {
         if (moved1 >= 10.0) {
-            /* Drag out of Catalog/Inventory: send a pickup click (LeftDown -> 25ms -> LeftUp)
-             * and promote to buyAnchorTouch instead of holding draggingLeft. */
+            /* Drag out of Catalog/Inventory: send clean pickup click (LeftDown -> 25ms -> LeftUp)
+             * without moving cursor while LeftDown is held, then move to lastTouchPt. */
+            uint32_t seq = self.touchSeq;
             [self warpCursorTo:self.startPt];
             void_input_mouse_button(0, 1);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                void_input_mouse_button(0, 0);
-            });
             self.draggingLeft = NO;
             self.buyAnchorTouch = t;
             self.buyAnchorStartNs = void_monotonic_ns();
             self.buyRotateLocked = NO;
             self.buyCancelled = NO;
             self.catalogRegionTouch = NO;
-            [self moveCursorFrom:self.startPt to:pt];
+            if (self.touchSeq != lastDiagSeq) {
+                lastDiagSeq = self.touchSeq;
+                ilog("[inv-touch] ctx=%X tool=%d pickDone=%d pick=%d inCatalog=%d pan1=%d buyAnchor=%d",
+                     s2_touch_context(), s2_touch_tool(), self.pan1PickDone, self.pan1PickResult,
+                     inCatalog, 0, self.buyAnchorTouch != nil);
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                void_input_mouse_button(0, 0);
+                if (self.touchSeq == seq && self.buyAnchorTouch) {
+                    [self moveCursorFrom:self.startPt to:self.lastTouchPt];
+                }
+            });
         }
         return;
     }
-    if (moved1 >= 14.0 && !is_holding_object() && !inCatalog && is_pan1_allowed_state()) {
-        BOOL pickAllowsWorldPan =
-            pickIsWorld ||
-            (self.pan1PickDone && !pickIsUI) ||
-            (!self.pan1PickDone && !inBottomUIBand);
-        if (pickAllowsWorldPan) {
-            if (self.draggingLeft) {
-                void_input_mouse_button(0, 0);
-                self.draggingLeft = NO;
-            }
-            self.pan1Engaged = YES;
-            self.pan1LastNorm = [self normPoint:pt];
-            s2_touch_camera_contact(1);
-            ilog("[pan1] 1-finger camera pan engaged (pick=%d done=%d)", self.pan1PickResult, self.pan1PickDone);
-            return;
+    BOOL canPan1 = moved1 >= 14.0 &&
+        !is_holding_object() &&
+        !inCatalog &&
+        is_pan1_allowed_state() &&
+        (self.pan1PickDone ? (pickIsWorld || !pickIsCatalogUI) : (!inBottomZone || !placementMode));
+    if (canPan1) {
+        if (self.draggingLeft) {
+            void_input_mouse_button(0, 0);
+            self.draggingLeft = NO;
         }
+        self.pan1Engaged = YES;
+        self.pan1LastNorm = [self normPoint:pt];
+        s2_touch_camera_contact(1);
+        if (self.touchSeq != lastDiagSeq) {
+            lastDiagSeq = self.touchSeq;
+            ilog("[inv-touch] ctx=%X tool=%d pickDone=%d pick=%d inCatalog=%d pan1=%d buyAnchor=%d",
+                 s2_touch_context(), s2_touch_tool(), self.pan1PickDone, self.pan1PickResult,
+                 inCatalog, 1, self.buyAnchorTouch != nil);
+        }
+        return;
+    }
+    if (moved1 >= 14.0 && self.touchSeq != lastDiagSeq) {
+        lastDiagSeq = self.touchSeq;
+        ilog("[inv-touch] ctx=%X tool=%d pickDone=%d pick=%d inCatalog=%d pan1=%d buyAnchor=%d",
+             s2_touch_context(), s2_touch_tool(), self.pan1PickDone, self.pan1PickResult,
+             inCatalog, 0, self.buyAnchorTouch != nil);
     }
     [self moveCursorFrom:prevPt to:pt];
 }
