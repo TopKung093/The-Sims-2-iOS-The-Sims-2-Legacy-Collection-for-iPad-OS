@@ -157,6 +157,12 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @property (nonatomic, assign) BOOL catalogRegionTouch;
 @property (nonatomic, assign) BOOL pickupClickPending;
 @property (nonatomic, assign) uint32_t pickupClickSeq;
+@property (nonatomic, assign) BOOL pendingAutoLeftUp;
+@property (nonatomic, assign) uint32_t pendingAutoLeftUpSeq;
+@property (nonatomic, assign) BOOL pendingAutoRightUp;
+@property (nonatomic, assign) uint32_t pendingAutoRightUpSeq;
+@property (nonatomic, assign) BOOL virtualHoldLeftDown;
+@property (nonatomic, copy) void (^onVirtualHoldChanged)(BOOL held);
 @property (nonatomic, assign) CGPoint lastTouchPt;
 @property (nonatomic, strong) dispatch_queue_t pickQueue;
 @property (nonatomic, assign) BOOL pan2Engaged;
@@ -195,6 +201,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 - (void)resetTouchState;
 - (void)syncInventoryBuyLikeMode;
 - (void)clearCheatPreview;
+- (void)setVirtualHoldLeftDownState:(BOOL)hold;
+- (void)releaseVirtualHoldIfNeeded;
 @end
 
 @implementation Sims2MetalView
@@ -389,6 +397,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     if (pct < 25) pct = 25;
     if (pct > 100) pct = 100;
     self.renderScalePct = pct;
+    self.lastSentRenderScalePct = -1;
     [self updateDrawableSize];
 }
 
@@ -423,7 +432,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         g_window_serial++;
     }
     pthread_mutex_unlock(&g_win_lock);
-    if (self.lastSentRenderScalePct != pct) {
+    if (self.lastSentRenderScalePct != pct || s2_render_scale() != pct) {
         self.lastSentRenderScalePct = pct;
         s2_ios_set_render_scale(pct);
     }
@@ -471,13 +480,80 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     [self mapPoint:prevPt toX:&x0 y:&y0];
     [self mapPoint:pt toX:&x1 y:&y1];
-    if (x1 != x0 || y1 != y0) {
-        /* Set cursor to (x0, y0) before relative move so void_input_mouse_move lands at (x1, y1) without doubling the delta. */
-        void_input_set_cursor(x0, y0);
-        void_input_mouse_move(x1 - x0, y1 - y0);
+    /* Single-lock atomic move: clamps both endpoints against live screen size and never doubles the delta. */
+    void_input_mouse_move_to(x0, y0, x1, y1);
+}
+
+- (void)scheduleAutoButtonUp:(int)btn afterMs:(int64_t)ms {
+    __weak typeof(self) weakSelf = self;
+    if (btn == 0) {
+        if (self.virtualHoldLeftDown) return;
+        uint32_t seq = ++self.pendingAutoLeftUpSeq;
+        self.pendingAutoLeftUp = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            Sims2MetalView *ss = weakSelf;
+            if (!ss || ss.pendingAutoLeftUpSeq != seq || !ss.pendingAutoLeftUp) return;
+            ss.pendingAutoLeftUp = NO;
+            if (!ss.virtualHoldLeftDown) {
+                void_input_mouse_button(0, 0);
+            }
+        });
+    } else if (btn == 1) {
+        uint32_t seq = ++self.pendingAutoRightUpSeq;
+        self.pendingAutoRightUp = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            Sims2MetalView *ss = weakSelf;
+            if (!ss || ss.pendingAutoRightUpSeq != seq || !ss.pendingAutoRightUp) return;
+            ss.pendingAutoRightUp = NO;
+            void_input_mouse_button(1, 0);
+        });
+    }
+}
+
+- (void)flushPendingAutoButtonUps {
+    if (self.pendingAutoLeftUp) {
+        self.pendingAutoLeftUpSeq++;
+        self.pendingAutoLeftUp = NO;
+        if (!self.virtualHoldLeftDown) {
+            void_input_mouse_button(0, 0);
+        }
+    }
+    if (self.pendingAutoRightUp) {
+        self.pendingAutoRightUpSeq++;
+        self.pendingAutoRightUp = NO;
+        void_input_mouse_button(1, 0);
+    }
+}
+
+- (void)setVirtualHoldLeftDownState:(BOOL)hold {
+    if (self.virtualHoldLeftDown == hold) return;
+    if (hold) {
+        /* Cancel any pending auto-release so normal taps cannot drop the Touchpad Hold. */
+        self.pendingAutoLeftUpSeq++;
+        self.pendingAutoLeftUp = NO;
+        self.virtualHoldLeftDown = YES;
+        void_input_mouse_button(0, 1);
     } else {
-        void_input_set_cursor(x1, y1);
-        void_input_mouse_warp(x1, y1);
+        self.virtualHoldLeftDown = NO;
+        self.pendingAutoLeftUpSeq++;
+        self.pendingAutoLeftUp = NO;
+        void_input_mouse_button(0, 0);
+    }
+    if (self.onVirtualHoldChanged) self.onVirtualHoldChanged(hold);
+}
+
+- (void)releaseVirtualHoldIfNeeded {
+    if (self.virtualHoldLeftDown) {
+        [self setVirtualHoldLeftDownState:NO];
+    }
+}
+
+- (void)sendTrackedLeftClickAt:(CGPoint)pt releaseAfterMs:(int64_t)ms {
+    [self flushPendingAutoButtonUps];
+    [self warpCursorTo:pt];
+    if (!self.virtualHoldLeftDown) {
+        void_input_mouse_button(0, 1);
+        [self scheduleAutoButtonUp:0 afterMs:ms];
     }
 }
 
@@ -485,7 +561,9 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     if (self.pickupClickPending) {
         self.pickupClickSeq++;
         self.pickupClickPending = NO;
-        void_input_mouse_button(0, 0);
+        if (!self.virtualHoldLeftDown) {
+            void_input_mouse_button(0, 0);
+        }
     }
 }
 
@@ -526,6 +604,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 - (void)resetTouchState {
     self.touchSeq++;
     [self releasePendingPickupClickIfNeeded];
+    [self flushPendingAutoButtonUps];
     if (self.pointerButtonDown) {
         void_input_mouse_button(self.pointerButtonIndex, 0);
         self.pointerButtonDown = NO;
@@ -540,6 +619,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         void_input_mouse_button(0, 0);
         self.draggingLeft = NO;
     }
+    [self releaseVirtualHoldIfNeeded];
     self.primaryDragTouch = nil;
     self.secondFingerTouch = nil;
     if (self.cameraOrbitMode) s2_touch_camera_contact(0);
@@ -580,6 +660,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     self.rot2Used = NO;
     if (!didRotateCam && tapMs < 250 && tapMoved < 15.0) {
+        /* Finish any in-flight pickup click before warping and rotating so LeftDown is never held during 0xBE. */
+        [self releasePendingPickupClickIfNeeded];
         if (allowUnfreeze && !self.buyCancelled) {
             unfreeze_held_object();
         }
@@ -1061,12 +1143,16 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
                      s2_touch_context(), s2_touch_tool(), self.pan1PickDone, self.pan1PickResult,
                      inCatalog, 0, self.buyAnchorTouch != nil);
             }
+            __weak typeof(self) weakSelf = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                if (self.pickupClickSeq != pseq || !self.pickupClickPending) return;
-                self.pickupClickPending = NO;
-                void_input_mouse_button(0, 0);
-                if (self.touchSeq == seq && self.buyAnchorTouch) {
-                    [self moveCursorFrom:self.startPt to:self.lastTouchPt];
+                Sims2MetalView *ss = weakSelf;
+                if (!ss || ss.pickupClickSeq != pseq || !ss.pickupClickPending) return;
+                ss.pickupClickPending = NO;
+                if (!ss.virtualHoldLeftDown) {
+                    void_input_mouse_button(0, 0);
+                }
+                if (ss.touchSeq == seq && ss.buyAnchorTouch) {
+                    [ss moveCursorFrom:ss.startPt to:ss.lastTouchPt];
                 }
             });
         }
@@ -1143,35 +1229,27 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         unfreeze_held_object();
         if (wasRot) {
             [self warpCursorTo:pt];
-            void_input_mouse_button(0, 0);
+            if (!self.virtualHoldLeftDown) void_input_mouse_button(0, 0);
             ilog("[buy] anchor lifted -> placed after rotation");
         } else if (flushedPickup) {
             /* Quick flick out of Catalog/Inventory before 25ms pickup completed:
-             * finish pickup LeftUp first, then click at pt so Down/Up never overlap. */
+             * finish pickup LeftUp first, then click at pt only if touchSeq is still current. */
             if (moved >= 10.0) {
+                uint32_t seq = self.touchSeq;
+                __weak typeof(self) weakSelf = self;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(16 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    [self warpCursorTo:pt];
-                    void_input_mouse_button(0, 1);
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                        void_input_mouse_button(0, 0);
-                    });
+                    Sims2MetalView *ss = weakSelf;
+                    if (!ss || ss.touchSeq != seq) return;
+                    [ss sendTrackedLeftClickAt:pt releaseAfterMs:40];
                 });
             }
         } else if (moved < 10.0) {
             /* Clean immediate Left Click at exact tap coordinates (works for color swatches,
              * switching catalog items, Hand Tool button, or tapping the 3D floor to place the held object). */
-            [self warpCursorTo:self.startPt];
-            void_input_mouse_button(0, 1);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                void_input_mouse_button(0, 0);
-            });
+            [self sendTrackedLeftClickAt:self.startPt releaseAfterMs:35];
         } else {
             /* Dragged held object across 3D floor: lock to lastTouchPt and click immediately (no 16ms delay). */
-            [self warpCursorTo:pt];
-            void_input_mouse_button(0, 1);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                void_input_mouse_button(0, 0);
-            });
+            [self sendTrackedLeftClickAt:pt releaseAfterMs:40];
         }
         return;
     }
@@ -1189,12 +1267,11 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         if (remaining == 0) {
             uint64_t elapsedMs = (void_monotonic_ns() - self.twoFingerStartNs) / 1000000ull;
             if (!self.pan2Engaged && !self.pinch2Engaged && !self.rot2Used && !self.tilt2Used && !self.suppressTap2 && elapsedMs < 300) {
+                [self flushPendingAutoButtonUps];
                 [self warpCursorTo:self.pan2StartCenter];
                 void_input_mouse_button(1, 1);
+                [self scheduleAutoButtonUp:1 afterMs:35];
                 ilog("[tap2] right click (%d ms)", (int)elapsedMs);
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    void_input_mouse_button(1, 0);
-                });
             }
             [self endAllCameraGestures];
             self.multiTouchActive = NO;
@@ -1228,16 +1305,12 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     CGFloat moved = hypot(pt.x - self.startPt.x, pt.y - self.startPt.y);
     if (self.draggingLeft) {
         [self moveCursorFrom:self.lastTouchPt to:pt];
-        void_input_mouse_button(0, 0);
+        if (!self.virtualHoldLeftDown) void_input_mouse_button(0, 0);
         self.draggingLeft = NO;
     } else {
         /* Direct Tap: immediately send a clean Left Click at the exact tap coordinates. */
         CGPoint clickPt = (moved < 10.0) ? self.startPt : pt;
-        [self warpCursorTo:clickPt];
-        void_input_mouse_button(0, 1);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            void_input_mouse_button(0, 0);
-        });
+        [self sendTrackedLeftClickAt:clickPt releaseAfterMs:35];
     }
 }
 

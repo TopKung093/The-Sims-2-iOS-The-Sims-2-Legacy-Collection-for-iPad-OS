@@ -326,6 +326,35 @@ void void_input_mouse_move(int dx, int dy)
     pthread_mutex_unlock(&input_lock);
 }
 
+void void_input_mouse_move_to(int x0, int y0, int x1, int y1)
+{
+    pthread_mutex_lock(&input_lock);
+    int w = screen_w, h = screen_h;
+    if (w <= 0 || h <= 0) {
+        pthread_mutex_unlock(&input_lock);
+        return;
+    }
+    int cx0 = x0 < 0 ? 0 : (x0 >= w ? w - 1 : x0);
+    int cy0 = y0 < 0 ? 0 : (y0 >= h ? h - 1 : y0);
+    int cx1 = x1 < 0 ? 0 : (x1 >= w ? w - 1 : x1);
+    int cy1 = y1 < 0 ? 0 : (y1 >= h ? h - 1 : y1);
+    int dx = cx1 - cx0;
+    int dy = cy1 - cy0;
+#ifdef VOID_HAS_CASTAWAY
+    if (s2_is_castaway()) ++pointer_generation;
+#endif
+    cursor_x = cx1;
+    cursor_y = cy1;
+    if (dx || dy) {
+        mouse_dx += dx;
+        mouse_dy += dy;
+        if (dx) ring_push(&mouse_ring, 0, (uint32_t)dx);     /* DIMOFS_X */
+        if (dy) ring_push(&mouse_ring, 4, (uint32_t)dy);     /* DIMOFS_Y */
+    }
+    pend(0x0200u, mouse_key_state(), ((uint32_t)(cursor_y & 0xFFFF) << 16) | (uint32_t)(cursor_x & 0xFFFF));
+    pthread_mutex_unlock(&input_lock);
+}
+
 void void_input_mouse_warp(int x, int y)
 {
     pthread_mutex_lock(&input_lock);

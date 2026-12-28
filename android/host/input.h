@@ -48,6 +48,7 @@ void void_cs_post_input(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 void void_input_key(uint32_t vk, int down);
 int void_input_text(const uint16_t *text, uint32_t length);
 void void_input_mouse_move(int dx, int dy);
+void void_input_mouse_move_to(int x0, int y0, int x1, int y1); /* single-lock clamped move from (x0,y0) to (x1,y1) */
 void void_input_mouse_warp(int x, int y);   /* cursor only: no DirectInput motion */
 void void_input_mouse_button(int button, int down);
 void void_input_mouse_wheel(int delta);

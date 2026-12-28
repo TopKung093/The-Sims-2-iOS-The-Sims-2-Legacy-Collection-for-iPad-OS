@@ -149,6 +149,33 @@ void s2_tsm_touch_ended(s2_touch_sm_t *sm, uintptr_t touch_id, int x, int y,
 
 void s2_tsm_touch_cancelled(s2_touch_sm_t *sm, s2_touch_action_list_t *out);
 
+/* --------------------------------------------------------------------------
+ * Part 7: Virtual Cursor (Touchpad & Analog Stick) Math Helpers
+ * -------------------------------------------------------------------------- */
+typedef struct {
+    float nx;   /* normalized X velocity/direction [-1, 1] after deadzone & curve */
+    float ny;   /* normalized Y velocity/direction [-1, 1] after deadzone & curve */
+    float mag;  /* curved magnitude [0, 1] */
+    int active; /* 1 when outside deadzone, 0 otherwise */
+} s2_analog_out_t;
+
+/* Exact inverse of s2_ios_map_touch_to_game for rendering the virtual cursor overlay. */
+void s2_ios_map_game_to_touch(int gx, int gy,
+                              int game_w, int game_h,
+                              double view_w, double view_h,
+                              double *out_vx, double *out_vy);
+
+/* Overflow-safe clamped relative cursor step in [0, game_w - 1] x [0, game_h - 1]. */
+void s2_ios_clamp_move(int cur_x, int cur_y, int dx, int dy,
+                       int game_w, int game_h,
+                       int *out_x, int *out_y);
+
+/* Radial deadzone + smooth power curve evaluation for the virtual analog stick. */
+s2_analog_out_t s2_ios_analog_stick_eval(double dx, double dy,
+                                         double max_radius,
+                                         double deadzone_frac,
+                                         double curve_exp);
+
 #ifdef __cplusplus
 }
 #endif

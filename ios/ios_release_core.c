@@ -491,3 +491,86 @@ void s2_tsm_touch_ended(s2_touch_sm_t *sm, uintptr_t touch_id, int x, int y,
 void s2_tsm_touch_cancelled(s2_touch_sm_t *sm, s2_touch_action_list_t *out) {
     s2_tsm_reset(sm, out);
 }
+
+/* --------------------------------------------------------------------------
+ * Part 7: Virtual Cursor (Touchpad & Analog Stick) Math Helpers
+ * -------------------------------------------------------------------------- */
+void s2_ios_map_game_to_touch(int gx, int gy,
+                              int game_w, int game_h,
+                              double view_w, double view_h,
+                              double *out_vx, double *out_vy) {
+    if (!out_vx || !out_vy) return;
+    if (view_w <= 0.0 || view_h <= 0.0 || game_w <= 0 || game_h <= 0) {
+        *out_vx = 0.0;
+        *out_vy = 0.0;
+        return;
+    }
+    if (gx < 0) gx = 0;
+    if (gx >= game_w) gx = game_w - 1;
+    if (gy < 0) gy = 0;
+    if (gy >= game_h) gy = game_h - 1;
+
+    double sx = view_w / (double)game_w;
+    double sy = view_h / (double)game_h;
+    double scale = (sx < sy) ? sx : sy;
+    double fw = (double)game_w * scale;
+    double fh = (double)game_h * scale;
+    double ox = 0.0, oy = 0.0;
+    if (fw + 2.0 >= view_w && fh + 2.0 >= view_h) {
+        fw = view_w;
+        fh = view_h;
+    } else {
+        ox = (view_w - fw) * 0.5;
+        oy = (view_h - fh) * 0.5;
+    }
+    double fx = game_w > 1 ? (double)gx / (double)(game_w - 1) : 0.0;
+    double fy = game_h > 1 ? (double)gy / (double)(game_h - 1) : 0.0;
+    *out_vx = ox + fx * fw;
+    *out_vy = oy + fy * fh;
+}
+
+void s2_ios_clamp_move(int cur_x, int cur_y, int dx, int dy,
+                       int game_w, int game_h,
+                       int *out_x, int *out_y) {
+    if (!out_x || !out_y) return;
+    if (game_w <= 0 || game_h <= 0) {
+        *out_x = 0;
+        *out_y = 0;
+        return;
+    }
+    int64_t nx = (int64_t)cur_x + (int64_t)dx;
+    int64_t ny = (int64_t)cur_y + (int64_t)dy;
+    int64_t max_x = (int64_t)(game_w - 1);
+    int64_t max_y = (int64_t)(game_h - 1);
+    if (nx < 0) nx = 0;
+    if (nx > max_x) nx = max_x;
+    if (ny < 0) ny = 0;
+    if (ny > max_y) ny = max_y;
+    *out_x = (int)nx;
+    *out_y = (int)ny;
+}
+
+s2_analog_out_t s2_ios_analog_stick_eval(double dx, double dy,
+                                         double max_radius,
+                                         double deadzone_frac,
+                                         double curve_exp) {
+    s2_analog_out_t out = { 0.0f, 0.0f, 0.0f, 0 };
+    if (max_radius <= 0.0) return out;
+    if (deadzone_frac < 0.0) deadzone_frac = 0.0;
+    if (deadzone_frac >= 0.95) deadzone_frac = 0.95;
+    if (curve_exp <= 0.0) curve_exp = 1.0;
+
+    double dist = hypot(dx, dy);
+    double raw = dist / max_radius;
+    if (raw <= deadzone_frac || dist <= 1e-9) {
+        return out;
+    }
+    if (raw > 1.0) raw = 1.0;
+    double remapped = (raw - deadzone_frac) / (1.0 - deadzone_frac);
+    double curved = pow(remapped, curve_exp);
+    out.nx = (float)((dx / dist) * curved);
+    out.ny = (float)((dy / dist) * curved);
+    out.mag = (float)curved;
+    out.active = 1;
+    return out;
+}

@@ -650,7 +650,14 @@ __attribute__((weak)) const char *void_app_cache_dir(void) { return ""; }   /* a
 
 #define PROGRAM_CACHE_MAGIC 0x42503253u   /* "S2PB" */
 #define PROGRAM_CACHE_VERSION 1u
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+#define PROGRAM_CACHE_LIMIT (96u << 20)   /* matches iOS 96 MB startup trim */
+#else
 #define PROGRAM_CACHE_LIMIT (256u << 20)  /* bytes written per session at most */
+#endif
 typedef struct { uint32_t magic, version; uint64_t a, b; uint32_t format, length; } program_cache_header;
 static int program_cache_state;           /* 0 untried, 1 on, -1 off */
 static char program_cache_dir[600];

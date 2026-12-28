@@ -1,5 +1,6 @@
 #include "host.h"
 #include <AudioToolbox/AudioToolbox.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -22,9 +23,26 @@ static _Atomic uint32_t fifo_write_idx = 0;
 static _Atomic int running = 0;
 static _Atomic int audio_paused = 0;
 static _Atomic int urgent_set = 0;
+static _Atomic uint32_t wake_epoch = 0;
 static pthread_mutex_t aq_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t wait_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wait_cond = PTHREAD_COND_INITIALIZER;
+
+static inline void wake_waiters_locked(void) {
+    atomic_fetch_add_explicit(&wake_epoch, 1u, memory_order_release);
+    pthread_mutex_lock(&wait_lock);
+    pthread_cond_broadcast(&wait_cond);
+    pthread_mutex_unlock(&wait_lock);
+}
+
+static inline void wake_waiters_rt(void) {
+    /* Non-blocking RT callback path: bump epoch unconditionally, then trylock to signal. */
+    atomic_fetch_add_explicit(&wake_epoch, 1u, memory_order_release);
+    if (pthread_mutex_trylock(&wait_lock) == 0) {
+        pthread_cond_signal(&wait_cond);
+        pthread_mutex_unlock(&wait_lock);
+    }
+}
 
 static inline uint32_t fifo_avail(void) {
     uint32_t w = atomic_load_explicit(&fifo_write_idx, memory_order_acquire);
@@ -60,7 +78,7 @@ static void aq_callback(void *user, AudioQueueRef queue, AudioQueueBufferRef buf
     buf->mAudioDataByteSize = frames_needed * 4;
     if (atomic_load(&running)) {
         AudioQueueEnqueueBuffer(queue, buf, 0, NULL);
-        pthread_cond_signal(&wait_cond);
+        wake_waiters_rt();
     }
 }
 
@@ -79,10 +97,10 @@ void ios_audio_set_paused(int paused) {
             if (st != noErr) {
                 void_log("[audio] AudioQueueStart resume error=%d", (int)st);
             }
-            pthread_cond_broadcast(&wait_cond);
         }
     }
     pthread_mutex_unlock(&aq_lock);
+    wake_waiters_locked();
 }
 
 uint32_t void_audio_open(uint32_t min_rate, uint32_t max_rate) {
@@ -159,7 +177,7 @@ void void_audio_close(void) {
         return;
     }
     atomic_store(&running, 0);
-    pthread_cond_broadcast(&wait_cond);
+    wake_waiters_locked();
     AudioQueueStop(aq, true);
     AudioQueueDispose(aq, true);
     aq = NULL;
@@ -171,22 +189,39 @@ int void_audio_wait(uint32_t timeout_ms) {
     if (!atomic_exchange(&urgent_set, 1)) {
         void_machine_urgent(1);
     }
-    if (!atomic_load(&running)) {
+    if (!atomic_load_explicit(&running, memory_order_acquire)) {
         usleep(10000);
         void_blocking_end();
         return 0;
     }
-    if (fifo_avail() < 2048u) {
-        void_blocking_end();
-        return 1;
-    }
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += timeout_ms / 1000;
-    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    struct timespec now, end_ts;
+    clock_gettime(CLOCK_REALTIME, &now);
+    end_ts = now;
+    end_ts.tv_sec += timeout_ms / 1000u;
+    end_ts.tv_nsec += (long)(timeout_ms % 1000u) * 1000000L;
+    if (end_ts.tv_nsec >= 1000000000L) { end_ts.tv_sec++; end_ts.tv_nsec -= 1000000000L; }
+
+    uint32_t seen_epoch = atomic_load_explicit(&wake_epoch, memory_order_acquire);
     pthread_mutex_lock(&wait_lock);
-    pthread_cond_timedwait(&wait_cond, &wait_lock, &ts);
+    while (atomic_load_explicit(&running, memory_order_acquire) &&
+           (atomic_load_explicit(&audio_paused, memory_order_acquire) || fifo_avail() >= 2048u) &&
+           atomic_load_explicit(&wake_epoch, memory_order_acquire) == seen_epoch) {
+        clock_gettime(CLOCK_REALTIME, &now);
+        if (now.tv_sec > end_ts.tv_sec ||
+            (now.tv_sec == end_ts.tv_sec && now.tv_nsec >= end_ts.tv_nsec)) {
+            break;
+        }
+        /* Bound each wait slice to 10ms so a contended trylock in the RT callback never stalls for timeout_ms. */
+        struct timespec slice_ts = now;
+        slice_ts.tv_nsec += 10000000L;
+        if (slice_ts.tv_nsec >= 1000000000L) { slice_ts.tv_sec++; slice_ts.tv_nsec -= 1000000000L; }
+        if (slice_ts.tv_sec > end_ts.tv_sec ||
+            (slice_ts.tv_sec == end_ts.tv_sec && slice_ts.tv_nsec > end_ts.tv_nsec)) {
+            slice_ts = end_ts;
+        }
+        int rc = pthread_cond_timedwait(&wait_cond, &wait_lock, &slice_ts);
+        if (rc != 0 && rc != ETIMEDOUT) break;
+    }
     pthread_mutex_unlock(&wait_lock);
     void_blocking_end();
     return void_audio_want() > 0 ? 1 : 0;
@@ -221,7 +256,7 @@ uint32_t void_audio_pending_ms(void) {
 }
 
 void void_audio_wake(void) {
-    pthread_cond_broadcast(&wait_cond);
+    wake_waiters_locked();
 }
 
 void void_audio_blocked_by(uint32_t owner, uint64_t ns) { (void)owner; (void)ns; }

@@ -334,12 +334,73 @@ static void test_save_paths_and_atomic_flush(void) {
     rmdir(tmp_dir);
 }
 
+static void test_virtual_cursor_math_helpers(void) {
+    g_tests_run++;
+
+    /* Inverse mapping round-trip across iPad full screen, pillarbox, and letterbox */
+    double vx = -1.0, vy = -1.0;
+    s2_ios_map_game_to_touch(0, 0, 2732, 2048, 1366.0, 1024.0, &vx, &vy);
+    CHECK(vx == 0.0 && vy == 0.0);
+
+    s2_ios_map_game_to_touch(2731, 2047, 2732, 2048, 1366.0, 1024.0, &vx, &vy);
+    CHECK(vx > 1365.9 && vx <= 1366.0 && vy > 1023.9 && vy <= 1024.0);
+
+    /* iPhone 4:3 pillarboxed mode (932x430 -> 1720x1290): center & left/right edges */
+    s2_ios_map_game_to_touch(0, 645, 1720, 1290, 932.0, 430.0, &vx, &vy);
+    CHECK(vx > 179.0 && vx < 180.0); /* (932 - 573.33) / 2 = 179.33 */
+    s2_ios_map_game_to_touch(860, 645, 1720, 1290, 932.0, 430.0, &vx, &vy);
+    CHECK(vx > 465.5 && vx < 466.5 && vy > 214.5 && vy < 215.5);
+
+    /* iPad 16:9 letterboxed mode (1366x1024 -> 2732x1536): top edge > 0 */
+    s2_ios_map_game_to_touch(1366, 0, 2732, 1536, 1366.0, 1024.0, &vx, &vy);
+    CHECK(vx > 682.5 && vx < 683.5 && vy > 127.5 && vy < 128.5);
+
+    /* Invalid dimensions safely return (0, 0) */
+    s2_ios_map_game_to_touch(10, 10, 0, 100, 500.0, 500.0, &vx, &vy);
+    CHECK(vx == 0.0 && vy == 0.0);
+
+    /* Overflow-safe clamped relative cursor moves */
+    int ox = -1, oy = -1;
+    s2_ios_clamp_move(100, 200, 25, -50, 1280, 720, &ox, &oy);
+    CHECK(ox == 125 && oy == 150);
+    s2_ios_clamp_move(5, 5, -100, -100, 1280, 720, &ox, &oy);
+    CHECK(ox == 0 && oy == 0);
+    s2_ios_clamp_move(1270, 710, 100, 100, 1280, 720, &ox, &oy);
+    CHECK(ox == 1279 && oy == 719);
+    s2_ios_clamp_move(1000, 500, 0x7FFFFFFF, -0x7FFFFFFF, 1280, 720, &ox, &oy);
+    CHECK(ox == 1279 && oy == 0);
+    s2_ios_clamp_move(100, 100, 10, 10, 0, 0, &ox, &oy);
+    CHECK(ox == 0 && oy == 0);
+
+    /* Analog stick deadzone + curve */
+    s2_analog_out_t a;
+    a = s2_ios_analog_stick_eval(0.0, 0.0, 38.0, 0.15, 1.6);
+    CHECK(a.active == 0 && a.mag == 0.0f && a.nx == 0.0f && a.ny == 0.0f);
+
+    /* Inside 15% deadzone (5.0 / 38.0 = 0.131 < 0.15) */
+    a = s2_ios_analog_stick_eval(5.0, 0.0, 38.0, 0.15, 1.6);
+    CHECK(a.active == 0 && a.mag == 0.0f);
+
+    /* Mid deflection vs full deflection: strictly monotonic curve */
+    s2_analog_out_t mid = s2_ios_analog_stick_eval(21.85, 0.0, 38.0, 0.15, 1.6);
+    CHECK(mid.active == 1 && mid.nx > 0.0f && mid.ny == 0.0f && mid.mag > 0.25f && mid.mag < 0.40f);
+
+    /* Beyond max radius clamps cleanly to magnitude 1.0 */
+    a = s2_ios_analog_stick_eval(0.0, -80.0, 38.0, 0.15, 1.6);
+    CHECK(a.active == 1 && a.mag > 0.999f && a.mag <= 1.001f && a.nx == 0.0f && a.ny < -0.999f);
+
+    /* Invalid radius returns inactive */
+    a = s2_ios_analog_stick_eval(10.0, 10.0, 0.0, 0.15, 1.6);
+    CHECK(a.active == 0);
+}
+
 int main(void) {
     test_touch_inventory_drag_and_rotate();
     test_touch_placed_object_cancel_and_mode_switch();
     test_upscaling_coords_and_framegen();
     test_toolbar_autohide_timer();
     test_save_paths_and_atomic_flush();
+    test_virtual_cursor_math_helpers();
     printf("PASS: %d test suites, %d assertions passed with 0 failures.\n", g_tests_run, g_assertions);
     return 0;
 }

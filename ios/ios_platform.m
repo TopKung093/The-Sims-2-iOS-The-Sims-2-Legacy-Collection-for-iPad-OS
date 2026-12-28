@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <AVFoundation/AVFoundation.h>
+#import <objc/message.h>
 #include "host.h"
 #include "input.h"
 #include "sims2_settings.h"
@@ -44,6 +45,7 @@ static _Atomic int g_game_started = 0;
 static _Atomic uint64_t g_audio_pause_state = 0, g_preview_touch_state = 0;
 static _Atomic int g_memory_trim_pending = 0;
 static _Atomic int g_bg_trim_done = 0;
+static _Atomic int g_bg_flush_done = 0;
 /* Set while the app is resigning active / backgrounded (e.g. top-edge swipe on iPadOS): the render
  * thread must not encode, present or commit anything, so the window surface is withheld. */
 static _Atomic int g_isAppSuspended = 0;
@@ -432,8 +434,36 @@ static void start_game_once(void) {
     });
 }
 
+@interface Sims2DisplayLinkProxy : NSObject
+@property (nonatomic, weak) id target;
+@property (nonatomic, assign) SEL selector;
+- (instancetype)initWithTarget:(id)target selector:(SEL)selector;
+- (void)handleTick:(CADisplayLink *)link;
+@end
+
+@implementation Sims2DisplayLinkProxy
+- (instancetype)initWithTarget:(id)target selector:(SEL)selector {
+    if ((self = [super init])) {
+        _target = target;
+        _selector = selector;
+    }
+    return self;
+}
+- (void)handleTick:(CADisplayLink *)link {
+    id t = self.target;
+    if (!t || !self.selector) {
+        [link invalidate];
+        return;
+    }
+    if ([t respondsToSelector:self.selector]) {
+        ((void (*)(id, SEL, CADisplayLink *))objc_msgSend)(t, self.selector, link);
+    }
+}
+@end
+
 #import "ios_metalfx.m"
 #import "ios_metal_view.m"
+#import "ios_virtual_cursor.m"
 
 @interface Sims2ViewController : UIViewController <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIVisualEffectView *toolbarContainer;
@@ -442,7 +472,14 @@ static void start_game_once(void) {
 @property (nonatomic, strong) UIButton *cheatsBtn;
 @property (nonatomic, strong) UIButton *gfxBtn;
 @property (nonatomic, strong) UIButton *perfBtn;
+@property (nonatomic, strong) UIButton *padBtn;
+@property (nonatomic, strong) UIButton *stickBtn;
 @property (nonatomic, strong) UIButton *toggleBtn;
+@property (nonatomic, strong) Sims2CursorOverlayView *cursorOverlay;
+@property (nonatomic, strong) Sims2TouchpadPanelView *touchpadPanel;
+@property (nonatomic, strong) Sims2AnalogStickPanelView *analogPanel;
+@property (nonatomic, assign) BOOL padVisible;
+@property (nonatomic, assign) BOOL stickVisible;
 @property (nonatomic, assign) s2_toolbar_sm_t toolbarSM;
 @property (nonatomic, assign) BOOL toolbarInitializedPos;
 @property (nonatomic, strong) NSLayoutConstraint *toolbarLeftConstraint;
@@ -593,12 +630,76 @@ static void start_game_once(void) {
     });
 }
 
+- (void)updatePadStickBtnAppearances {
+    [self setBtnHighlighted:self.padBtn active:self.padVisible tint:[UIColor systemBlueColor]];
+    [self setBtnHighlighted:self.stickBtn active:self.stickVisible tint:[UIColor systemBlueColor]];
+}
+
+- (void)syncCursorOverlay {
+    if (!self.cursorOverlay) return;
+    Sims2MetalView *mv = (Sims2MetalView *)self.view;
+    if ([mv isKindOfClass:[Sims2MetalView class]]) {
+        [self.cursorOverlay updateForGameView:mv holdActive:mv.virtualHoldLeftDown];
+    }
+}
+
+- (void)updateCursorOverlayVisibility {
+    BOOL show = self.padVisible || self.stickVisible;
+    self.cursorOverlay.hidden = !show;
+    if (show) {
+        self.cursorOverlay.lastViewPt = CGPointMake(-1, -1);
+        [self syncCursorOverlay];
+    }
+}
+
+- (void)stopAllVirtualControlsForReset {
+    [self.touchpadPanel cancelPendingClicksAndTouches];
+    [self.analogPanel stopStickAndRelease];
+    Sims2MetalView *mv = (Sims2MetalView *)self.view;
+    if ([mv isKindOfClass:[Sims2MetalView class]]) {
+        [mv releaseVirtualHoldIfNeeded];
+    }
+    [self syncCursorOverlay];
+}
+
+- (void)setTouchpadVisible:(BOOL)visible {
+    self.padVisible = visible;
+    self.touchpadPanel.hidden = !visible;
+    if (visible) {
+        [self.touchpadPanel clampToSafeAreaInSuperview];
+    } else {
+        [self.touchpadPanel cancelPendingClicksAndTouches];
+        Sims2MetalView *mv = (Sims2MetalView *)self.view;
+        if ([mv isKindOfClass:[Sims2MetalView class]]) {
+            [mv releaseVirtualHoldIfNeeded];
+        }
+    }
+    [self updatePadStickBtnAppearances];
+    [self updateCursorOverlayVisibility];
+}
+
+- (void)setAnalogVisible:(BOOL)visible {
+    self.stickVisible = visible;
+    self.analogPanel.hidden = !visible;
+    if (visible) {
+        [self.analogPanel clampToSafeAreaInSuperview];
+    } else {
+        [self.analogPanel stopStickAndRelease];
+        [self.analogPanel invalidateDisplayLink];
+    }
+    [self updatePadStickBtnAppearances];
+    [self updateCursorOverlayVisibility];
+}
+
 - (void)onDisplayLinkTick:(CADisplayLink *)dl {
     (void)dl;
     @autoreleasepool {
         uint64_t now = void_monotonic_ns();
         if (s2_toolbar_sm_tick(&self->_toolbarSM, now)) {
             [self applyToolbarCollapsedStateAnimated:YES];
+        }
+        if (self.padVisible || self.stickVisible) {
+            [self syncCursorOverlay];
         }
         if (!void_android_game_started()) return;
         if ([self.view isKindOfClass:[Sims2MetalView class]]) [(Sims2MetalView *)self.view syncInventoryBuyLikeMode];
@@ -631,6 +732,7 @@ static void start_game_once(void) {
 }
 
 - (void)handleAppDidPause {
+    [self stopAllVirtualControlsForReset];
     Sims2MetalView *v = (Sims2MetalView *)self.view;
     if ([v isKindOfClass:[Sims2MetalView class]]) {
         [v resetTouchState];
@@ -1068,6 +1170,12 @@ static void start_game_once(void) {
     self.orbitBtn = [self makeToolbarIconBtn:@"video.fill" accessibilityLabel:@"Camera Orbit" tag:9];
     [self.orbitBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
 
+    self.padBtn = [self makeToolbarIconBtn:@"hand.draw.fill" accessibilityLabel:@"Pad" tag:13];
+    [self.padBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
+
+    self.stickBtn = [self makeToolbarIconBtn:@"circle.circle.fill" accessibilityLabel:@"Stick" tag:14];
+    [self.stickBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
+
     UIButton *wallsBtn = [self makeToolbarIconBtn:@"square.stack.3d.up.fill" accessibilityLabel:@"Walls Mode" tag:1];
     [wallsBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
     UIButton *rotBtn = [self makeToolbarIconBtn:@"rotate.right.fill" accessibilityLabel:@"Rotate Object" tag:2];
@@ -1089,6 +1197,8 @@ static void start_game_once(void) {
         self.perfBtn,
         self.gfxBtn,
         self.orbitBtn,
+        self.padBtn,
+        self.stickBtn,
         wallsBtn,
         rotBtn,
         pauseBtn,
@@ -1139,6 +1249,39 @@ static void start_game_once(void) {
 
     __weak typeof(self) weakSelf = self;
     Sims2MetalView *mv = (Sims2MetalView *)self.view;
+
+    /* Separate floating virtual cursor panels (outside self.toolbar so toolbar auto-hide keeps them open). */
+    self.touchpadPanel = [[Sims2TouchpadPanelView alloc] initWithGameView:mv];
+    self.touchpadPanel.hidden = YES;
+    self.touchpadPanel.onCloseRequested = ^{
+        [weakSelf setTouchpadVisible:NO];
+    };
+    self.touchpadPanel.onCursorMoved = ^{
+        [weakSelf syncCursorOverlay];
+    };
+    [self.view addSubview:self.touchpadPanel];
+
+    self.analogPanel = [[Sims2AnalogStickPanelView alloc] initWithGameView:mv];
+    self.analogPanel.hidden = YES;
+    self.analogPanel.onCloseRequested = ^{
+        [weakSelf setAnalogVisible:NO];
+    };
+    self.analogPanel.onCursorMoved = ^{
+        [weakSelf syncCursorOverlay];
+    };
+    [self.view addSubview:self.analogPanel];
+
+    self.cursorOverlay = [[Sims2CursorOverlayView alloc] initWithFrame:self.view.bounds];
+    self.cursorOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.cursorOverlay.hidden = YES;
+    [self.view addSubview:self.cursorOverlay];
+
+    mv.onVirtualHoldChanged = ^(BOOL held) {
+        Sims2ViewController *ss = weakSelf;
+        if (!ss) return;
+        [ss.touchpadPanel updateHoldButtonState:held];
+        [ss syncCursorOverlay];
+    };
     mv.onCanvasTouchBegan = ^{
         [weakSelf handleCanvasOutsideTap];
     };
@@ -1161,13 +1304,15 @@ static void start_game_once(void) {
     [nc addObserver:self selector:@selector(onThermalOrPowerStateChanged:) name:NSProcessInfoThermalStateDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(onThermalOrPowerStateChanged:) name:NSProcessInfoPowerStateDidChangeNotification object:nil];
 
-    self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLinkTick:)];
+    Sims2DisplayLinkProxy *proxy = [[Sims2DisplayLinkProxy alloc] initWithTarget:self selector:@selector(onDisplayLinkTick:)];
+    self.displayLink = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(handleTick:)];
     [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     [self applyPerformanceMode];
 }
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [self.analogPanel invalidateDisplayLink];
     [self.displayLink invalidate];
     self.displayLink = nil;
 }
@@ -1175,7 +1320,34 @@ static void start_game_once(void) {
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     [self clampToolbarPosition];
+    [self.touchpadPanel clampToSafeAreaInSuperview];
+    [self.analogPanel clampToSafeAreaInSuperview];
+    self.cursorOverlay.frame = self.view.bounds;
+    if (self.padVisible || self.stickVisible) {
+        self.cursorOverlay.lastViewPt = CGPointMake(-1, -1);
+        [self syncCursorOverlay];
+    }
+    [self.view bringSubviewToFront:self.touchpadPanel];
+    [self.view bringSubviewToFront:self.analogPanel];
+    [self.view bringSubviewToFront:self.cursorOverlay];
     [self.view bringSubviewToFront:self.toolbarContainer];
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    /* Clear any held Touchpad button or Analog stick movement across interface rotation. */
+    [self stopAllVirtualControlsForReset];
+    __weak typeof(self) weakSelf = self;
+    [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        (void)ctx;
+        Sims2ViewController *ss = weakSelf;
+        if (!ss) return;
+        [ss clampToolbarPosition];
+        [ss.touchpadPanel clampToSafeAreaInSuperview];
+        [ss.analogPanel clampToSafeAreaInSuperview];
+        ss.cursorOverlay.lastViewPt = CGPointMake(-1, -1);
+        [ss syncCursorOverlay];
+    }];
 }
 
 - (void)onHudBtn:(UIButton *)sender {
@@ -1202,6 +1374,14 @@ static void start_game_once(void) {
             v.cameraOrbitMode = !v.cameraOrbitMode;
             [self updateOrbitBtnAppearance];
             ilog("[hud] cameraOrbitMode=%d", v.cameraOrbitMode);
+            break;
+        case 13:
+            [self setTouchpadVisible:!self.padVisible];
+            ilog("[hud] virtual touchpad=%d", self.padVisible);
+            break;
+        case 14:
+            [self setAnalogVisible:!self.stickVisible];
+            ilog("[hud] virtual analog stick=%d", self.stickVisible);
             break;
         case 12: {
             /* Quick toolbar cycle: 60 Native -> 30->60 FG -> 30 Eco -> 60 Native */
@@ -1333,7 +1513,8 @@ static void set_app_paused(BOOL paused, UIWindow *window) {
                 [(Sims2ViewController *)rootVC handleAppDidPause];
             }
             if (!wasSuspended) ios_detach_window_for_suspend();
-            if (void_android_game_started()) {
+            if (void_android_game_started() &&
+                !atomic_exchange_explicit(&g_bg_flush_done, 1, memory_order_acq_rel)) {
                 UIApplication *app = [UIApplication sharedApplication];
                 __block UIBackgroundTaskIdentifier bgTask = UIBackgroundTaskInvalid;
                 bgTask = [app beginBackgroundTaskWithName:@"Sims2SaveFlush" expirationHandler:^{
@@ -1358,6 +1539,7 @@ static void set_app_paused(BOOL paused, UIWindow *window) {
             void_log("[lifecycle] app paused: flushed saves with background guard, paused clock/audio");
         } else {
             atomic_store_explicit(&g_bg_trim_done, 0, memory_order_release);
+            atomic_store_explicit(&g_bg_flush_done, 0, memory_order_release);
             ios_audio_ensure_session();
             ios_audio_set_paused(0);
             /* Hand the window back (new serial) so the renderer recreates its surface, then resume. */
