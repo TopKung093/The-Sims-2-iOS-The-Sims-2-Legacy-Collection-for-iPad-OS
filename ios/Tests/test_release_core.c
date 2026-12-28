@@ -402,6 +402,106 @@ static void test_virtual_cursor_math_helpers(void) {
     CHECK(s2_ios_is_top_system_edge(10.0, 0.0, 0.0) == 0);
 }
 
+static void test_inventory_holding_state_transitions(void) {
+    g_tests_run++;
+
+    /* 1. 1-finger camera pan permission:
+     *    - tool == 8 empty-handed allows pan1 even though base is_pan1_allowed_state() is 0
+     *    - tool == 8 holding blocks pan1
+     *    - tool == 2 (Buy/Build/Live held object) always blocks pan1
+     *    - Buy/Build tool 0/1 (base == 1) stays allowed; tool 3..7 (base == 0) stays blocked */
+    CHECK(s2_inv_can_pan1(0, 8, 0) == 1);
+    CHECK(s2_inv_can_pan1(0, 8, 1) == 0);
+    CHECK(s2_inv_can_pan1(0, 2, 0) == 0);
+    CHECK(s2_inv_can_pan1(0, 2, 1) == 0);
+    CHECK(s2_inv_can_pan1(1, 0, 0) == 1);
+    CHECK(s2_inv_can_pan1(1, 1, 0) == 1);
+    CHECK(s2_inv_can_pan1(0, 3, 0) == 0);
+    CHECK(s2_inv_can_pan1(0, 5, 0) == 0);
+    CHECK(s2_inv_can_pan1(0, 7, 0) == 0);
+
+    /* 2. Dragging an item out of Inventory (moved >= 10pt):
+     *    sets invHoldingItem in Live Mode (even while tool == 1), tool == 8, or inv-buy-like,
+     *    but NOT in regular Buy/Build catalog drags. */
+    CHECK(s2_inv_should_hold_on_drag_out(1, 1, 0) == 1);
+    CHECK(s2_inv_should_hold_on_drag_out(0, 8, 1) == 1);
+    CHECK(s2_inv_should_hold_on_drag_out(0, 8, 0) == 1);
+    CHECK(s2_inv_should_hold_on_drag_out(0, 2, 1) == 1);
+    CHECK(s2_inv_should_hold_on_drag_out(0, 1, 0) == 0);
+    CHECK(s2_inv_should_hold_on_drag_out(0, 2, 0) == 0);
+    CHECK(s2_inv_should_hold_on_drag_out(0, 0, 0) == 0);
+
+    /* 3. Anchoring world touches in touchesBegan:
+     *    locks to buyAnchorTouch only when tool == 8, outside catalog region, and holding. */
+    CHECK(s2_inv_should_anchor_world_touch(8, 0, 1) == 1);
+    CHECK(s2_inv_should_anchor_world_touch(8, 0, 0) == 0);
+    CHECK(s2_inv_should_anchor_world_touch(8, 1, 1) == 0);
+    CHECK(s2_inv_should_anchor_world_touch(1, 0, 1) == 0);
+    CHECK(s2_inv_should_anchor_world_touch(2, 0, 0) == 0);
+
+    /* 4. Lifting buyAnchorTouch:
+     *    - wasCancel clears immediately even during flushedPickup
+     *    - normal lift (!flushedPickup) clears immediately (placed / rotated / tapped)
+     *    - flushedPickup with moved >= 10pt delays clear until 16ms placement click fires
+     *    - flushedPickup with moved < 10pt keeps holding (pickup-only) */
+    CHECK(s2_inv_on_buy_anchor_lift(1, 0, 0) == S2_INV_LIFT_CLEAR_NOW);
+    CHECK(s2_inv_on_buy_anchor_lift(1, 1, 0) == S2_INV_LIFT_CLEAR_NOW);
+    CHECK(s2_inv_on_buy_anchor_lift(1, 1, 1) == S2_INV_LIFT_CLEAR_NOW);
+    CHECK(s2_inv_on_buy_anchor_lift(0, 0, 0) == S2_INV_LIFT_CLEAR_NOW);
+    CHECK(s2_inv_on_buy_anchor_lift(0, 0, 1) == S2_INV_LIFT_CLEAR_NOW);
+    CHECK(s2_inv_on_buy_anchor_lift(0, 1, 1) == S2_INV_LIFT_CLEAR_DELAYED);
+    CHECK(s2_inv_on_buy_anchor_lift(0, 1, 0) == S2_INV_LIFT_KEEP);
+
+    /* 5. Direct taps / releases (non-buyAnchorTouch):
+     *    Flags: 1 = UI widget, 2 = 3D world, 64 = catalog/inventory/reward thumb, 8192 = PAN_BACKGROUND */
+    /* Entering Inventory tab / Hand Tool / Pause-Play / normal UI buttons MUST stay 0 */
+    CHECK(s2_inv_on_direct_tap(0, 1, 1, 1, 1, 1) == 0);
+    CHECK(s2_inv_on_direct_tap(0, 1, 8, 1, 1, 1) == 0);
+    CHECK(s2_inv_on_direct_tap(0, 1, 8, 1, 1 | 256, 1) == 0);
+    CHECK(s2_inv_on_direct_tap(0, 1, 8, 1, 1 | 512, 1) == 0);
+    CHECK(s2_inv_on_direct_tap(0, 1, 8, 1, 1 | 8 | 32, 1) == 0);
+    /* Pick not finished yet MUST NOT falsely set holding on button taps */
+    CHECK(s2_inv_on_direct_tap(0, 1, 8, 0, 0, 1) == 0);
+    CHECK(s2_inv_on_direct_tap(0, 1, 1, 0, 0, 1) == 0);
+    /* Quick-tapping an Inventory thumbnail (bit 64) sets holding in Live (tool 1) and Inventory (tool 8) */
+    CHECK(s2_inv_on_direct_tap(0, 1, 1, 1, 1 | 64, 1) == 1);
+    CHECK(s2_inv_on_direct_tap(0, 1, 1, 1, 1 | 8 | 64, 1) == 1);
+    CHECK(s2_inv_on_direct_tap(0, 1, 8, 1, 1 | 64, 1) == 1);
+    CHECK(s2_inv_on_direct_tap(1, 1, 8, 1, 1 | 64, 1) == 1); /* swap to another thumbnail keeps holding */
+    /* Regular Buy/Build/Town (in_inv_context == 0) never sets or keeps invHoldingItem */
+    CHECK(s2_inv_on_direct_tap(0, 0, 1, 1, 1 | 64, 1) == 0);
+    CHECK(s2_inv_on_direct_tap(1, 0, 1, 1, 1 | 64, 1) == 0);
+    /* Quick-tapping placed object on 3D world while tool == 8 empty-handed sets holding */
+    CHECK(s2_inv_on_direct_tap(0, 1, 8, 1, 2, 1) == 1);
+    CHECK(s2_inv_on_direct_tap(0, 1, 8, 1, 1 | 8192, 1) == 1);
+    /* In Live Mode tool == 1, tapping 3D world MUST stay 0 */
+    CHECK(s2_inv_on_direct_tap(0, 1, 1, 1, 2, 1) == 0);
+    CHECK(s2_inv_on_direct_tap(0, 1, 1, 1, 1 | 8192, 1) == 0);
+    /* While holding, tapping non-thumbnail button or placing on lower 3D world strip clears holding */
+    CHECK(s2_inv_on_direct_tap(1, 1, 8, 1, 1, 1) == 0);
+    CHECK(s2_inv_on_direct_tap(1, 1, 8, 1, 1 | 256, 1) == 0);
+    CHECK(s2_inv_on_direct_tap(1, 1, 8, 1, 2, 1) == 0);
+    CHECK(s2_inv_on_direct_tap(1, 1, 8, 1, 1 | 8192, 1) == 0);
+    CHECK(s2_inv_on_direct_tap(1, 1, 8, 0, 0, 1) == 0);
+    /* Non-tap release (moved >= 10pt without pan1/buyAnchor): clears on world, preserves on panel scroll */
+    CHECK(s2_inv_on_direct_tap(1, 1, 8, 1, 1 | 8, 0) == 1);
+    CHECK(s2_inv_on_direct_tap(1, 1, 8, 1, 2, 0) == 0);
+    CHECK(s2_inv_on_direct_tap(0, 1, 8, 1, 2, 0) == 0);
+
+    /* 6. syncInventoryBuyLikeMode transitions */
+    CHECK(s2_inv_on_mode_sync(1, 1, 0, 1, 1) == 0); /* left tool 8/2 -> Live tool 1 */
+    CHECK(s2_inv_on_mode_sync(1, 1, 0, 0, 3) == 0); /* left tool 8/2 -> Build tool 3 */
+    CHECK(s2_inv_on_mode_sync(1, 1, 0, 0, 8) == 0); /* left inv-buy-like -> Build tool 8 */
+    CHECK(s2_inv_on_mode_sync(1, 1, 1, 1, 8) == 1); /* stayed in Live tool 8 */
+    CHECK(s2_inv_on_mode_sync(1, 1, 1, 0, 8) == 1); /* stayed in Buy tool 8 */
+    CHECK(s2_inv_on_mode_sync(1, 0, 0, 1, 1) == 1); /* rapid 2nd touch in Live before tool updates */
+    CHECK(s2_inv_on_mode_sync(1, 0, 0, 0, 1) == 0); /* exited Live into Buy tool 1 */
+    CHECK(s2_inv_on_mode_sync(1, 0, 0, 0, 0) == 0); /* exited Live into Town/CAS */
+    CHECK(s2_inv_on_mode_sync(1, 0, 0, 0, 8) == 1); /* Build tool 8 without prior inv-buy-like */
+    CHECK(s2_inv_on_mode_sync(0, 0, 1, 1, 8) == 0); /* entered Inventory empty-handed -> MUST stay 0 */
+    CHECK(s2_inv_on_mode_sync(0, 0, 1, 0, 8) == 0); /* entered Buy tool 8 empty-handed -> MUST stay 0 */
+}
+
 int main(void) {
     test_touch_inventory_drag_and_rotate();
     test_touch_placed_object_cancel_and_mode_switch();
@@ -409,6 +509,7 @@ int main(void) {
     test_toolbar_autohide_timer();
     test_save_paths_and_atomic_flush();
     test_virtual_cursor_math_helpers();
+    test_inventory_holding_state_transitions();
     printf("PASS: %d test suites, %d assertions passed with 0 failures.\n", g_tests_run, g_assertions);
     return 0;
 }

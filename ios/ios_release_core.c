@@ -584,3 +584,53 @@ int s2_ios_is_top_system_edge(double y, double view_h, double safe_top) {
     if (guard > cap) guard = cap;
     return (y >= 0.0 && y < guard) ? 1 : 0;
 }
+
+/* --------------------------------------------------------------------------
+ * Part 8: Inventory Holding-State Tracking Helpers (Client-side tool == 8)
+ * -------------------------------------------------------------------------- */
+int s2_inv_can_pan1(int base_pan1_allowed, int cur_tool, int inv_holding) {
+    if (base_pan1_allowed) return 1;
+    return (cur_tool == 8 && !inv_holding) ? 1 : 0;
+}
+
+int s2_inv_should_hold_on_drag_out(int is_live_mode, int cur_tool, int is_inv_buy_like) {
+    return (is_live_mode || cur_tool == 8 || is_inv_buy_like) ? 1 : 0;
+}
+
+int s2_inv_should_anchor_world_touch(int cur_tool, int in_catalog_region, int inv_holding) {
+    return (cur_tool == 8 && !in_catalog_region && inv_holding) ? 1 : 0;
+}
+
+s2_inv_lift_action_t s2_inv_on_buy_anchor_lift(int was_cancel, int flushed_pickup, int moved_ge_10) {
+    if (was_cancel) return S2_INV_LIFT_CLEAR_NOW;
+    if (!flushed_pickup) return S2_INV_LIFT_CLEAR_NOW;
+    return moved_ge_10 ? S2_INV_LIFT_CLEAR_DELAYED : S2_INV_LIFT_KEEP;
+}
+
+int s2_inv_on_direct_tap(int was_holding,
+                         int in_inv_context,
+                         int cur_tool,
+                         int pick_done,
+                         int pick_result,
+                         int moved_small) {
+    if (!in_inv_context) return 0;
+    int pick_is_thumb = pick_done && ((pick_result & 64) != 0);
+    int pick_is_world = pick_done && (((pick_result & 3) == 2) || ((pick_result & 8192) != 0));
+    if (moved_small) {
+        if (pick_is_thumb) return 1;
+        if (!was_holding && cur_tool == 8 && pick_is_world) return 1;
+        return 0;
+    }
+    if (was_holding && pick_is_world) return 0;
+    return was_holding ? 1 : 0;
+}
+
+int s2_inv_on_mode_sync(int was_holding,
+                        int was_inv_buy_like,
+                        int now_inv_buy_like,
+                        int is_live_mode,
+                        int cur_tool) {
+    if (was_inv_buy_like && !now_inv_buy_like) return 0;
+    if (!now_inv_buy_like && !is_live_mode && cur_tool != 8) return 0;
+    return was_holding ? 1 : 0;
+}

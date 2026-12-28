@@ -179,6 +179,45 @@ s2_analog_out_t s2_ios_analog_stick_eval(double dx, double dy,
 /* Returns 1 when a touch starts inside the top system gesture bezel (Control Center / Notification Center). */
 int s2_ios_is_top_system_edge(double y, double view_h, double safe_top);
 
+/* --------------------------------------------------------------------------
+ * Part 8: Inventory Holding-State Tracking Helpers (Client-side tool == 8)
+ * -------------------------------------------------------------------------- */
+typedef enum {
+    S2_INV_LIFT_KEEP = 0,          /* Leave invHoldingItem unchanged (flick < 10pt pickup-only) */
+    S2_INV_LIFT_CLEAR_NOW = 1,     /* Clear invHoldingItem immediately on anchor release */
+    S2_INV_LIFT_CLEAR_DELAYED = 2  /* Keep during 16ms delay; clear when delayed placement click fires */
+} s2_inv_lift_action_t;
+
+/* Return 1 when 1-finger camera pan is permitted for the given tool/state.
+ * Leaves base_pan1_allowed untouched (tool == 2 stays blocked) and allows
+ * tool == 8 only when empty-handed. */
+int s2_inv_can_pan1(int base_pan1_allowed, int cur_tool, int inv_holding);
+
+/* Return 1 when starting a catalog/inventory drag-out (moved >= 10pt) should
+ * mark invHoldingItem = 1 (covers Live Mode tool == 1 during the 25ms pickup click). */
+int s2_inv_should_hold_on_drag_out(int is_live_mode, int cur_tool, int is_inv_buy_like);
+
+/* Return 1 when touching in Inventory mode should lock immediately to buyAnchorTouch. */
+int s2_inv_should_anchor_world_touch(int cur_tool, int in_catalog_region, int inv_holding);
+
+/* Decide how invHoldingItem transitions when buyAnchorTouch lifts. */
+s2_inv_lift_action_t s2_inv_on_buy_anchor_lift(int was_cancel, int flushed_pickup, int moved_ge_10);
+
+/* Decide the next invHoldingItem value after a non-anchor direct tap/release. */
+int s2_inv_on_direct_tap(int was_holding,
+                         int in_inv_context,
+                         int cur_tool,
+                         int pick_done,
+                         int pick_result,
+                         int moved_small);
+
+/* Decide the next invHoldingItem value on syncInventoryBuyLikeMode. */
+int s2_inv_on_mode_sync(int was_holding,
+                        int was_inv_buy_like,
+                        int now_inv_buy_like,
+                        int is_live_mode,
+                        int cur_tool);
+
 #ifdef __cplusplus
 }
 #endif

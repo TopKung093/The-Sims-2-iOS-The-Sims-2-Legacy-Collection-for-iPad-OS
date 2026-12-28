@@ -155,6 +155,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @property (nonatomic, assign) CGPoint pan1LastNorm;
 @property (nonatomic, assign) BOOL catalogRegionTouch;
 @property (nonatomic, assign) BOOL topEdgeGuardTouch;
+@property (nonatomic, assign) BOOL invHoldingItem;
 @property (nonatomic, assign) BOOL pickupClickPending;
 @property (nonatomic, assign) uint32_t pickupClickSeq;
 @property (nonatomic, assign) BOOL pendingAutoLeftUp;
@@ -621,6 +622,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     [self releaseVirtualHoldIfNeeded];
     self.topEdgeGuardTouch = NO;
+    self.invHoldingItem = NO;
     self.primaryDragTouch = nil;
     self.secondFingerTouch = nil;
     if (self.cameraOrbitMode) s2_touch_camera_contact(0);
@@ -642,6 +644,11 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.secondFingerTouch = nil;
         self.catalogRegionTouch = NO;
     }
+    self.invHoldingItem = (s2_inv_on_mode_sync(self.invHoldingItem,
+                                               self.wasInventoryBuyLikeMode,
+                                               nowInvBuyLike,
+                                               is_live_mode(),
+                                               s2_touch_tool()) != 0);
     self.wasInventoryBuyLikeMode = nowInvBuyLike;
 }
 
@@ -803,6 +810,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     NSArray<UITouch *> *all = e.allTouches.allObjects;
     if (self.buyAnchorTouch && all.count >= 3) {
         self.buyCancelled = YES;
+        self.invHoldingItem = NO;
         [self releasePendingPickupClickIfNeeded];
         self.secondFingerTouch = nil;
         if (self.rot2Engaged) {
@@ -830,6 +838,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.rot2Engaged = NO;
         self.catalogRegionTouch = NO;
         self.suppressTap2 = YES;
+        self.invHoldingItem = NO;
         self.secondFingerTouch = nil;
         if (self.draggingLeft) { void_input_mouse_button(0, 0); self.draggingLeft = NO; }
         return;
@@ -920,7 +929,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     BOOL placementMode = is_object_placement_mode();
     self.catalogRegionTouch = placementMode && (pt.y >= self.bounds.size.height * 0.62);
-    BOOL isInvWorldTouch = (s2_touch_tool() == 8) && !self.catalogRegionTouch;
+    BOOL isInvWorldTouch = (s2_inv_should_anchor_world_touch(s2_touch_tool(), self.catalogRegionTouch, self.invHoldingItem) != 0);
     if (is_holding_object() || isInvWorldTouch) {
         unfreeze_held_object();
         [self warpCursorTo:pt];
@@ -1111,6 +1120,9 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.buyAnchorStartNs = void_monotonic_ns();
         self.buyRotateLocked = NO;
         self.buyCancelled = NO;
+        if (s2_inv_should_hold_on_drag_out(0, s2_touch_tool(), is_inventory_buy_like_mode())) {
+            self.invHoldingItem = YES;
+        }
         [self moveCursorFrom:prevPt to:pt];
         return;
     }
@@ -1151,6 +1163,9 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             self.buyRotateLocked = NO;
             self.buyCancelled = NO;
             self.catalogRegionTouch = NO;
+            if (s2_inv_should_hold_on_drag_out(is_live_mode(), s2_touch_tool(), is_inventory_buy_like_mode())) {
+                self.invHoldingItem = YES;
+            }
             if (self.touchSeq != lastDiagSeq) {
                 lastDiagSeq = self.touchSeq;
                 ilog("[inv-touch] ctx=%X tool=%d pickDone=%d pick=%d inCatalog=%d pan1=%d buyAnchor=%d",
@@ -1172,8 +1187,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         }
         return;
     }
-    if (s2_touch_tool() == 8 && pickIsWorld && !self.draggingLeft && !self.pan1Engaged && moved1 >= 10.0) {
-        /* Inventory tool dragging on lower 3D world strip: promote to buyAnchorTouch so
+    if (s2_touch_tool() == 8 && self.invHoldingItem && pickIsWorld && !self.draggingLeft && !self.pan1Engaged && moved1 >= 10.0) {
+        /* Inventory tool dragging on lower 3D world strip while holding an item: promote to buyAnchorTouch so
          * 2nd-finger rotate (0xBE) and 3-finger cancel work identically across the whole lot. */
         self.buyAnchorTouch = t;
         self.buyAnchorStartNs = self.primaryTouchStartNs;
@@ -1183,10 +1198,11 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         [self moveCursorFrom:prevPt to:pt];
         return;
     }
+    BOOL pan1ToolAllowed = (s2_inv_can_pan1(is_pan1_allowed_state(), s2_touch_tool(), self.invHoldingItem) != 0);
     BOOL canPan1 = moved1 >= 14.0 &&
         !is_holding_object() &&
         !inCatalog &&
-        is_pan1_allowed_state() &&
+        pan1ToolAllowed &&
         (self.pan1PickDone ? (pickIsWorld || !pickIsCatalogUI) : (!inBottomZone || !is_lot_mode()));
     if (canPan1) {
         if (self.draggingLeft) {
@@ -1250,6 +1266,12 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.buyRotateLocked = NO;
         self.buyCancelled = NO;
         self.catalogRegionTouch = NO;
+        self.pan1PickDone = NO;
+        self.pan1PickResult = 0;
+        s2_inv_lift_action_t liftAct = s2_inv_on_buy_anchor_lift(wasCancel, flushedPickup, moved >= 10.0);
+        if (liftAct == S2_INV_LIFT_CLEAR_NOW) {
+            self.invHoldingItem = NO;
+        }
         if (wasCancel) return;
         unfreeze_held_object();
         if (wasRot) {
@@ -1259,12 +1281,13 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         } else if (flushedPickup) {
             /* Quick flick out of Catalog/Inventory before 25ms pickup completed:
              * finish pickup LeftUp first, then click at pt only if touchSeq is still current. */
-            if (moved >= 10.0) {
+            if (liftAct == S2_INV_LIFT_CLEAR_DELAYED) {
                 uint32_t seq = self.touchSeq;
                 __weak typeof(self) weakSelf = self;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(16 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                     Sims2MetalView *ss = weakSelf;
                     if (!ss || ss.touchSeq != seq) return;
+                    ss.invHoldingItem = NO;
                     [ss sendTrackedLeftClickAt:pt releaseAfterMs:40];
                 });
             }
@@ -1296,6 +1319,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
                 [self warpCursorTo:self.pan2StartCenter];
                 void_input_mouse_button(1, 1);
                 [self scheduleAutoButtonUp:1 afterMs:35];
+                self.invHoldingItem = NO;
                 ilog("[tap2] right click (%d ms)", (int)elapsedMs);
             }
             [self endAllCameraGestures];
@@ -1313,6 +1337,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         ilog("[pan1] 1-finger camera pan ended");
         return;
     }
+    BOOL pickDone = self.pan1PickDone;
+    int pickResult = self.pan1PickResult;
     self.catalogRegionTouch = NO;
     self.pan1PickDone = NO;
     self.pan1PickResult = 0;
@@ -1335,6 +1361,14 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         }
         return;
     }
+    int curTool = s2_touch_tool();
+    BOOL inInvCtx = is_live_mode() || curTool == 8 || is_inventory_buy_like_mode();
+    self.invHoldingItem = (s2_inv_on_direct_tap(self.invHoldingItem,
+                                                inInvCtx,
+                                                curTool,
+                                                pickDone,
+                                                pickResult,
+                                                moved < 10.0) != 0);
     if (self.draggingLeft) {
         [self moveCursorFrom:self.lastTouchPt to:pt];
         if (!self.virtualHoldLeftDown) void_input_mouse_button(0, 0);
