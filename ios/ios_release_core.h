@@ -193,6 +193,9 @@ typedef enum {
  * tool == 8 only when empty-handed. */
 int s2_inv_can_pan1(int base_pan1_allowed, int cur_tool, int inv_holding);
 
+/* Same as s2_inv_can_pan1, also blocking tool == 8 pan while a quick-tap pick is still unresolved. */
+int s2_inv_can_pan1_with_pending(int base_pan1_allowed, int cur_tool, int inv_holding, int pending_inv_pick);
+
 /* Return 1 when starting a catalog/inventory drag-out (moved >= 10pt) should
  * mark invHoldingItem = 1 (covers Live Mode tool == 1 during the 25ms pickup click). */
 int s2_inv_should_hold_on_drag_out(int is_live_mode, int cur_tool, int is_inv_buy_like);
@@ -203,6 +206,13 @@ int s2_inv_should_anchor_world_touch(int cur_tool, int in_catalog_region, int in
 /* Decide how invHoldingItem transitions when buyAnchorTouch lifts. */
 s2_inv_lift_action_t s2_inv_on_buy_anchor_lift(int was_cancel, int flushed_pickup, int moved_ge_10);
 
+/* Extended buy-anchor lift decision: also keep holding if a flushed pickup flick
+ * lifted while the finger was still inside the bottom Inventory panel zone. */
+s2_inv_lift_action_t s2_inv_on_buy_anchor_lift_ex(int was_cancel,
+                                                  int flushed_pickup,
+                                                  int moved_ge_10,
+                                                  int lift_in_bottom_panel);
+
 /* Decide the next invHoldingItem value after a non-anchor direct tap/release. */
 int s2_inv_on_direct_tap(int was_holding,
                          int in_inv_context,
@@ -211,12 +221,54 @@ int s2_inv_on_direct_tap(int was_holding,
                          int pick_result,
                          int moved_small);
 
+/* Decide the next invHoldingItem value when an async s2_touch_pick from a quick tap
+ * finishes after touchesEnded already fired. */
+int s2_inv_on_pending_pick_resolved(int was_holding,
+                                    int in_inv_context,
+                                    int cur_tool,
+                                    int tap_tool,
+                                    int pick_result);
+
 /* Decide the next invHoldingItem value on syncInventoryBuyLikeMode. */
 int s2_inv_on_mode_sync(int was_holding,
                         int was_inv_buy_like,
                         int now_inv_buy_like,
                         int is_live_mode,
                         int cur_tool);
+
+/* Fuse engine ground-truth Inventory holding state (-1=unknown, 0=empty, 1=holding)
+ * with client-side invHoldingItem and the post-pickup grace window. */
+int s2_inv_effective_holding(int engine_holding, int client_holding, int in_pickup_grace);
+
+/* --------------------------------------------------------------------------
+ * Part 9: Invisible Split-Screen Touchpad Mode (Zero-Drift Relative Cursor)
+ * -------------------------------------------------------------------------- */
+typedef enum {
+    S2_TP_SECOND_TWO_FINGER = 0, /* Simultaneous 2-finger gesture (Right Click / Scroll) */
+    S2_TP_SECOND_ROTATE_TAP = 1, /* 2nd-finger quick tap while dragging/holding rotates object */
+    S2_TP_SECOND_IGNORE = 2      /* Ignore accidental 2nd finger mid-drag when not holding */
+} s2_tp_second_finger_mode_t;
+
+/* Return 1 if view x belongs to the Cursor side (0 = Camera side). */
+int s2_touchpad_point_is_cursor(double x, double view_w, int cursor_on_right, double cursor_fraction);
+
+/* Compute deterministic relative cursor gain (Fixed 1.80x when accel_enabled == 0,
+ * or smooth clamped curve 0.92x..2.65x with zero inertia when accel_enabled != 0). */
+double s2_touchpad_pointer_gain(double speed_pt_per_sec, int accel_enabled);
+
+/* Convert a relative view-point delta (dx_pt, dy_pt) into symmetric game-pixel deltas
+ * using the exact fitted viewport scale (identical on X and Y across Full/4:3/16:9). */
+void s2_touchpad_rel_delta_to_game(double dx_pt, double dy_pt,
+                                   double view_w, double view_h,
+                                   int game_w, int game_h,
+                                   double gain,
+                                   double *out_gx, double *out_gy);
+
+/* Classify a 2nd finger landing on the Cursor side so 2-finger Right Click never
+ * conflicts with 2nd-finger tap object rotation while dragging a held item. */
+s2_tp_second_finger_mode_t s2_touchpad_classify_second_finger(int holding_object,
+                                                              uint64_t primary_held_ms,
+                                                              double primary_moved_pt);
 
 #ifdef __cplusplus
 }

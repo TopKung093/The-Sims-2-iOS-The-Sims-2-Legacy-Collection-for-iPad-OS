@@ -1,6 +1,9 @@
-/* Virtual Cursor Overlay, Touchpad Panel, and Analog Stick Panel for iOS/iPadOS.
+/* Virtual Cursor Overlay, Invisible Split-Screen Touchpad Mode, and Analog Stick Panel for iOS/iPadOS.
  * Included directly from ios/ios_platform.m (tracked by tools/build_ios.py ios_included_fragments).
  * Reuses void_input_mouse_move_to (single-lock atomic move) and Sims2DisplayLinkProxy (weak CADisplayLink proxy). */
+
+static NSString * const kSims2PrefTouchpadCursorRight = @"s2_ios_touchpad_cursor_right_v1";
+static NSString * const kSims2PrefTouchpadAccel       = @"s2_ios_touchpad_accel_v1";
 
 @interface Sims2CursorOverlayView : UIView
 @property (nonatomic, strong) CAShapeLayer *arrowLayer;
@@ -8,6 +11,7 @@
 @property (nonatomic, assign) BOOL holdActive;
 @property (nonatomic, assign) CGPoint lastViewPt;
 - (void)updateForGameView:(Sims2MetalView *)mv holdActive:(BOOL)hold;
+- (void)pulseRippleWithColor:(UIColor *)color;
 @end
 
 @implementation Sims2CursorOverlayView
@@ -17,34 +21,41 @@
         self.backgroundColor = [UIColor clearColor];
         self.lastViewPt = CGPointMake(-1, -1);
 
+        /* Modern compact ~13x18pt rounded pointer (tip anchored at 0,0). */
         UIBezierPath *arrow = [UIBezierPath bezierPath];
-        [arrow moveToPoint:CGPointMake(0, 0)];
-        [arrow addLineToPoint:CGPointMake(0, 22)];
-        [arrow addLineToPoint:CGPointMake(6, 17)];
-        [arrow addLineToPoint:CGPointMake(11, 26)];
-        [arrow addLineToPoint:CGPointMake(14, 24.5)];
-        [arrow addLineToPoint:CGPointMake(9.2, 15.5)];
-        [arrow addLineToPoint:CGPointMake(16, 15.5)];
+        [arrow moveToPoint:CGPointMake(0.2, 0.2)];
+        [arrow addLineToPoint:CGPointMake(0.2, 13.4)];
+        [arrow addQuadCurveToPoint:CGPointMake(1.5, 13.9) controlPoint:CGPointMake(0.2, 14.5)];
+        [arrow addLineToPoint:CGPointMake(4.0, 11.4)];
+        [arrow addLineToPoint:CGPointMake(6.3, 16.5)];
+        [arrow addQuadCurveToPoint:CGPointMake(8.1, 16.9) controlPoint:CGPointMake(6.9, 17.5)];
+        [arrow addLineToPoint:CGPointMake(8.6, 16.7)];
+        [arrow addQuadCurveToPoint:CGPointMake(9.0, 15.0) controlPoint:CGPointMake(9.5, 16.1)];
+        [arrow addLineToPoint:CGPointMake(6.8, 10.1)];
+        [arrow addLineToPoint:CGPointMake(10.8, 10.1)];
+        [arrow addQuadCurveToPoint:CGPointMake(11.3, 8.6) controlPoint:CGPointMake(11.9, 10.0)];
+        [arrow addLineToPoint:CGPointMake(1.2, 0.1)];
+        [arrow addQuadCurveToPoint:CGPointMake(0.2, 0.2) controlPoint:CGPointMake(0.4, -0.3)];
         [arrow closePath];
 
         CAShapeLayer *al = [CAShapeLayer layer];
         al.path = arrow.CGPath;
-        al.fillColor = [UIColor whiteColor].CGColor;
-        al.strokeColor = [UIColor colorWithWhite:0.05 alpha:0.95].CGColor;
-        al.lineWidth = 1.6;
+        al.fillColor = [UIColor colorWithWhite:1.0 alpha:0.96].CGColor;
+        al.strokeColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.78].CGColor;
+        al.lineWidth = 1.05;
         al.lineJoin = kCALineJoinRound;
         al.shadowColor = [UIColor blackColor].CGColor;
-        al.shadowOpacity = 0.55f;
-        al.shadowRadius = 2.0f;
-        al.shadowOffset = CGSizeMake(0, 1);
+        al.shadowOpacity = 0.42f;
+        al.shadowRadius = 2.6f;
+        al.shadowOffset = CGSizeMake(0, 1.2);
         [self.layer addSublayer:al];
         self.arrowLayer = al;
 
         CAShapeLayer *dot = [CAShapeLayer layer];
-        dot.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(14, -4, 9, 9)].CGPath;
+        dot.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(10, -3, 6.5, 6.5)].CGPath;
         dot.fillColor = [UIColor systemOrangeColor].CGColor;
         dot.strokeColor = [UIColor whiteColor].CGColor;
-        dot.lineWidth = 1.4;
+        dot.lineWidth = 1.1;
         dot.hidden = YES;
         [self.layer addSublayer:dot];
         self.holdDotLayer = dot;
@@ -62,11 +73,43 @@
         self.arrowLayer.strokeColor = [UIColor whiteColor].CGColor;
         self.holdDotLayer.hidden = NO;
     } else {
-        self.arrowLayer.fillColor = [UIColor whiteColor].CGColor;
-        self.arrowLayer.strokeColor = [UIColor colorWithWhite:0.05 alpha:0.95].CGColor;
+        self.arrowLayer.fillColor = [UIColor colorWithWhite:1.0 alpha:0.96].CGColor;
+        self.arrowLayer.strokeColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.78].CGColor;
         self.holdDotLayer.hidden = YES;
     }
     [CATransaction commit];
+}
+
+- (void)pulseRippleWithColor:(UIColor *)color {
+    if (self.hidden || self.lastViewPt.x < 0 || self.lastViewPt.y < 0) return;
+    UIColor *c = color ? color : [UIColor whiteColor];
+    CAShapeLayer *ring = [CAShapeLayer layer];
+    ring.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(-16, -16, 32, 32)].CGPath;
+    ring.position = self.lastViewPt;
+    ring.fillColor = [c colorWithAlphaComponent:0.18].CGColor;
+    ring.strokeColor = [c colorWithAlphaComponent:0.92].CGColor;
+    ring.lineWidth = 2.0;
+    [self.layer addSublayer:ring];
+
+    CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    scale.fromValue = @(0.35);
+    scale.toValue = @(1.85);
+
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @(0.95);
+    fade.toValue = @(0.0);
+
+    CAAnimationGroup *grp = [CAAnimationGroup animation];
+    grp.animations = @[scale, fade];
+    grp.duration = 0.34;
+    grp.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    grp.fillMode = kCAFillModeForwards;
+    grp.removedOnCompletion = NO;
+    [ring addAnimation:grp forKey:@"cursorRipple"];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(380 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        [ring removeFromSuperlayer];
+    });
 }
 
 - (void)updateForGameView:(Sims2MetalView *)mv holdActive:(BOOL)hold {
@@ -103,6 +146,7 @@ static void s2_vc_move_cursor_rel(double *accumX, double *accumY, double dxRaw, 
     int gw = 0, gh = 0;
     void_input_screen_size(&gw, &gh);
     if (gw <= 0 || gh <= 0) return;
+    if (is_holding_object()) unfreeze_held_object();
     uint32_t ux = 0, uy = 0;
     void_input_cursor(&ux, &uy);
     int curX = (int)ux, curY = (int)uy;
@@ -111,340 +155,717 @@ static void s2_vc_move_cursor_rel(double *accumX, double *accumY, double dxRaw, 
     void_input_mouse_move_to(curX, curY, nextX, nextY);
 }
 
-@interface Sims2TouchpadSurfaceView : UIView
-@property (nonatomic, weak) Sims2MetalView *gameView;
-@property (nonatomic, copy) void (^onCursorMoved)(void);
-@property (nonatomic, copy) void (^onRequestClick)(int button);
-@property (nonatomic, strong) UITouch *primaryTouch;
-@property (nonatomic, strong) UITouch *secondaryTouch;
-@property (nonatomic, assign) CGPoint startPt;
-@property (nonatomic, assign) CGPoint lastPt;
-@property (nonatomic, assign) CGPoint secondStartPt;
-@property (nonatomic, assign) CGFloat lastTwoFingerY;
-@property (nonatomic, assign) CGFloat scrollAccum;
-@property (nonatomic, assign) uint64_t touchStartNs;
-@property (nonatomic, assign) BOOL didDrag;
-@property (nonatomic, assign) BOOL twoFingerActive;
-@property (nonatomic, assign) BOOL twoFingerScrolled;
-@property (nonatomic, assign) double accumX;
-@property (nonatomic, assign) double accumY;
-- (void)cancelActiveTouches;
+typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
+    Sims2TpCam2ModeNone = 0,
+    Sims2TpCam2ModePan = 1,
+    Sims2TpCam2ModePinch = 2,
+    Sims2TpCam2ModeRotate = 3,
+    Sims2TpCam2ModePitch = 4
+};
+
+@interface Sims2PitchStripView : UIView
+@property (nonatomic, strong) UIView *trackView;
+@property (nonatomic, strong) UIView *thumbView;
+@property (nonatomic, strong) UIView *topDot;
+@property (nonatomic, strong) UIView *botDot;
+@property (nonatomic, strong) UITouch *activeTouch;
+@property (nonatomic, assign) CGFloat lastY;
+@property (nonatomic, assign) CGFloat startY;
+@property (nonatomic, copy) void (^onTouchBegan)(void);
+@property (nonatomic, copy) void (^onPitchDelta)(CGFloat dy, CGFloat trackH);
+@property (nonatomic, copy) void (^onTouchEnded)(void);
+- (void)resetAnimated:(BOOL)animated;
 @end
 
-@implementation Sims2TouchpadSurfaceView
+@implementation Sims2PitchStripView
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
-        self.multipleTouchEnabled = YES;
+        self.backgroundColor = [UIColor clearColor];
+        self.multipleTouchEnabled = NO;
         self.exclusiveTouch = YES;
-        self.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.06];
-        self.layer.cornerRadius = 10.0;
-        self.layer.borderWidth = 0.75;
-        self.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.16].CGColor;
+        self.alpha = 0.48;
+
+        UIView *track = [[UIView alloc] initWithFrame:CGRectZero];
+        track.userInteractionEnabled = NO;
+        track.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.24];
+        track.layer.cornerRadius = 2.0;
+        track.layer.shadowColor = [UIColor blackColor].CGColor;
+        track.layer.shadowOpacity = 0.35f;
+        track.layer.shadowRadius = 2.5f;
+        track.layer.shadowOffset = CGSizeMake(0, 1.0);
+        [self addSubview:track];
+        self.trackView = track;
+
+        UIView *td = [[UIView alloc] initWithFrame:CGRectZero];
+        td.userInteractionEnabled = NO;
+        td.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.65];
+        td.layer.cornerRadius = 2.0;
+        [self addSubview:td];
+        self.topDot = td;
+
+        UIView *bd = [[UIView alloc] initWithFrame:CGRectZero];
+        bd.userInteractionEnabled = NO;
+        bd.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.65];
+        bd.layer.cornerRadius = 2.0;
+        [self addSubview:bd];
+        self.botDot = bd;
+
+        UIView *thumb = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10.0, 26.0)];
+        thumb.userInteractionEnabled = NO;
+        thumb.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.86];
+        thumb.layer.cornerRadius = 5.0;
+        thumb.layer.borderWidth = 0.75;
+        thumb.layer.borderColor = [[UIColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.35] CGColor];
+        thumb.layer.shadowColor = [UIColor blackColor].CGColor;
+        thumb.layer.shadowOpacity = 0.40f;
+        thumb.layer.shadowRadius = 3.0f;
+        thumb.layer.shadowOffset = CGSizeMake(0, 1.0);
+        [self addSubview:thumb];
+        self.thumbView = thumb;
     }
     return self;
 }
 
-- (void)cancelActiveTouches {
-    self.primaryTouch = nil;
-    self.secondaryTouch = nil;
-    self.didDrag = NO;
-    self.twoFingerActive = NO;
-    self.twoFingerScrolled = NO;
-    self.scrollAccum = 0.0;
-    self.accumX = 0.0;
-    self.accumY = 0.0;
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    if (w <= 0 || h <= 0) return;
+    CGFloat cx = w * 0.5;
+    CGFloat trackH = MAX(40.0, h - 22.0);
+    self.trackView.frame = CGRectMake(cx - 2.0, (h - trackH) * 0.5, 4.0, trackH);
+    self.topDot.frame = CGRectMake(cx - 2.0, (h - trackH) * 0.5 - 8.0, 4.0, 4.0);
+    self.botDot.frame = CGRectMake(cx - 2.0, (h + trackH) * 0.5 + 4.0, 4.0, 4.0);
+    if (!self.activeTouch) {
+        self.thumbView.center = CGPointMake(cx, h * 0.5);
+    }
+}
+
+- (void)resetAnimated:(BOOL)animated {
+    self.activeTouch = nil;
+    CGPoint home = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
+    void (^apply)(void) = ^{
+        self.alpha = 0.48;
+        self.thumbView.center = home;
+        self.thumbView.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.86];
+        self.trackView.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.24];
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.20
+                              delay:0
+             usingSpringWithDamping:0.72
+              initialSpringVelocity:0.3
+                            options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction)
+                         animations:apply
+                         completion:nil];
+    } else {
+        apply();
+    }
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
-    NSArray<UITouch *> *all = e.allTouches.allObjects;
-    NSMutableArray<UITouch *> *ours = [NSMutableArray array];
-    for (UITouch *t in all) {
-        if (t.view == self) [ours addObject:t];
-    }
-    if (ours.count >= 2) {
-        self.twoFingerActive = YES;
-        self.twoFingerScrolled = NO;
-        self.scrollAccum = 0.0;
-        self.touchStartNs = void_monotonic_ns();
-        self.primaryTouch = ours[0];
-        self.secondaryTouch = ours[1];
-        self.startPt = [ours[0] locationInView:self];
-        self.secondStartPt = [ours[1] locationInView:self];
-        self.lastTwoFingerY = (self.startPt.y + self.secondStartPt.y) * 0.5;
-        return;
-    }
+    (void)e;
     UITouch *t = [ts anyObject];
     if (!t) return;
-    self.primaryTouch = t;
-    self.secondaryTouch = nil;
-    self.twoFingerActive = NO;
-    self.twoFingerScrolled = NO;
-    self.didDrag = NO;
-    self.accumX = 0.0;
-    self.accumY = 0.0;
-    self.touchStartNs = void_monotonic_ns();
-    self.startPt = [t locationInView:self];
-    self.lastPt = self.startPt;
+    self.activeTouch = t;
+    CGFloat y = [t locationInView:self].y;
+    self.startY = y;
+    self.lastY = y;
+    if (self.onTouchBegan) self.onTouchBegan();
+    [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+        self.alpha = 0.94;
+        self.thumbView.backgroundColor = [[UIColor systemTealColor] colorWithAlphaComponent:0.95];
+        self.trackView.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.38];
+    } completion:nil];
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
-    (void)ts;
-    if (self.twoFingerActive && self.primaryTouch && self.secondaryTouch) {
-        CGPoint p0 = [self.primaryTouch locationInView:self];
-        CGPoint p1 = [self.secondaryTouch locationInView:self];
-        CGFloat avgY = (p0.y + p1.y) * 0.5;
-        CGFloat dy = avgY - self.lastTwoFingerY;
-        self.lastTwoFingerY = avgY;
-        if (!self.twoFingerScrolled) {
-            CGFloat m0 = hypot(p0.x - self.startPt.x, p0.y - self.startPt.y);
-            CGFloat m1 = hypot(p1.x - self.secondStartPt.x, p1.y - self.secondStartPt.y);
-            if (m0 >= 8.0 || m1 >= 8.0) self.twoFingerScrolled = YES;
-        }
-        if (self.twoFingerScrolled) {
-            self.scrollAccum += dy * 3.2;
-            int step = (int)trunc(self.scrollAccum);
-            if (abs(step) >= 8) {
-                self.scrollAccum -= (CGFloat)step;
-                void_input_mouse_wheel(-step);
-            }
-        }
-        return;
+    (void)e;
+    if (!self.activeTouch || ![ts containsObject:self.activeTouch]) return;
+    CGFloat y = [self.activeTouch locationInView:self].y;
+    CGFloat dy = y - self.lastY;
+    self.lastY = y;
+
+    CGFloat h = self.bounds.size.height;
+    CGFloat trackH = MAX(40.0, h - 22.0);
+    CGFloat maxOff = MAX(10.0, trackH * 0.5 - 13.0);
+    CGFloat off = y - self.startY;
+    if (off < -maxOff) off = -maxOff;
+    if (off > maxOff) off = maxOff;
+    self.thumbView.center = CGPointMake(self.bounds.size.width * 0.5, h * 0.5 + off);
+
+    if (fabs(dy) >= 0.35 && self.onPitchDelta) {
+        self.onPitchDelta(dy, trackH);
     }
-    if (!self.primaryTouch || ![ts containsObject:self.primaryTouch]) return;
-    CGPoint cur = [self.primaryTouch locationInView:self];
-    CGFloat dx = cur.x - self.lastPt.x;
-    CGFloat dy = cur.y - self.lastPt.y;
-    self.lastPt = cur;
-    if (!self.didDrag && hypot(cur.x - self.startPt.x, cur.y - self.startPt.y) >= 4.0) {
-        self.didDrag = YES;
-    }
-    int gw = 0, gh = 0;
-    void_input_screen_size(&gw, &gh);
-    CGFloat baseScale = 1.35;
-    if (self.gameView && self.gameView.bounds.size.width > 0 && gw > 0) {
-        baseScale = ((CGFloat)gw / self.gameView.bounds.size.width) * 1.15;
-    }
-    s2_vc_move_cursor_rel(&self->_accumX, &self->_accumY, dx * baseScale, dy * baseScale);
-    if (self.onCursorMoved) self.onCursorMoved();
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
-    uint64_t elapsedMs = (void_monotonic_ns() - self.touchStartNs) / 1000000ull;
-    if (self.twoFingerActive) {
-        NSUInteger rem = 0;
-        for (UITouch *t in e.allTouches) {
-            if (t.view == self && ![ts containsObject:t]) rem++;
-        }
-        if (rem == 0) {
-            if (!self.twoFingerScrolled && elapsedMs < 280) {
-                if (self.onRequestClick) self.onRequestClick(1);
-            }
-            [self cancelActiveTouches];
-        }
-        return;
-    }
-    if (self.primaryTouch && [ts containsObject:self.primaryTouch]) {
-        CGPoint endPt = [self.primaryTouch locationInView:self];
-        CGFloat moved = hypot(endPt.x - self.startPt.x, endPt.y - self.startPt.y);
-        if (!self.didDrag && moved < 8.0 && elapsedMs < 250) {
-            if (self.onRequestClick) self.onRequestClick(0);
-        }
-        [self cancelActiveTouches];
+    (void)e;
+    if (self.activeTouch && [ts containsObject:self.activeTouch]) {
+        [self resetAnimated:YES];
+        if (self.onTouchEnded) self.onTouchEnded();
     }
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     (void)ts; (void)e;
-    [self cancelActiveTouches];
+    [self resetAnimated:YES];
+    if (self.onTouchEnded) self.onTouchEnded();
 }
 @end
 
-@interface Sims2TouchpadPanelView : UIVisualEffectView
+@interface Sims2TouchpadOverlayView : UIView
 @property (nonatomic, weak) Sims2MetalView *gameView;
-@property (nonatomic, strong) Sims2TouchpadSurfaceView *surface;
-@property (nonatomic, strong) UIButton *holdBtn;
-@property (nonatomic, strong) UIView *headerBar;
-@property (nonatomic, strong) UITouch *dragTouch;
-@property (nonatomic, assign) CGPoint dragStartSuper;
-@property (nonatomic, assign) CGPoint dragStartOrigin;
+@property (nonatomic, assign) BOOL cursorOnRight;
+@property (nonatomic, assign) BOOL accelEnabled;
+@property (nonatomic, assign) BOOL guidesAmbient;
+@property (nonatomic, assign) BOOL holdingPillVisible;
+@property (nonatomic, assign) uint32_t guideFadeSeq;
+
+@property (nonatomic, strong) CAGradientLayer *dividerLayer;
+@property (nonatomic, strong) CAGradientLayer *cursorEdgeGlow;
+@property (nonatomic, strong) UIView *cameraCueView;
+@property (nonatomic, strong) UIView *cursorCueView;
+@property (nonatomic, strong) UIVisualEffectView *topPill;
+@property (nonatomic, strong) UIButton *speedBtn;
+@property (nonatomic, strong) UIVisualEffectView *rotatePill;
+@property (nonatomic, strong) Sims2PitchStripView *pitchStrip;
+
+@property (nonatomic, strong) NSMutableArray<UITouch *> *cursorTouches;
+@property (nonatomic, strong) UITouch *cursorPrimaryTouch;
+@property (nonatomic, strong) UITouch *cursorRotateTapTouch;
+@property (nonatomic, assign) CGPoint cursorStartPt;
+@property (nonatomic, assign) CGPoint cursorLastPt;
+@property (nonatomic, assign) uint64_t cursorStartNs;
+@property (nonatomic, assign) uint64_t cursorLastMoveNs;
+@property (nonatomic, assign) BOOL cursorDidDrag;
+@property (nonatomic, assign) CGFloat cursorMovedTotal;
+@property (nonatomic, assign) BOOL cursorDoubleTapHold;
+@property (nonatomic, assign) BOOL cursorTwoFinger;
+@property (nonatomic, assign) BOOL cursorTwoFingerScrolled;
+@property (nonatomic, assign) uint64_t cursorTwoFingerStartNs;
+@property (nonatomic, assign) CGPoint cursorTwoFingerStart0;
+@property (nonatomic, assign) CGPoint cursorTwoFingerStart1;
+@property (nonatomic, assign) CGFloat cursorTwoFingerLastY;
+@property (nonatomic, assign) CGFloat cursorScrollAccum;
+@property (nonatomic, assign) uint64_t cursorRotateTapStartNs;
+@property (nonatomic, assign) CGPoint cursorRotateTapStartPt;
+@property (nonatomic, assign) uint64_t lastCursorTapNs;
+@property (nonatomic, assign) CGPoint lastCursorTapPt;
+@property (nonatomic, assign) double cursorAccumX;
+@property (nonatomic, assign) double cursorAccumY;
+
 @property (nonatomic, assign) uint32_t clickSeq;
 @property (nonatomic, assign) BOOL pendingTapDown;
 @property (nonatomic, assign) int pendingTapBtn;
+
+@property (nonatomic, strong) NSMutableArray<UITouch *> *cameraTouches;
+@property (nonatomic, assign) BOOL camContactActive;
+@property (nonatomic, assign) BOOL camPan1Engaged;
+@property (nonatomic, assign) CGPoint camPan1StartPt;
+@property (nonatomic, assign) CGPoint camPan1LastNorm;
+@property (nonatomic, assign) Sims2TpCam2Mode cam2Mode;
+@property (nonatomic, assign) CGPoint cam2StartCenter;
+@property (nonatomic, assign) CGPoint cam2LastNorm;
+@property (nonatomic, assign) CGFloat cam2InitialDist;
+@property (nonatomic, assign) CGFloat cam2LastDist;
+@property (nonatomic, assign) double cam2LastAngle;
+@property (nonatomic, assign) double cam2AngleAccum;
+@property (nonatomic, assign) CGFloat cam2LastY;
+
 @property (nonatomic, copy) void (^onCloseRequested)(void);
 @property (nonatomic, copy) void (^onCursorMoved)(void);
+@property (nonatomic, copy) void (^onCursorRipple)(UIColor *color);
+@property (nonatomic, copy) void (^onOverlayTouchBegan)(void);
+
 - (instancetype)initWithGameView:(Sims2MetalView *)gv;
-- (void)updateHoldButtonState:(BOOL)held;
+- (void)flashZoneGuides;
+- (void)updateHoldingObjectState:(BOOL)holding;
 - (void)cancelPendingClicksAndTouches;
-- (void)clampToSafeAreaInSuperview;
 @end
 
-@implementation Sims2TouchpadPanelView
-- (UIButton *)makePadActionBtn:(NSString *)title tag:(NSInteger)tag {
+@implementation Sims2TouchpadOverlayView
+
+static const double kSims2TpCursorFraction = 0.60;
+
+- (UIButton *)makePillIconBtn:(NSString *)symbol size:(CGFloat)ptSize accessibility:(NSString *)label action:(SEL)sel {
     UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
-    cfg.title = title;
+    cfg.image = [UIImage systemImageNamed:symbol];
+    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:ptSize weight:UIImageSymbolWeightSemibold];
     cfg.baseForegroundColor = [UIColor whiteColor];
-    cfg.contentInsets = NSDirectionalEdgeInsetsMake(2, 4, 2, 4);
-    cfg.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    cfg.background.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.12];
-    cfg.background.cornerRadius = 7.0;
-    cfg.background.strokeWidth = 0.75;
-    cfg.background.strokeColor = [[UIColor whiteColor] colorWithAlphaComponent:0.20];
-    cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *inAttrs) {
-        NSMutableDictionary *d = [inAttrs mutableCopy];
-        d[NSFontAttributeName] = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
-        return d;
-    };
-    UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
-    b.tag = tag;
-    b.translatesAutoresizingMaskIntoConstraints = NO;
-    [b addTarget:self action:@selector(onPadBtn:) forControlEvents:UIControlEventTouchUpInside];
-    return b;
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
+    cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
+    btn.translatesAutoresizingMaskIntoConstraints = NO;
+    btn.accessibilityLabel = label;
+    [btn addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+}
+
+- (UIView *)makeZoneCueBadgeWithSymbol:(NSString *)symbol tint:(UIColor *)tint {
+    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 44, 44)];
+    box.userInteractionEnabled = NO;
+    box.backgroundColor = [tint colorWithAlphaComponent:0.20];
+    box.layer.cornerRadius = 22.0;
+    box.layer.borderWidth = 1.0;
+    box.layer.borderColor = [tint colorWithAlphaComponent:0.42].CGColor;
+    UIImageView *iv = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:symbol]];
+    iv.preferredSymbolConfiguration = [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightSemibold];
+    iv.tintColor = [UIColor whiteColor];
+    iv.contentMode = UIViewContentModeCenter;
+    iv.frame = box.bounds;
+    [box addSubview:iv];
+    return box;
 }
 
 - (instancetype)initWithGameView:(Sims2MetalView *)gv {
-    if ((self = [super initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]])) {
+    if ((self = [super initWithFrame:gv ? gv.bounds : CGRectZero])) {
         _gameView = gv;
-        self.frame = CGRectMake(24, 140, 232, 184);
-        self.layer.cornerRadius = 16.0;
-        self.layer.masksToBounds = YES;
-        self.layer.borderWidth = 0.85;
-        self.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.24].CGColor;
-        self.exclusiveTouch = YES;
+        self.backgroundColor = [UIColor clearColor];
+        self.multipleTouchEnabled = YES;
+        self.exclusiveTouch = NO;
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
-        UIView *hdr = [[UIView alloc] initWithFrame:CGRectZero];
-        hdr.translatesAutoresizingMaskIntoConstraints = NO;
-        hdr.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.06];
-        self.headerBar = hdr;
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        _cursorOnRight = [ud objectForKey:kSims2PrefTouchpadCursorRight] ? [ud boolForKey:kSims2PrefTouchpadCursorRight] : YES;
+        _accelEnabled = [ud objectForKey:kSims2PrefTouchpadAccel] ? [ud boolForKey:kSims2PrefTouchpadAccel] : NO;
+        _cursorTouches = [NSMutableArray array];
+        _cameraTouches = [NSMutableArray array];
 
-        UIView *grip = [[UIView alloc] initWithFrame:CGRectZero];
-        grip.translatesAutoresizingMaskIntoConstraints = NO;
-        grip.userInteractionEnabled = NO;
-        grip.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.42];
-        grip.layer.cornerRadius = 2.0;
+        /* Subtle outer-edge sky-blue tint marking the Cursor side (no opaque box). */
+        CAGradientLayer *glow = [CAGradientLayer layer];
+        glow.colors = @[
+            (id)[[UIColor colorWithRed:0.35 green:0.76 blue:1.0 alpha:0.20] CGColor],
+            (id)[[UIColor clearColor] CGColor]
+        ];
+        glow.opacity = 0.0f;
+        [self.layer addSublayer:glow];
+        self.cursorEdgeGlow = glow;
 
-        UILabel *titleLbl = [[UILabel alloc] initWithFrame:CGRectZero];
-        titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
-        titleLbl.userInteractionEnabled = NO;
-        titleLbl.text = @"Pad";
-        titleLbl.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightSemibold];
-        titleLbl.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.75];
+        /* Thin gradient hairline along the 40/60 split boundary. */
+        CAGradientLayer *div = [CAGradientLayer layer];
+        div.colors = @[
+            (id)[[UIColor clearColor] CGColor],
+            (id)[[UIColor colorWithWhite:1.0 alpha:0.65] CGColor],
+            (id)[[UIColor colorWithWhite:1.0 alpha:0.65] CGColor],
+            (id)[[UIColor clearColor] CGColor]
+        ];
+        div.locations = @[@0.0, @0.22, @0.78, @1.0];
+        div.startPoint = CGPointMake(0.5, 0.0);
+        div.endPoint = CGPointMake(0.5, 1.0);
+        div.opacity = 0.0f;
+        [self.layer addSublayer:div];
+        self.dividerLayer = div;
 
-        UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
-        [closeBtn setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal];
-        closeBtn.tintColor = [[UIColor whiteColor] colorWithAlphaComponent:0.85];
-        closeBtn.accessibilityLabel = @"Close Touchpad";
-        [closeBtn setPreferredSymbolConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIImageSymbolWeightBold] forImageInState:UIControlStateNormal];
-        [closeBtn addTarget:self action:@selector(onCloseTapped) forControlEvents:UIControlEventTouchUpInside];
+        self.cameraCueView = [self makeZoneCueBadgeWithSymbol:@"arrow.up.and.down.and.arrow.left.and.right" tint:[UIColor whiteColor]];
+        self.cameraCueView.alpha = 0.0;
+        [self addSubview:self.cameraCueView];
 
-        [hdr addSubview:titleLbl];
-        [hdr addSubview:grip];
-        [hdr addSubview:closeBtn];
+        self.cursorCueView = [self makeZoneCueBadgeWithSymbol:@"cursorarrow.motionlines" tint:[UIColor systemTealColor]];
+        self.cursorCueView.alpha = 0.0;
+        [self addSubview:self.cursorCueView];
 
-        Sims2TouchpadSurfaceView *surf = [[Sims2TouchpadSurfaceView alloc] initWithFrame:CGRectZero];
-        surf.translatesAutoresizingMaskIntoConstraints = NO;
-        surf.gameView = gv;
-        __weak typeof(self) weakSelf = self;
-        surf.onCursorMoved = ^{
-            Sims2TouchpadPanelView *ss = weakSelf;
-            if (ss && ss.onCursorMoved) ss.onCursorMoved();
-        };
-        surf.onRequestClick = ^(int button) {
-            [weakSelf sendHoverThenClick:button];
-        };
-        self.surface = surf;
+        /* Compact icon-only floating pill anchored near the top of the split line (Swap | Fixed/Accel | Close). */
+        UIVisualEffectView *pill = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+        pill.layer.cornerRadius = 17.0;
+        pill.layer.masksToBounds = YES;
+        pill.layer.borderWidth = 0.75;
+        pill.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.24].CGColor;
+        pill.alpha = 0.84;
 
-        UIButton *leftBtn = [self makePadActionBtn:@"L" tag:1];
-        UIButton *holdBtn = [self makePadActionBtn:@"Hold" tag:2];
-        UIButton *rightBtn = [self makePadActionBtn:@"R" tag:3];
-        UIButton *rotBtn = [self makePadActionBtn:@"Rot" tag:4];
-        self.holdBtn = holdBtn;
+        UIButton *swapBtn = [self makePillIconBtn:@"arrow.left.arrow.right" size:12.5 accessibility:@"Swap Cursor Side" action:@selector(onSwapSideTapped)];
+        UIButton *speedBtn = [self makePillIconBtn:@"scope" size:13.0 accessibility:@"Toggle Cursor Speed Mode" action:@selector(onSpeedModeTapped)];
+        UIButton *closeBtn = [self makePillIconBtn:@"xmark" size:12.5 accessibility:@"Close Touchpad Mode" action:@selector(onCloseTapped)];
+        self.speedBtn = speedBtn;
 
-        UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[leftBtn, holdBtn, rightBtn, rotBtn]];
-        row.translatesAutoresizingMaskIntoConstraints = NO;
-        row.axis = UILayoutConstraintAxisHorizontal;
-        row.distribution = UIStackViewDistributionFillEqually;
-        row.spacing = 6.0;
-
-        [self.contentView addSubview:hdr];
-        [self.contentView addSubview:surf];
-        [self.contentView addSubview:row];
-
+        UIStackView *pStack = [[UIStackView alloc] initWithArrangedSubviews:@[swapBtn, speedBtn, closeBtn]];
+        pStack.translatesAutoresizingMaskIntoConstraints = NO;
+        pStack.axis = UILayoutConstraintAxisHorizontal;
+        pStack.alignment = UIStackViewAlignmentCenter;
+        pStack.spacing = 2.0;
+        [pill.contentView addSubview:pStack];
         [NSLayoutConstraint activateConstraints:@[
-            [hdr.topAnchor constraintEqualToAnchor:self.contentView.topAnchor],
-            [hdr.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor],
-            [hdr.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor],
-            [hdr.heightAnchor constraintEqualToConstant:28.0],
-
-            [titleLbl.leadingAnchor constraintEqualToAnchor:hdr.leadingAnchor constant:10.0],
-            [titleLbl.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
-
-            [grip.centerXAnchor constraintEqualToAnchor:hdr.centerXAnchor],
-            [grip.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
-            [grip.widthAnchor constraintEqualToConstant:36.0],
-            [grip.heightAnchor constraintEqualToConstant:4.0],
-
-            [closeBtn.trailingAnchor constraintEqualToAnchor:hdr.trailingAnchor constant:-4.0],
-            [closeBtn.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
-            [closeBtn.widthAnchor constraintEqualToConstant:28.0],
-            [closeBtn.heightAnchor constraintEqualToConstant:28.0],
-
-            [surf.topAnchor constraintEqualToAnchor:hdr.bottomAnchor constant:6.0],
-            [surf.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:8.0],
-            [surf.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-8.0],
-            [surf.bottomAnchor constraintEqualToAnchor:row.topAnchor constant:-6.0],
-
-            [row.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:8.0],
-            [row.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-8.0],
-            [row.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-8.0],
-            [row.heightAnchor constraintEqualToConstant:30.0],
+            [swapBtn.widthAnchor constraintEqualToConstant:34.0],
+            [swapBtn.heightAnchor constraintEqualToConstant:34.0],
+            [speedBtn.widthAnchor constraintEqualToConstant:34.0],
+            [speedBtn.heightAnchor constraintEqualToConstant:34.0],
+            [closeBtn.widthAnchor constraintEqualToConstant:34.0],
+            [closeBtn.heightAnchor constraintEqualToConstant:34.0],
+            [pStack.topAnchor constraintEqualToAnchor:pill.contentView.topAnchor],
+            [pStack.bottomAnchor constraintEqualToAnchor:pill.contentView.bottomAnchor],
+            [pStack.leadingAnchor constraintEqualToAnchor:pill.contentView.leadingAnchor constant:4.0],
+            [pStack.trailingAnchor constraintEqualToAnchor:pill.contentView.trailingAnchor constant:-4.0],
         ]];
+        [self addSubview:pill];
+        self.topPill = pill;
+
+        /* Contextual floating Rotate Pill (appears ONLY while holding an object in Buy/Build/Inventory). */
+        UIVisualEffectView *rpill = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+        rpill.layer.cornerRadius = 22.0;
+        rpill.layer.masksToBounds = YES;
+        rpill.layer.borderWidth = 0.85;
+        rpill.layer.borderColor = [[UIColor systemTealColor] colorWithAlphaComponent:0.45].CGColor;
+        rpill.alpha = 0.0;
+        rpill.hidden = YES;
+
+        UIButton *rotL = [self makePillIconBtn:@"rotate.left.fill" size:15.5 accessibility:@"Rotate Counter-Clockwise" action:@selector(onRotateLeftTapped)];
+        UIButton *rotR = [self makePillIconBtn:@"rotate.right.fill" size:15.5 accessibility:@"Rotate Clockwise" action:@selector(onRotateRightTapped)];
+        UIStackView *rStack = [[UIStackView alloc] initWithArrangedSubviews:@[rotL, rotR]];
+        rStack.translatesAutoresizingMaskIntoConstraints = NO;
+        rStack.axis = UILayoutConstraintAxisHorizontal;
+        rStack.alignment = UIStackViewAlignmentCenter;
+        rStack.spacing = 4.0;
+        [rpill.contentView addSubview:rStack];
+        [NSLayoutConstraint activateConstraints:@[
+            [rotL.widthAnchor constraintEqualToConstant:40.0],
+            [rotL.heightAnchor constraintEqualToConstant:40.0],
+            [rotR.widthAnchor constraintEqualToConstant:40.0],
+            [rotR.heightAnchor constraintEqualToConstant:40.0],
+            [rStack.topAnchor constraintEqualToAnchor:rpill.contentView.topAnchor constant:2.0],
+            [rStack.bottomAnchor constraintEqualToAnchor:rpill.contentView.bottomAnchor constant:-2.0],
+            [rStack.leadingAnchor constraintEqualToAnchor:rpill.contentView.leadingAnchor constant:4.0],
+            [rStack.trailingAnchor constraintEqualToAnchor:rpill.contentView.trailingAnchor constant:-4.0],
+        ]];
+        [self addSubview:rpill];
+        self.rotatePill = rpill;
+
+        /* Ultra-slim translucent edge pitch strip on the camera side (replaces bulky camera buttons;
+         * pan/zoom/twist stay pure touch gestures on the open camera side). */
+        __weak typeof(self) weakSelf = self;
+        Sims2PitchStripView *ps = [[Sims2PitchStripView alloc] initWithFrame:CGRectMake(0, 0, 30, 132)];
+        ps.onTouchBegan = ^{
+            Sims2TouchpadOverlayView *ss = weakSelf;
+            if (!ss) return;
+            if (ss.onOverlayTouchBegan) ss.onOverlayTouchBegan();
+            if (!ss.guidesAmbient) [ss fadeGuidesToAmbientAnimated:YES];
+            if (is_world_camera_context()) [ss ensureCamContact];
+        };
+        ps.onPitchDelta = ^(CGFloat dy, CGFloat trackH) {
+            Sims2TouchpadOverlayView *ss = weakSelf;
+            if (!ss || !is_world_camera_context() || trackH <= 0.0) return;
+            float pitch = (float)(-dy / trackH) * 1.65f;
+            if (pitch > 1.0f) pitch = 1.0f;
+            if (pitch < -1.0f) pitch = -1.0f;
+            [ss ensureCamContact];
+            s2_touch_camera(0.0f, 0.0f, 0.0f, 0.0f, pitch);
+        };
+        ps.onTouchEnded = ^{
+            Sims2TouchpadOverlayView *ss = weakSelf;
+            if (!ss) return;
+            if (!ss.camPan1Engaged && ss.cam2Mode == Sims2TpCam2ModeNone) {
+                [ss releaseCamContactIfNeeded];
+            }
+        };
+        [self addSubview:ps];
+        self.pitchStrip = ps;
+
+        [self updateSpeedButtonAppearance];
     }
     return self;
 }
 
-- (void)updateHoldButtonState:(BOOL)held {
-    UIButtonConfiguration *cfg = [self.holdBtn.configuration copy];
+- (void)updateSpeedButtonAppearance {
+    UIButtonConfiguration *cfg = [self.speedBtn.configuration copy];
     if (!cfg) return;
-    cfg.background.backgroundColor = held
-        ? [[UIColor systemOrangeColor] colorWithAlphaComponent:0.85]
-        : [[UIColor whiteColor] colorWithAlphaComponent:0.12];
-    cfg.background.strokeColor = held
-        ? [UIColor whiteColor]
-        : [[UIColor whiteColor] colorWithAlphaComponent:0.20];
-    self.holdBtn.configuration = cfg;
+    if (self.accelEnabled) {
+        cfg.image = [UIImage systemImageNamed:@"hare.fill"];
+        cfg.baseForegroundColor = [UIColor systemMintColor];
+        self.speedBtn.accessibilityLabel = @"Cursor Speed: Smooth Acceleration";
+    } else {
+        cfg.image = [UIImage systemImageNamed:@"scope"];
+        cfg.baseForegroundColor = [UIColor systemTealColor];
+        self.speedBtn.accessibilityLabel = @"Cursor Speed: Fixed Exact 1.8x";
+    }
+    self.speedBtn.configuration = cfg;
 }
 
-- (void)cancelPendingClicksAndTouches {
-    self.clickSeq++;
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGSize b = self.bounds.size;
+    if (b.width <= 0 || b.height <= 0) return;
+    CGRect safe = self.safeAreaLayoutGuide.layoutFrame;
+    if (safe.size.width <= 0 || safe.size.height <= 0) safe = self.bounds;
+
+    CGFloat divX = self.cursorOnRight ? (b.width * (1.0 - kSims2TpCursorFraction)) : (b.width * kSims2TpCursorFraction);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.dividerLayer.frame = CGRectMake(divX - 0.6, b.height * 0.12, 1.2, b.height * 0.76);
+    CGFloat glowW = MIN(110.0, b.width * 0.14);
+    if (self.cursorOnRight) {
+        self.cursorEdgeGlow.frame = CGRectMake(b.width - glowW, 0, glowW, b.height);
+        self.cursorEdgeGlow.startPoint = CGPointMake(1.0, 0.5);
+        self.cursorEdgeGlow.endPoint = CGPointMake(0.0, 0.5);
+    } else {
+        self.cursorEdgeGlow.frame = CGRectMake(0, 0, glowW, b.height);
+        self.cursorEdgeGlow.startPoint = CGPointMake(0.0, 0.5);
+        self.cursorEdgeGlow.endPoint = CGPointMake(1.0, 0.5);
+    }
+    [CATransaction commit];
+
+    CGFloat camCenterX = self.cursorOnRight ? (divX * 0.5) : (divX + (b.width - divX) * 0.5);
+    CGFloat curCenterX = self.cursorOnRight ? (divX + (b.width - divX) * 0.5) : (divX * 0.5);
+    self.cameraCueView.center = CGPointMake(camCenterX, b.height * 0.5);
+    self.cursorCueView.center = CGPointMake(curCenterX, b.height * 0.5);
+
+    CGFloat pillW = 114.0, pillH = 34.0;
+    CGFloat pillX = divX - pillW * 0.5;
+    CGFloat minX = safe.origin.x + 10.0;
+    CGFloat maxX = MAX(minX, CGRectGetMaxX(safe) - pillW - 10.0);
+    if (pillX < minX) pillX = minX;
+    if (pillX > maxX) pillX = maxX;
+    self.topPill.frame = CGRectMake(pillX, safe.origin.y + 8.0, pillW, pillH);
+
+    /* Keep floating mini controls cleanly above the bottom Sims 2 HUD on both iPad and iPhone. */
+    CGFloat hudClear = (b.height >= 650.0)
+        ? MAX(118.0, MIN(148.0, b.height * 0.145))
+        : MAX(72.0, MIN(94.0, b.height * 0.21));
+
+    CGFloat rpW = 92.0, rpH = 44.0;
+    CGFloat rpX = self.cursorOnRight ? (CGRectGetMaxX(safe) - rpW - 14.0) : (safe.origin.x + 14.0);
+    CGFloat rpY = MAX(safe.origin.y + 56.0, CGRectGetMaxY(safe) - rpH - hudClear);
+    self.rotatePill.frame = CGRectMake(rpX, rpY, rpW, rpH);
+
+    CGFloat psW = 30.0;
+    CGFloat usableTop = safe.origin.y + 52.0;
+    CGFloat usableBot = MAX(usableTop + 96.0, CGRectGetMaxY(safe) - hudClear - 12.0);
+    CGFloat psH = MIN(144.0, MAX(96.0, (usableBot - usableTop) * 0.45));
+    CGFloat psY = usableTop + (usableBot - usableTop - psH) * 0.5;
+    CGFloat psX = self.cursorOnRight ? (safe.origin.x + 8.0) : (CGRectGetMaxX(safe) - psW - 8.0);
+    self.pitchStrip.frame = CGRectMake(psX, psY, psW, psH);
+}
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || !self.userInteractionEnabled || self.alpha < 0.01) return nil;
+    CGPoint pTop = [self.topPill convertPoint:point fromView:self];
+    if (CGRectContainsPoint(self.topPill.bounds, pTop)) {
+        UIView *hit = [self.topPill hitTest:pTop withEvent:event];
+        return hit ? hit : self.topPill;
+    }
+    CGPoint pPs = [self.pitchStrip convertPoint:point fromView:self];
+    if (!self.pitchStrip.hidden && CGRectContainsPoint(CGRectInset(self.pitchStrip.bounds, -4.0, -4.0), pPs)) {
+        return self.pitchStrip;
+    }
+    if (!self.rotatePill.hidden && self.rotatePill.alpha > 0.05) {
+        CGPoint pRot = [self.rotatePill convertPoint:point fromView:self];
+        if (CGRectContainsPoint(self.rotatePill.bounds, pRot)) {
+            UIView *hit = [self.rotatePill hitTest:pRot withEvent:event];
+            return hit ? hit : self.rotatePill;
+        }
+    }
+    return [super hitTest:point withEvent:event];
+}
+
+- (void)fadeGuidesToAmbientAnimated:(BOOL)animated {
+    if (self.guidesAmbient) return;
+    self.guidesAmbient = YES;
+    self.guideFadeSeq++;
+    void (^apply)(void) = ^{
+        self.cameraCueView.alpha = 0.0;
+        self.cursorCueView.alpha = 0.0;
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.42 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:apply completion:nil];
+        [CATransaction begin];
+        [CATransaction setAnimationDuration:0.42];
+        self.dividerLayer.opacity = 0.15f;
+        self.cursorEdgeGlow.opacity = 0.25f;
+        [CATransaction commit];
+    } else {
+        apply();
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        self.dividerLayer.opacity = 0.15f;
+        self.cursorEdgeGlow.opacity = 0.25f;
+        [CATransaction commit];
+    }
+}
+
+- (void)flashZoneGuides {
+    self.guidesAmbient = NO;
+    uint32_t seq = ++self.guideFadeSeq;
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.dividerLayer.opacity = 0.74f;
+    self.cursorEdgeGlow.opacity = 1.0f;
+    [CATransaction commit];
+    self.cameraCueView.alpha = 0.92;
+    self.cursorCueView.alpha = 0.92;
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        Sims2TouchpadOverlayView *ss = weakSelf;
+        if (!ss || ss.guideFadeSeq != seq || ss.hidden) return;
+        [ss fadeGuidesToAmbientAnimated:YES];
+    });
+}
+
+- (void)updateHoldingObjectState:(BOOL)holding {
+    if (self.holdingPillVisible == holding) return;
+    self.holdingPillVisible = holding;
+    if (holding) {
+        self.rotatePill.hidden = NO;
+        self.rotatePill.transform = CGAffineTransformMakeTranslation(0, 8);
+        [UIView animateWithDuration:0.20 delay:0 options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState) animations:^{
+            self.rotatePill.alpha = 1.0;
+            self.rotatePill.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    } else {
+        __weak typeof(self) weakSelf = self;
+        [UIView animateWithDuration:0.18 delay:0 options:(UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState) animations:^{
+            self.rotatePill.alpha = 0.0;
+            self.rotatePill.transform = CGAffineTransformMakeTranslation(0, 8);
+        } completion:^(BOOL finished) {
+            (void)finished;
+            Sims2TouchpadOverlayView *ss = weakSelf;
+            if (ss && !ss.holdingPillVisible) ss.rotatePill.hidden = YES;
+        }];
+    }
+}
+
+- (void)pulseFingerFeedbackAt:(CGPoint)pt {
+    CAShapeLayer *dot = [CAShapeLayer layer];
+    dot.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(-12, -12, 24, 24)].CGPath;
+    dot.position = pt;
+    dot.fillColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10].CGColor;
+    dot.strokeColor = [[UIColor whiteColor] colorWithAlphaComponent:0.42].CGColor;
+    dot.lineWidth = 1.2;
+    [self.layer addSublayer:dot];
+
+    CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    scale.fromValue = @(0.65);
+    scale.toValue = @(1.45);
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @(0.55);
+    fade.toValue = @(0.0);
+    CAAnimationGroup *grp = [CAAnimationGroup animation];
+    grp.animations = @[scale, fade];
+    grp.duration = 0.25;
+    grp.fillMode = kCAFillModeForwards;
+    grp.removedOnCompletion = NO;
+    [dot addAnimation:grp forKey:@"fingerTap"];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(280 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        [dot removeFromSuperlayer];
+    });
+}
+
+- (void)onSwapSideTapped {
+    [self cancelPendingClicksAndTouches];
+    self.cursorOnRight = !self.cursorOnRight;
+    [[NSUserDefaults standardUserDefaults] setBool:self.cursorOnRight forKey:kSims2PrefTouchpadCursorRight];
+    [self flashZoneGuides];
+    ilog("[touchpad] cursorOnRight=%d", self.cursorOnRight ? 1 : 0);
+}
+
+- (void)onSpeedModeTapped {
+    self.accelEnabled = !self.accelEnabled;
+    [[NSUserDefaults standardUserDefaults] setBool:self.accelEnabled forKey:kSims2PrefTouchpadAccel];
+    [self updateSpeedButtonAppearance];
+    ilog("[touchpad] accelEnabled=%d", self.accelEnabled ? 1 : 0);
+}
+
+- (void)onRotateLeftTapped {
+    if (is_holding_object()) unfreeze_held_object();
+    pulse_key(0xBC); /* ',' rotates counter-clockwise */
+    if (self.onCursorRipple) self.onCursorRipple([UIColor systemTealColor]);
+}
+
+- (void)onRotateRightTapped {
+    if (is_holding_object()) unfreeze_held_object();
+    pulse_key(0xBE); /* '.' rotates clockwise */
+    if (self.onCursorRipple) self.onCursorRipple([UIColor systemTealColor]);
+}
+
+- (void)onCloseTapped {
+    [self cancelPendingClicksAndTouches];
+    if (self.onCloseRequested) self.onCloseRequested();
+}
+
+- (void)ensureCamContact {
+    if (!self.camContactActive) {
+        self.camContactActive = YES;
+        s2_touch_camera_contact(1);
+    }
+}
+
+- (void)releaseCamContactIfNeeded {
+    if (self.camContactActive) {
+        self.camContactActive = NO;
+        s2_touch_camera_contact(0);
+    }
+}
+
+- (void)resetCameraSideState {
+    [self.cameraTouches removeAllObjects];
+    self.camPan1Engaged = NO;
+    self.cam2Mode = Sims2TpCam2ModeNone;
+    self.cam2AngleAccum = 0.0;
+    [self releaseCamContactIfNeeded];
+}
+
+- (void)resetCursorSideState {
+    [self.cursorTouches removeAllObjects];
+    self.cursorPrimaryTouch = nil;
+    self.cursorRotateTapTouch = nil;
+    self.cursorDidDrag = NO;
+    self.cursorMovedTotal = 0.0;
+    self.cursorTwoFinger = NO;
+    self.cursorTwoFingerScrolled = NO;
+    self.cursorScrollAccum = 0.0;
+    self.cursorAccumX = 0.0;
+    self.cursorAccumY = 0.0;
+    if (self.cursorDoubleTapHold) {
+        self.cursorDoubleTapHold = NO;
+        [self.gameView setVirtualHoldLeftDownState:NO];
+    }
+}
+
+- (void)flushPendingTapDownIfNeeded {
     if (self.pendingTapDown) {
         self.pendingTapDown = NO;
         if (self.pendingTapBtn == 1 || !self.gameView.virtualHoldLeftDown) {
             void_input_mouse_button(self.pendingTapBtn, 0);
         }
     }
-    self.dragTouch = nil;
-    [self.surface cancelActiveTouches];
+}
+
+- (void)cancelPendingClicksAndTouches {
+    self.clickSeq++;
+    [self.pitchStrip resetAnimated:NO];
+    [self flushPendingTapDownIfNeeded];
+    [self resetCursorSideState];
+    [self resetCameraSideState];
 }
 
 - (void)sendHoverThenClick:(int)button {
     Sims2MetalView *gv = self.gameView;
     if (!gv) return;
     if (button == 0 && gv.virtualHoldLeftDown) {
-        /* While Hold is active, tapping L releases Hold cleanly rather than stacking clicks. */
         [gv setVirtualHoldLeftDownState:NO];
         return;
     }
+    /* Always flush an earlier pending down before starting a new click so rapid double-clicks never stick. */
+    [self flushPendingTapDownIfNeeded];
+
     uint32_t ux = 0, uy = 0;
     void_input_cursor(&ux, &uy);
     int gx = (int)ux, gy = (int)uy;
-    /* Hover update ~18ms before click prevents TS2 pie menus / UI buttons from immediately dismissing. */
+    /* Keep cursor stationary at exact (gx, gy) and post hover ~18ms before click so pie menus / UI buttons never dismiss. */
     void_input_mouse_move_to(gx, gy, gx, gy);
     if (self.onCursorMoved) self.onCursorMoved();
+    if (self.onCursorRipple) {
+        self.onCursorRipple(button == 1 ? [UIColor systemOrangeColor] : [UIColor whiteColor]);
+    }
+    if (button == 0) {
+        [gv notifyVirtualLeftClickAtGameX:gx y:gy];
+    }
+
     uint32_t seq = ++self.clickSeq;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        Sims2TouchpadPanelView *ss = weakSelf;
+        Sims2TouchpadOverlayView *ss = weakSelf;
         if (!ss || ss.clickSeq != seq || ss.hidden) return;
         Sims2MetalView *mgv = ss.gameView;
         if (!mgv || (button == 0 && mgv.virtualHoldLeftDown)) return;
@@ -452,7 +873,7 @@ static void s2_vc_move_cursor_rel(double *accumX, double *accumY, double dxRaw, 
         ss.pendingTapBtn = button;
         void_input_mouse_button(button, 1);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            Sims2TouchpadPanelView *ss2 = weakSelf;
+            Sims2TouchpadOverlayView *ss2 = weakSelf;
             if (!ss2 || ss2.clickSeq != seq || !ss2.pendingTapDown) return;
             ss2.pendingTapDown = NO;
             if (button == 1 || !ss2.gameView.virtualHoldLeftDown) {
@@ -462,72 +883,335 @@ static void s2_vc_move_cursor_rel(double *accumX, double *accumY, double dxRaw, 
     });
 }
 
-- (void)onPadBtn:(UIButton *)sender {
-    Sims2MetalView *gv = self.gameView;
-    if (!gv) return;
-    switch (sender.tag) {
-        case 1: [self sendHoverThenClick:0]; break;
-        case 2: [gv setVirtualHoldLeftDownState:!gv.virtualHoldLeftDown]; break;
-        case 3: [self sendHoverThenClick:1]; break;
-        case 4: pulse_key(0xBE); break;
-        default: break;
-    }
-}
-
-- (void)onCloseTapped {
-    [self cancelPendingClicksAndTouches];
-    if (self.onCloseRequested) self.onCloseRequested();
-}
-
-- (void)clampToSafeAreaInSuperview {
-    UIView *sv = self.superview;
-    if (!sv) return;
-    CGRect safe = sv.safeAreaLayoutGuide.layoutFrame;
-    if (safe.size.width <= 0 || safe.size.height <= 0) return;
-    CGRect f = self.frame;
-    CGFloat minX = safe.origin.x + 8.0;
-    CGFloat maxX = MAX(minX, CGRectGetMaxX(safe) - f.size.width - 8.0);
-    CGFloat minY = safe.origin.y + 8.0;
-    CGFloat maxY = MAX(minY, CGRectGetMaxY(safe) - f.size.height - 8.0);
-    if (f.origin.x < minX) f.origin.x = minX;
-    if (f.origin.x > maxX) f.origin.x = maxX;
-    if (f.origin.y < minY) f.origin.y = minY;
-    if (f.origin.y > maxY) f.origin.y = maxY;
-    self.frame = f;
+- (void)beginCameraTwoFinger {
+    if (self.cameraTouches.count < 2 || !self.gameView) return;
+    CGPoint p0 = [self.cameraTouches[0] locationInView:self];
+    CGPoint p1 = [self.cameraTouches[1] locationInView:self];
+    self.camPan1Engaged = NO;
+    self.cam2Mode = Sims2TpCam2ModeNone;
+    self.cam2StartCenter = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+    self.cam2LastNorm = [self.gameView normPoint:self.cam2StartCenter];
+    self.cam2InitialDist = hypot(p1.x - p0.x, p1.y - p0.y);
+    self.cam2LastDist = self.cam2InitialDist;
+    self.cam2LastAngle = atan2(p1.y - p0.y, p1.x - p0.x);
+    self.cam2AngleAccum = 0.0;
+    self.cam2LastY = self.cam2StartCenter.y;
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     (void)e;
-    UITouch *t = [ts anyObject];
-    if (!t || !self.superview) return;
-    CGPoint loc = [t locationInView:self];
-    if (CGRectContainsPoint(self.headerBar.frame, loc)) {
-        self.dragTouch = t;
-        self.dragStartSuper = [t locationInView:self.superview];
-        self.dragStartOrigin = self.frame.origin;
+    uint64_t now = void_monotonic_ns();
+    atomic_store(&g_preview_touch_state, (now & ~UINT64_C(1)) | 1u);
+    if (self.onOverlayTouchBegan) self.onOverlayTouchBegan();
+
+    Sims2MetalView *gv = self.gameView;
+    if (!gv) return;
+    CGFloat vw = self.bounds.size.width;
+    CGFloat vh = self.bounds.size.height;
+    CGFloat safeTop = self.safeAreaInsets.top;
+
+    for (UITouch *t in ts) {
+        if (@available(iOS 13.4, *)) {
+            if (t.type == UITouchTypeIndirectPointer) continue;
+        }
+        CGPoint pt = [t locationInView:self];
+        if (s2_ios_is_top_system_edge(pt.y, vh, safeTop)) continue;
+        BOOL isCursor = (s2_touchpad_point_is_cursor(pt.x, vw, self.cursorOnRight ? 1 : 0, kSims2TpCursorFraction) != 0);
+        if (isCursor) {
+            if (![self.cursorTouches containsObject:t]) [self.cursorTouches addObject:t];
+            if (self.cursorTouches.count == 1) {
+                self.cursorPrimaryTouch = t;
+                self.cursorRotateTapTouch = nil;
+                self.cursorTwoFinger = NO;
+                self.cursorTwoFingerScrolled = NO;
+                self.cursorDidDrag = NO;
+                self.cursorMovedTotal = 0.0;
+                self.cursorAccumX = 0.0;
+                self.cursorAccumY = 0.0;
+                self.cursorStartPt = pt;
+                self.cursorLastPt = pt;
+                self.cursorStartNs = now;
+                self.cursorLastMoveNs = now;
+
+                /* Double-tap & Drag engages Left Hold cleanly at the current cursor tip (never warps!). */
+                uint64_t sinceTapMs = (self.lastCursorTapNs > 0 && now >= self.lastCursorTapNs)
+                    ? ((now - self.lastCursorTapNs) / 1000000ull) : UINT64_MAX;
+                if (sinceTapMs < 280ull &&
+                    hypot(pt.x - self.lastCursorTapPt.x, pt.y - self.lastCursorTapPt.y) < 28.0 &&
+                    !gv.virtualHoldLeftDown) {
+                    self.cursorDoubleTapHold = YES;
+                    self.lastCursorTapNs = 0;
+                    [self flushPendingTapDownIfNeeded];
+                    [gv setVirtualHoldLeftDownState:YES];
+                }
+            } else if (self.cursorTouches.count == 2 && self.cursorPrimaryTouch) {
+                uint64_t heldMs = (now >= self.cursorStartNs) ? ((now - self.cursorStartNs) / 1000000ull) : 0;
+                s2_tp_second_finger_mode_t mode = s2_touchpad_classify_second_finger(
+                    [gv isHoldingAnyObject] ? 1 : 0, heldMs, (double)self.cursorMovedTotal);
+                if (mode == S2_TP_SECOND_TWO_FINGER) {
+                    if (self.cursorDoubleTapHold) {
+                        self.cursorDoubleTapHold = NO;
+                        [gv setVirtualHoldLeftDownState:NO];
+                    }
+                    self.cursorTwoFinger = YES;
+                    self.cursorTwoFingerScrolled = NO;
+                    self.cursorScrollAccum = 0.0;
+                    self.cursorTwoFingerStartNs = now;
+                    self.cursorTwoFingerStart0 = [self.cursorTouches[0] locationInView:self];
+                    self.cursorTwoFingerStart1 = [self.cursorTouches[1] locationInView:self];
+                    self.cursorTwoFingerLastY = (self.cursorTwoFingerStart0.y + self.cursorTwoFingerStart1.y) * 0.5;
+                } else if (mode == S2_TP_SECOND_ROTATE_TAP) {
+                    self.cursorRotateTapTouch = t;
+                    self.cursorRotateTapStartNs = now;
+                    self.cursorRotateTapStartPt = pt;
+                }
+            }
+        } else {
+            if (![self.cameraTouches containsObject:t]) [self.cameraTouches addObject:t];
+            if (self.cameraTouches.count == 1) {
+                self.camPan1Engaged = NO;
+                self.cam2Mode = Sims2TpCam2ModeNone;
+                self.camPan1StartPt = pt;
+                self.camPan1LastNorm = [gv normPoint:pt];
+            } else if (self.cameraTouches.count == 2) {
+                [self beginCameraTwoFinger];
+            }
+        }
     }
-    /* Swallow all touches on the panel so nothing leaks through to Sims2MetalView. */
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     (void)e;
-    if (!self.dragTouch || ![ts containsObject:self.dragTouch] || !self.superview) return;
-    CGPoint cur = [self.dragTouch locationInView:self.superview];
-    CGRect f = self.frame;
-    f.origin.x = self.dragStartOrigin.x + (cur.x - self.dragStartSuper.x);
-    f.origin.y = self.dragStartOrigin.y + (cur.y - self.dragStartSuper.y);
-    self.frame = f;
-    [self clampToSafeAreaInSuperview];
+    Sims2MetalView *gv = self.gameView;
+    if (!gv) return;
+    uint64_t now = void_monotonic_ns();
+
+    /* 1. Cursor side (pure relative delta, zero warp, cross-divider drag lock) */
+    if (self.cursorTwoFinger && self.cursorTouches.count >= 2) {
+        if ([ts containsObject:self.cursorTouches[0]] || [ts containsObject:self.cursorTouches[1]]) {
+            CGPoint p0 = [self.cursorTouches[0] locationInView:self];
+            CGPoint p1 = [self.cursorTouches[1] locationInView:self];
+            CGFloat avgY = (p0.y + p1.y) * 0.5;
+            CGFloat dy = avgY - self.cursorTwoFingerLastY;
+            self.cursorTwoFingerLastY = avgY;
+            if (!self.cursorTwoFingerScrolled) {
+                CGFloat m0 = hypot(p0.x - self.cursorTwoFingerStart0.x, p0.y - self.cursorTwoFingerStart0.y);
+                CGFloat m1 = hypot(p1.x - self.cursorTwoFingerStart1.x, p1.y - self.cursorTwoFingerStart1.y);
+                if (m0 >= 8.0 || m1 >= 8.0) self.cursorTwoFingerScrolled = YES;
+            }
+            if (self.cursorTwoFingerScrolled) {
+                self.cursorScrollAccum += dy * 3.2;
+                int step = (int)trunc(self.cursorScrollAccum);
+                if (abs(step) >= 8) {
+                    self.cursorScrollAccum -= (CGFloat)step;
+                    void_input_mouse_wheel(-step);
+                }
+            }
+        }
+    } else if (self.cursorPrimaryTouch && [ts containsObject:self.cursorPrimaryTouch]) {
+        CGPoint cur = [self.cursorPrimaryTouch locationInView:self];
+        CGFloat dx = cur.x - self.cursorLastPt.x;
+        CGFloat dy = cur.y - self.cursorLastPt.y;
+        self.cursorLastPt = cur;
+        CGFloat stepDist = hypot(dx, dy);
+        self.cursorMovedTotal += stepDist;
+        if (!self.cursorDidDrag && hypot(cur.x - self.cursorStartPt.x, cur.y - self.cursorStartPt.y) >= 4.0) {
+            self.cursorDidDrag = YES;
+        }
+        if (!self.guidesAmbient && self.cursorMovedTotal >= 16.0) {
+            [self fadeGuidesToAmbientAnimated:YES];
+        }
+        double dt = (now > self.cursorLastMoveNs) ? ((double)(now - self.cursorLastMoveNs) / 1e9) : (1.0 / 60.0);
+        self.cursorLastMoveNs = now;
+        if (dt < 0.004) dt = 0.004;
+        if (dt > 0.05) dt = 0.05;
+        double speed = (double)stepDist / dt;
+        double gain = s2_touchpad_pointer_gain(speed, self.accelEnabled ? 1 : 0);
+
+        int gw = 0, gh = 0;
+        void_input_screen_size(&gw, &gh);
+        if (gw <= 0) gw = g_native_w;
+        if (gh <= 0) gh = g_native_h;
+        double gdx = 0.0, gdy = 0.0;
+        s2_touchpad_rel_delta_to_game((double)dx, (double)dy,
+                                      (double)gv.bounds.size.width, (double)gv.bounds.size.height,
+                                      gw, gh, gain, &gdx, &gdy);
+        s2_vc_move_cursor_rel(&self->_cursorAccumX, &self->_cursorAccumY, gdx, gdy);
+        if (self.onCursorMoved) self.onCursorMoved();
+    }
+
+    /* 2. Camera side (pure s2_touch_camera + mouse_wheel — NEVER warps or moves the virtual cursor!) */
+    if (!is_world_camera_context()) return;
+    if (self.cameraTouches.count == 1) {
+        UITouch *ct = self.cameraTouches[0];
+        if ([ts containsObject:ct]) {
+            CGPoint pt = [ct locationInView:self];
+            if (!self.camPan1Engaged) {
+                if (hypot(pt.x - self.camPan1StartPt.x, pt.y - self.camPan1StartPt.y) >= 10.0) {
+                    self.camPan1Engaged = YES;
+                    self.camPan1LastNorm = [gv normPoint:pt];
+                    [self ensureCamContact];
+                    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
+                }
+            }
+            if (self.camPan1Engaged) {
+                CGPoint curNorm = [gv normPoint:pt];
+                float dx = (float)(curNorm.x - self.camPan1LastNorm.x);
+                float dy = (float)(curNorm.y - self.camPan1LastNorm.y);
+                if (fabsf(dx) > 0.0012f || fabsf(dy) > 0.0012f) {
+                    if (s2_touch_camera(dx, dy, 0.0f, 0.0f, 0.0f)) {
+                        self.camPan1LastNorm = curNorm;
+                    }
+                }
+            }
+        }
+    } else if (self.cameraTouches.count >= 2) {
+        UITouch *c0 = self.cameraTouches[0], *c1 = self.cameraTouches[1];
+        if ([ts containsObject:c0] || [ts containsObject:c1]) {
+            CGPoint p0 = [c0 locationInView:self];
+            CGPoint p1 = [c1 locationInView:self];
+            CGPoint center = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+            CGFloat dist = hypot(p1.x - p0.x, p1.y - p0.y);
+            CGFloat distDelta = dist - self.cam2InitialDist;
+            CGFloat vx = center.x - self.cam2StartCenter.x;
+            CGFloat vy = center.y - self.cam2StartCenter.y;
+            CGFloat moveDelta = hypot(vx, vy);
+
+            double angle = atan2(p1.y - p0.y, p1.x - p0.x);
+            double dAng = angle - self.cam2LastAngle;
+            while (dAng > M_PI) dAng -= 2.0 * M_PI;
+            while (dAng < -M_PI) dAng += 2.0 * M_PI;
+            self.cam2LastAngle = angle;
+            self.cam2AngleAccum += dAng;
+
+            if (self.cam2Mode == Sims2TpCam2ModeNone) {
+                if (fabs(vy) > 14.0 && fabs(vy) > fabs(vx) * 1.2 && fabs(distDelta) < 22.0 && fabs(self.cam2AngleAccum) < 0.22) {
+                    self.cam2Mode = Sims2TpCam2ModePitch;
+                    self.cam2LastY = center.y;
+                    [self ensureCamContact];
+                    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
+                } else if (fabs(distDelta) > 22.0 && fabs(distDelta) > moveDelta * 1.15) {
+                    self.cam2Mode = Sims2TpCam2ModePinch;
+                    self.cam2LastDist = dist;
+                    [self ensureCamContact];
+                    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
+                } else if (fabs(self.cam2AngleAccum) > 0.14) {
+                    self.cam2Mode = Sims2TpCam2ModeRotate;
+                    [self ensureCamContact];
+                    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
+                } else if (moveDelta > 20.0) {
+                    self.cam2Mode = Sims2TpCam2ModePan;
+                    self.cam2LastNorm = [gv normPoint:center];
+                    [self ensureCamContact];
+                    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
+                }
+                return;
+            }
+
+            if (self.cam2Mode == Sims2TpCam2ModeRotate) {
+                if (fabs(dAng) >= 0.002) {
+                    s2_touch_camera(0.0f, 0.0f, (float)dAng, 0.0f, 0.0f);
+                }
+            } else if (self.cam2Mode == Sims2TpCam2ModePinch) {
+                CGFloat d = dist - self.cam2LastDist;
+                if (fabs(d) >= 4.0) {
+                    void_input_mouse_wheel((int)(d * 3.0));
+                    self.cam2LastDist = dist;
+                }
+            } else if (self.cam2Mode == Sims2TpCam2ModePitch) {
+                CGFloat dy = center.y - self.cam2LastY;
+                self.cam2LastY = center.y;
+                CGFloat h = gv.bounds.size.height;
+                if (h > 0 && fabs(dy) >= 0.5) {
+                    float pitch = (float)(-dy / h) * 2.2f;
+                    if (pitch > 1.0f) pitch = 1.0f;
+                    if (pitch < -1.0f) pitch = -1.0f;
+                    s2_touch_camera(0.0f, 0.0f, 0.0f, 0.0f, pitch);
+                }
+            } else if (self.cam2Mode == Sims2TpCam2ModePan) {
+                CGPoint curNorm = [gv normPoint:center];
+                float dx = (float)(curNorm.x - self.cam2LastNorm.x);
+                float dy = (float)(curNorm.y - self.cam2LastNorm.y);
+                if (fabsf(dx) > 0.0015f || fabsf(dy) > 0.0015f) {
+                    if (s2_touch_camera(dx, dy, 0.0f, 0.0f, 0.0f)) {
+                        self.cam2LastNorm = curNorm;
+                    }
+                }
+            }
+        }
+    }
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     (void)e;
-    if (self.dragTouch && [ts containsObject:self.dragTouch]) self.dragTouch = nil;
+    uint64_t now = void_monotonic_ns();
+    atomic_store(&g_preview_touch_state, now & ~UINT64_C(1));
+
+    for (UITouch *t in ts) {
+        if ([self.cursorTouches containsObject:t]) {
+            CGPoint endPt = [t locationInView:self];
+            [self.cursorTouches removeObject:t];
+
+            if (t == self.cursorRotateTapTouch) {
+                self.cursorRotateTapTouch = nil;
+                uint64_t tapMs = (now >= self.cursorRotateTapStartNs) ? ((now - self.cursorRotateTapStartNs) / 1000000ull) : 999;
+                CGFloat tapMoved = hypot(endPt.x - self.cursorRotateTapStartPt.x, endPt.y - self.cursorRotateTapStartPt.y);
+                if (tapMs < 240ull && tapMoved < 15.0) {
+                    [self onRotateRightTapped];
+                    [self pulseFingerFeedbackAt:endPt];
+                }
+                continue;
+            }
+
+            if (self.cursorTwoFinger) {
+                if (self.cursorTouches.count == 0) {
+                    uint64_t elapsedMs = (now >= self.cursorTwoFingerStartNs) ? ((now - self.cursorTwoFingerStartNs) / 1000000ull) : 999;
+                    if (!self.cursorTwoFingerScrolled && elapsedMs < 280ull) {
+                        [self sendHoverThenClick:1];
+                        [self pulseFingerFeedbackAt:endPt];
+                    }
+                    [self resetCursorSideState];
+                }
+                continue;
+            }
+
+            if (t == self.cursorPrimaryTouch) {
+                uint64_t elapsedMs = (now >= self.cursorStartNs) ? ((now - self.cursorStartNs) / 1000000ull) : 999;
+                CGFloat moved = hypot(endPt.x - self.cursorStartPt.x, endPt.y - self.cursorStartPt.y);
+                if (self.cursorDoubleTapHold) {
+                    self.cursorDoubleTapHold = NO;
+                    [self.gameView setVirtualHoldLeftDownState:NO];
+                } else if (!self.cursorDidDrag && moved < 8.0 && elapsedMs < 260ull) {
+                    self.lastCursorTapNs = now;
+                    self.lastCursorTapPt = endPt;
+                    [self sendHoverThenClick:0];
+                    [self pulseFingerFeedbackAt:endPt];
+                }
+                if (self.cursorTouches.count == 0) {
+                    [self resetCursorSideState];
+                } else {
+                    self.cursorPrimaryTouch = nil;
+                }
+            }
+        } else if ([self.cameraTouches containsObject:t]) {
+            [self.cameraTouches removeObject:t];
+            if (self.cameraTouches.count == 0) {
+                [self resetCameraSideState];
+            } else if (self.cameraTouches.count == 1) {
+                self.cam2Mode = Sims2TpCam2ModeNone;
+                self.camPan1Engaged = NO;
+                CGPoint remPt = [self.cameraTouches[0] locationInView:self];
+                self.camPan1StartPt = remPt;
+                self.camPan1LastNorm = [self.gameView normPoint:remPt];
+            }
+        }
+    }
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     (void)ts; (void)e;
-    self.dragTouch = nil;
+    atomic_store(&g_preview_touch_state, void_monotonic_ns() & ~UINT64_C(1));
+    [self cancelPendingClicksAndTouches];
 }
 @end
 

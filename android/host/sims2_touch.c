@@ -737,6 +737,11 @@ int s2_touch_tool(void) { return (int)(uint32_t)s2_touch_tool_token(); }
 int s2_touch_fill_kind(void) { return (int)atomic_load(&shown_fill_kind); }
 int s2_touch_object_cost(void) { return atomic_load(&shown_cost); }
 
+#ifdef __APPLE__
+static _Atomic int inv_tool_holding = -1; /* -1 = unknown, 0 = empty, 1 = holding object */
+int s2_ios_inv_tool_holding(void) { return atomic_load(&inv_tool_holding); }
+#endif
+
 static void touch_tool_clear(void)
 {
     shown_pointer = shown_vtable = 0;
@@ -745,6 +750,9 @@ static void touch_tool_clear(void)
     atomic_store(&shown_fill_kind, 0);
     atomic_store(&shown_cost, -1);
     atomic_store(&shown_object, 0);atomic_store(&preview_object, 0);
+#ifdef __APPLE__
+    atomic_store(&inv_tool_holding, -1);
+#endif
 }
 
 /* One publisher for both games. Base still writes the atomics inline; Castaway
@@ -1161,7 +1169,12 @@ static uint32_t touch_bound_catalog_proc(uint32_t window)
 {
     unsigned context = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
     uint32_t manager = s2_touch_owner_manager();
-    if ((context != S2_TOUCH_BUY && context != S2_TOUCH_BUILD && context != S2_TOUCH_TOWN) || !manager ||
+#ifdef __APPLE__
+    int bad_context = (context != S2_TOUCH_BUY && context != S2_TOUCH_BUILD && context != S2_TOUCH_TOWN && context != S2_TOUCH_LIVE);
+#else
+    int bad_context = (context != S2_TOUCH_BUY && context != S2_TOUCH_BUILD && context != S2_TOUCH_TOWN);
+#endif
+    if (bad_context || !manager ||
         !void_vm_readable(window, 0x130) || MEM32(window + 4) != manager) return 0;
     uint32_t table = MEM32(window), interface = MEM32(window + 0xF8);
     if (!((table == 0xA0E54498u && interface == 0xA0E54754u) ||
@@ -1633,6 +1646,11 @@ static unsigned touch_widget(uint32_t window)
                 if (strstr(proc, "cTSWinProc") && strstr(proc, "Catalog")) flags |= 8;
                 if (touch_grid_proc(object) || touch_cas_grid_proc(object, window)) flags |= 8 | 32;
                 if (!strcmp(proc, ".?AVcTSWinProcCatalogThumbnail@@")) { flags |= 64; s2_catalog_track(object); }
+#ifdef __APPLE__
+                if (strstr(proc, "cTSWinProc") && strstr(proc, "Inventory") &&
+                    (strstr(proc, "Thumb") || strstr(proc, "Item") || strstr(proc, "Slot") || strstr(proc, "Object")))
+                    flags |= 64;
+#endif
                 node = MEM32(node);
             }
         }
@@ -2725,6 +2743,37 @@ static int touch_object_kind(uint32_t tool)
     return (state == 1 || state == 3) && object ? 2 : 0;
 }
 
+#ifdef __APPLE__
+static int touch_undoable_holding(uint32_t selected)
+{
+    if (!selected || !void_vm_readable(selected, 0x60) || MEM32(selected) != 0xA0DEBB54u ||
+        strcmp(touch_type(selected), ".?AVcTSUserToolUndoableObject@@")) return -1;
+    uint32_t state = MEM32(selected + 0x54), object = MEM32(selected + 0x5C);
+    if (!state && !object) return 0;
+    return ((state == 1 || state == 3) && object) ? 1 : -1;
+}
+
+static int touch_inventory_holding(uint32_t tool)
+{
+    if (!tool || !void_vm_readable(tool, 0x100)) return -1;
+    uint32_t slot_a = MEM32(tool + (MEM8(tool + 0xFC) ? 0x68 : 0x64));
+    uint32_t slot_b = MEM32(tool + (MEM8(tool + 0xFC) ? 0x64 : 0x68));
+    int ha = touch_undoable_holding(slot_a);
+    int hb = touch_undoable_holding(slot_b);
+    if (ha == 1 || hb == 1) return 1;
+    if (ha == 0 || hb == 0) return 0;
+    int saw_empty = 0;
+    for (uint32_t off = 0x40; off <= 0x110; off += 4) {
+        if (off == 0x64 || off == 0x68) continue;
+        if (!void_vm_readable(tool + off, 4)) break;
+        int h = touch_undoable_holding(MEM32(tool + off));
+        if (h == 1) return 1;
+        if (h == 0) saw_empty = 1;
+    }
+    return saw_empty ? 0 : -1;
+}
+#endif
+
 /* Scene hit is tool slot 29 (0xA078D789) on these vtables. Buy/Build scan only the empty Hand and the sledgehammer. */
 static int touch_world_pick_tool(uint32_t tool)
 {
@@ -3422,11 +3471,14 @@ void sub_A067D1BD(void)
 {
     unsigned context = s2_touch_context();
 #ifdef __APPLE__
-    if (touch_placement_context(context) &&
+    int ok_ctx = touch_placement_context(context);
+    int ok_tool = void_vm_readable(g_ecx, 0x100) &&
+        (MEM32(g_ecx) == 0xA0DE83FCu || !strcmp(touch_type(g_ecx), ".?AVcTSUserToolInventoryObject@@"));
 #else
-    if ((context == S2_TOUCH_BUY || context == S2_TOUCH_BUILD) &&
+    int ok_ctx = (context == S2_TOUCH_BUY || context == S2_TOUCH_BUILD);
+    int ok_tool = void_vm_readable(g_ecx, 0x100) && MEM32(g_ecx) == 0xA0DE83FCu;
 #endif
-        void_vm_readable(g_ecx, 0x100) && MEM32(g_ecx) == 0xA0DE83FCu) {
+    if (ok_ctx && ok_tool) {
         /* A stationary mouse pickup still quantizes its ray; touch rotation is explicit. */
         g_eax = 1; g_esp += 8; return;
     }
@@ -3578,17 +3630,17 @@ void s2_touch_pump(void)
 #ifdef __APPLE__
     static unsigned inv_diag_ctx = ~0u;
     static uint32_t inv_diag_tool = 0, inv_diag_vt = 0, inv_diag_obj = ~0u;
-    static int inv_diag_kind = -99;
+    static int inv_diag_kind = -99, inv_diag_hold = -99;
 #endif
     if (strncmp(type, ".?AVcTSUserTool", 15)) {
 #ifdef __APPLE__
         unsigned cur_ctx = s2_touch_context();
         uint32_t d_vt = (tool && void_vm_readable(tool, 4)) ? MEM32(tool) : 0;
         if (cur_ctx != inv_diag_ctx || tool != inv_diag_tool || d_vt != inv_diag_vt ||
-            0 != inv_diag_kind || 0 != inv_diag_obj) {
+            0 != inv_diag_kind || 0 != inv_diag_obj || -1 != inv_diag_hold) {
             inv_diag_ctx = cur_ctx; inv_diag_tool = tool; inv_diag_vt = d_vt;
-            inv_diag_kind = 0; inv_diag_obj = 0;
-            void_log("[inv-diag] ctx=%X tool=%08X vt=%08X type=%s kind=%d obj=%08X",
+            inv_diag_kind = 0; inv_diag_obj = 0; inv_diag_hold = -1;
+            void_log("[inv-diag] ctx=%X tool=%08X vt=%08X type=%s kind=%d obj=%08X invHold=-1",
                 cur_ctx, tool, d_vt, type, 0, 0u);
         }
 #endif
@@ -3613,13 +3665,15 @@ void s2_touch_pump(void)
     atomic_store(&shown_tool, (uint64_t)tool_generation << 32 | (unsigned)kind);
 #ifdef __APPLE__
     {
+        int cur_inv_hold = (kind == 8) ? touch_inventory_holding(tool) : -1;
+        atomic_store(&inv_tool_holding, cur_inv_hold);
         unsigned cur_ctx = s2_touch_context();
         if (cur_ctx != inv_diag_ctx || tool != inv_diag_tool || vtable != inv_diag_vt ||
-            kind != inv_diag_kind || object != inv_diag_obj) {
+            kind != inv_diag_kind || object != inv_diag_obj || cur_inv_hold != inv_diag_hold) {
             inv_diag_ctx = cur_ctx; inv_diag_tool = tool; inv_diag_vt = vtable;
-            inv_diag_kind = kind; inv_diag_obj = object;
-            void_log("[inv-diag] ctx=%X tool=%08X vt=%08X type=%s kind=%d obj=%08X",
-                cur_ctx, tool, vtable, type, kind, object);
+            inv_diag_kind = kind; inv_diag_obj = object; inv_diag_hold = cur_inv_hold;
+            void_log("[inv-diag] ctx=%X tool=%08X vt=%08X type=%s kind=%d obj=%08X invHold=%d",
+                cur_ctx, tool, vtable, type, kind, object, cur_inv_hold);
         }
     }
 #endif
