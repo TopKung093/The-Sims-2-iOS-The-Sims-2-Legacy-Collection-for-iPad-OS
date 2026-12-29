@@ -5,9 +5,23 @@
 static NSString * const kSims2PrefTouchpadCursorRight = @"s2_ios_touchpad_cursor_right_v1";
 static NSString * const kSims2PrefTouchpadAccel       = @"s2_ios_touchpad_accel_v1";
 
+typedef NS_ENUM(NSInteger, Sims2CursorVisualState) {
+    Sims2CursorVisualStateNormal = 0,
+    Sims2CursorVisualStateHoldingObject = 1,
+    Sims2CursorVisualStateDragHold = 2
+};
+
 @interface Sims2CursorOverlayView : UIView
-@property (nonatomic, strong) CAShapeLayer *arrowLayer;
-@property (nonatomic, strong) CAShapeLayer *holdDotLayer;
+@property (nonatomic, strong) CALayer *cursorRoot;
+@property (nonatomic, strong) CAGradientLayer *arrowGrad;
+@property (nonatomic, strong) CAShapeLayer *arrowOutline;
+@property (nonatomic, strong) CALayer *plumbobGroup;
+@property (nonatomic, strong) CAShapeLayer *pbTopLeft;
+@property (nonatomic, strong) CAShapeLayer *pbTopRight;
+@property (nonatomic, strong) CAShapeLayer *pbBotLeft;
+@property (nonatomic, strong) CAShapeLayer *pbBotRight;
+@property (nonatomic, strong) CAShapeLayer *pbOutline;
+@property (nonatomic, assign) Sims2CursorVisualState visualState;
 @property (nonatomic, assign) BOOL holdActive;
 @property (nonatomic, assign) CGPoint lastViewPt;
 - (void)updateForGameView:(Sims2MetalView *)mv holdActive:(BOOL)hold;
@@ -15,88 +29,240 @@ static NSString * const kSims2PrefTouchpadAccel       = @"s2_ios_touchpad_accel_
 @end
 
 @implementation Sims2CursorOverlayView
+static CAShapeLayer *s2_make_facet(CGPoint a, CGPoint b, CGPoint c) {
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    [p moveToPoint:a];
+    [p addLineToPoint:b];
+    [p addLineToPoint:c];
+    [p closePath];
+    CAShapeLayer *l = [CAShapeLayer layer];
+    l.path = p.CGPath;
+    l.lineWidth = 0.0;
+    return l;
+}
+
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.userInteractionEnabled = NO;
         self.backgroundColor = [UIColor clearColor];
         self.lastViewPt = CGPointMake(-1, -1);
+        _visualState = Sims2CursorVisualStateNormal;
 
-        /* Modern compact ~13x18pt rounded pointer (tip anchored at 0,0). */
+        /* Hotspot tip is pinned at exactly (0, 0) inside cursorRoot. */
+        CALayer *root = [CALayer layer];
+        root.bounds = CGRectMake(0, 0, 1, 1);
+        root.anchorPoint = CGPointZero;
+        root.position = CGPointMake(-100, -100);
+        [self.layer addSublayer:root];
+        self.cursorRoot = root;
+
+        /* Sculpted compact Sims 2 pearl-chrome arrow (~15x21pt). */
         UIBezierPath *arrow = [UIBezierPath bezierPath];
-        [arrow moveToPoint:CGPointMake(0.2, 0.2)];
-        [arrow addLineToPoint:CGPointMake(0.2, 13.4)];
-        [arrow addQuadCurveToPoint:CGPointMake(1.5, 13.9) controlPoint:CGPointMake(0.2, 14.5)];
-        [arrow addLineToPoint:CGPointMake(4.0, 11.4)];
-        [arrow addLineToPoint:CGPointMake(6.3, 16.5)];
-        [arrow addQuadCurveToPoint:CGPointMake(8.1, 16.9) controlPoint:CGPointMake(6.9, 17.5)];
-        [arrow addLineToPoint:CGPointMake(8.6, 16.7)];
-        [arrow addQuadCurveToPoint:CGPointMake(9.0, 15.0) controlPoint:CGPointMake(9.5, 16.1)];
-        [arrow addLineToPoint:CGPointMake(6.8, 10.1)];
-        [arrow addLineToPoint:CGPointMake(10.8, 10.1)];
-        [arrow addQuadCurveToPoint:CGPointMake(11.3, 8.6) controlPoint:CGPointMake(11.9, 10.0)];
-        [arrow addLineToPoint:CGPointMake(1.2, 0.1)];
-        [arrow addQuadCurveToPoint:CGPointMake(0.2, 0.2) controlPoint:CGPointMake(0.4, -0.3)];
+        [arrow moveToPoint:CGPointMake(0.0, 0.0)];
+        [arrow addLineToPoint:CGPointMake(0.0, 15.8)];
+        [arrow addQuadCurveToPoint:CGPointMake(1.4, 16.4) controlPoint:CGPointMake(0.0, 17.1)];
+        [arrow addLineToPoint:CGPointMake(4.8, 13.4)];
+        [arrow addLineToPoint:CGPointMake(7.5, 19.4)];
+        [arrow addQuadCurveToPoint:CGPointMake(9.4, 19.8) controlPoint:CGPointMake(8.2, 20.4)];
+        [arrow addLineToPoint:CGPointMake(9.9, 19.5)];
+        [arrow addQuadCurveToPoint:CGPointMake(10.3, 17.7) controlPoint:CGPointMake(10.8, 18.8)];
+        [arrow addLineToPoint:CGPointMake(7.7, 12.0)];
+        [arrow addLineToPoint:CGPointMake(12.5, 12.0)];
+        [arrow addQuadCurveToPoint:CGPointMake(13.1, 10.3) controlPoint:CGPointMake(13.8, 11.9)];
+        [arrow addLineToPoint:CGPointMake(1.3, 0.1)];
+        [arrow addQuadCurveToPoint:CGPointMake(0.0, 0.0) controlPoint:CGPointMake(0.4, -0.4)];
         [arrow closePath];
 
-        CAShapeLayer *al = [CAShapeLayer layer];
-        al.path = arrow.CGPath;
-        al.fillColor = [UIColor colorWithWhite:1.0 alpha:0.96].CGColor;
-        al.strokeColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.78].CGColor;
-        al.lineWidth = 1.05;
-        al.lineJoin = kCALineJoinRound;
-        al.shadowColor = [UIColor blackColor].CGColor;
-        al.shadowOpacity = 0.42f;
-        al.shadowRadius = 2.6f;
-        al.shadowOffset = CGSizeMake(0, 1.2);
-        [self.layer addSublayer:al];
-        self.arrowLayer = al;
+        CAShapeLayer *shadowMask = [CAShapeLayer layer];
+        shadowMask.path = arrow.CGPath;
+        shadowMask.fillColor = [UIColor whiteColor].CGColor;
+        shadowMask.shadowColor = [UIColor colorWithRed:0.02 green:0.08 blue:0.18 alpha:1.0].CGColor;
+        shadowMask.shadowOpacity = 0.46f;
+        shadowMask.shadowRadius = 2.8f;
+        shadowMask.shadowOffset = CGSizeMake(0.0, 1.4);
+        [root addSublayer:shadowMask];
 
-        CAShapeLayer *dot = [CAShapeLayer layer];
-        dot.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(10, -3, 6.5, 6.5)].CGPath;
-        dot.fillColor = [UIColor systemOrangeColor].CGColor;
-        dot.strokeColor = [UIColor whiteColor].CGColor;
-        dot.lineWidth = 1.1;
-        dot.hidden = YES;
-        [self.layer addSublayer:dot];
-        self.holdDotLayer = dot;
+        CAGradientLayer *grad = [CAGradientLayer layer];
+        grad.frame = CGRectMake(-1, -1, 16, 22);
+        grad.startPoint = CGPointMake(0.10, 0.05);
+        grad.endPoint = CGPointMake(0.88, 0.92);
+        CAShapeLayer *clipMask = [CAShapeLayer layer];
+        UIBezierPath *shiftedArrow = [arrow copy];
+        [shiftedArrow applyTransform:CGAffineTransformMakeTranslation(1.0, 1.0)];
+        clipMask.path = shiftedArrow.CGPath;
+        grad.mask = clipMask;
+        [root addSublayer:grad];
+        self.arrowGrad = grad;
+
+        /* Glossy Sims-UI top-left inner bevel highlight. */
+        UIBezierPath *sheen = [UIBezierPath bezierPath];
+        [sheen moveToPoint:CGPointMake(1.1, 13.8)];
+        [sheen addLineToPoint:CGPointMake(1.1, 1.8)];
+        [sheen addLineToPoint:CGPointMake(10.8, 10.6)];
+        CAShapeLayer *sheenLayer = [CAShapeLayer layer];
+        sheenLayer.path = sheen.CGPath;
+        sheenLayer.fillColor = [UIColor clearColor].CGColor;
+        sheenLayer.strokeColor = [[UIColor whiteColor] colorWithAlphaComponent:0.86].CGColor;
+        sheenLayer.lineWidth = 0.85;
+        sheenLayer.lineCap = kCALineCapRound;
+        sheenLayer.lineJoin = kCALineJoinRound;
+        [root addSublayer:sheenLayer];
+
+        CAShapeLayer *outline = [CAShapeLayer layer];
+        outline.path = arrow.CGPath;
+        outline.fillColor = [UIColor clearColor].CGColor;
+        outline.lineWidth = 1.15;
+        outline.lineJoin = kCALineJoinRound;
+        [root addSublayer:outline];
+        self.arrowOutline = outline;
+
+        /* Signature faceted mini Sims 2 Plumbob jewel beside the arrow shoulder. */
+        CGFloat cx = 14.8, cy = 15.6;
+        CGPoint pTop = CGPointMake(cx, cy - 6.2);
+        CGPoint pRight = CGPointMake(cx + 3.9, cy);
+        CGPoint pBot = CGPointMake(cx, cy + 6.2);
+        CGPoint pLeft = CGPointMake(cx - 3.9, cy);
+        CGPoint pMid = CGPointMake(cx - 0.55, cy - 0.35);
+
+        CALayer *pb = [CALayer layer];
+        pb.bounds = CGRectMake(0, 0, 1, 1);
+        pb.anchorPoint = CGPointZero;
+        pb.position = CGPointZero;
+
+        UIBezierPath *pbPath = [UIBezierPath bezierPath];
+        [pbPath moveToPoint:pTop];
+        [pbPath addLineToPoint:pRight];
+        [pbPath addLineToPoint:pBot];
+        [pbPath addLineToPoint:pLeft];
+        [pbPath closePath];
+
+        CAShapeLayer *pbGlow = [CAShapeLayer layer];
+        pbGlow.path = pbPath.CGPath;
+        pbGlow.fillColor = [UIColor colorWithRed:0.16 green:0.85 blue:0.25 alpha:1.0].CGColor;
+        pbGlow.shadowOpacity = 0.72f;
+        pbGlow.shadowRadius = 3.2f;
+        pbGlow.shadowOffset = CGSizeZero;
+        [pb addSublayer:pbGlow];
+
+        self.pbTopLeft = s2_make_facet(pTop, pMid, pLeft);
+        self.pbTopRight = s2_make_facet(pTop, pRight, pMid);
+        self.pbBotLeft = s2_make_facet(pLeft, pMid, pBot);
+        self.pbBotRight = s2_make_facet(pMid, pRight, pBot);
+        [pb addSublayer:self.pbTopLeft];
+        [pb addSublayer:self.pbTopRight];
+        [pb addSublayer:self.pbBotLeft];
+        [pb addSublayer:self.pbBotRight];
+
+        CAShapeLayer *pbOut = [CAShapeLayer layer];
+        pbOut.path = pbPath.CGPath;
+        pbOut.fillColor = [UIColor clearColor].CGColor;
+        pbOut.lineWidth = 0.7;
+        pbOut.lineJoin = kCALineJoinRound;
+        [pb addSublayer:pbOut];
+        self.pbOutline = pbOut;
+
+        CAShapeLayer *glint = [CAShapeLayer layer];
+        glint.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(cx - 1.9, cy - 3.3, 1.5, 2.3)].CGPath;
+        glint.fillColor = [[UIColor whiteColor] colorWithAlphaComponent:0.78].CGColor;
+        [pb addSublayer:glint];
+
+        [root addSublayer:pb];
+        self.plumbobGroup = pb;
+
+        [self applyVisualState:Sims2CursorVisualStateNormal];
     }
     return self;
 }
 
-- (void)setHoldActive:(BOOL)holdActive {
-    if (_holdActive == holdActive) return;
-    _holdActive = holdActive;
+- (void)applyVisualState:(Sims2CursorVisualState)state {
+    _visualState = state;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    if (holdActive) {
-        self.arrowLayer.fillColor = [UIColor systemOrangeColor].CGColor;
-        self.arrowLayer.strokeColor = [UIColor whiteColor].CGColor;
-        self.holdDotLayer.hidden = NO;
+    CAShapeLayer *pbGlow = (CAShapeLayer *)self.plumbobGroup.sublayers.firstObject;
+    if (state == Sims2CursorVisualStateDragHold) {
+        self.arrowGrad.colors = @[
+            (id)[UIColor colorWithRed:1.00 green:0.99 blue:0.88 alpha:0.98].CGColor,
+            (id)[UIColor colorWithRed:1.00 green:0.86 blue:0.42 alpha:0.98].CGColor,
+            (id)[UIColor colorWithRed:0.98 green:0.62 blue:0.12 alpha:0.98].CGColor
+        ];
+        self.arrowOutline.strokeColor = [UIColor colorWithRed:0.38 green:0.18 blue:0.00 alpha:0.92].CGColor;
+        self.pbTopLeft.fillColor = [UIColor colorWithRed:1.00 green:0.96 blue:0.62 alpha:1.0].CGColor;
+        self.pbTopRight.fillColor = [UIColor colorWithRed:1.00 green:0.78 blue:0.14 alpha:1.0].CGColor;
+        self.pbBotLeft.fillColor = [UIColor colorWithRed:0.88 green:0.53 blue:0.00 alpha:1.0].CGColor;
+        self.pbBotRight.fillColor = [UIColor colorWithRed:0.56 green:0.29 blue:0.00 alpha:1.0].CGColor;
+        self.pbOutline.strokeColor = [UIColor colorWithRed:0.46 green:0.24 blue:0.00 alpha:0.90].CGColor;
+        if ([pbGlow isKindOfClass:[CAShapeLayer class]]) {
+            pbGlow.shadowColor = [UIColor colorWithRed:1.0 green:0.78 blue:0.18 alpha:1.0].CGColor;
+            pbGlow.fillColor = [UIColor colorWithRed:1.0 green:0.75 blue:0.12 alpha:1.0].CGColor;
+        }
+    } else if (state == Sims2CursorVisualStateHoldingObject) {
+        self.arrowGrad.colors = @[
+            (id)[UIColor colorWithRed:0.95 green:1.00 blue:1.00 alpha:0.98].CGColor,
+            (id)[UIColor colorWithRed:0.70 green:0.95 blue:1.00 alpha:0.98].CGColor,
+            (id)[UIColor colorWithRed:0.28 green:0.78 blue:1.00 alpha:0.98].CGColor
+        ];
+        self.arrowOutline.strokeColor = [UIColor colorWithRed:0.00 green:0.24 blue:0.42 alpha:0.92].CGColor;
+        self.pbTopLeft.fillColor = [UIColor colorWithRed:0.74 green:0.98 blue:1.00 alpha:1.0].CGColor;
+        self.pbTopRight.fillColor = [UIColor colorWithRed:0.08 green:0.78 blue:1.00 alpha:1.0].CGColor;
+        self.pbBotLeft.fillColor = [UIColor colorWithRed:0.00 green:0.52 blue:0.80 alpha:1.0].CGColor;
+        self.pbBotRight.fillColor = [UIColor colorWithRed:0.00 green:0.30 blue:0.52 alpha:1.0].CGColor;
+        self.pbOutline.strokeColor = [UIColor colorWithRed:0.00 green:0.28 blue:0.48 alpha:0.92].CGColor;
+        if ([pbGlow isKindOfClass:[CAShapeLayer class]]) {
+            pbGlow.shadowColor = [UIColor colorWithRed:0.20 green:0.86 blue:1.0 alpha:1.0].CGColor;
+            pbGlow.fillColor = [UIColor colorWithRed:0.08 green:0.78 blue:1.0 alpha:1.0].CGColor;
+        }
     } else {
-        self.arrowLayer.fillColor = [UIColor colorWithWhite:1.0 alpha:0.96].CGColor;
-        self.arrowLayer.strokeColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.78].CGColor;
-        self.holdDotLayer.hidden = YES;
+        self.arrowGrad.colors = @[
+            (id)[UIColor colorWithRed:1.00 green:1.00 blue:1.00 alpha:0.98].CGColor,
+            (id)[UIColor colorWithRed:0.88 green:0.95 blue:1.00 alpha:0.98].CGColor,
+            (id)[UIColor colorWithRed:0.62 green:0.82 blue:1.00 alpha:0.98].CGColor
+        ];
+        self.arrowOutline.strokeColor = [UIColor colorWithRed:0.05 green:0.15 blue:0.30 alpha:0.90].CGColor;
+        self.pbTopLeft.fillColor = [UIColor colorWithRed:0.68 green:1.00 blue:0.44 alpha:1.0].CGColor;
+        self.pbTopRight.fillColor = [UIColor colorWithRed:0.16 green:0.86 blue:0.23 alpha:1.0].CGColor;
+        self.pbBotLeft.fillColor = [UIColor colorWithRed:0.07 green:0.62 blue:0.15 alpha:1.0].CGColor;
+        self.pbBotRight.fillColor = [UIColor colorWithRed:0.04 green:0.38 blue:0.10 alpha:1.0].CGColor;
+        self.pbOutline.strokeColor = [UIColor colorWithRed:0.04 green:0.30 blue:0.08 alpha:0.92].CGColor;
+        if ([pbGlow isKindOfClass:[CAShapeLayer class]]) {
+            pbGlow.shadowColor = [UIColor colorWithRed:0.26 green:1.00 blue:0.38 alpha:1.0].CGColor;
+            pbGlow.fillColor = [UIColor colorWithRed:0.16 green:0.86 blue:0.23 alpha:1.0].CGColor;
+        }
     }
     [CATransaction commit];
 }
 
+- (void)setHoldActive:(BOOL)holdActive {
+    _holdActive = holdActive;
+}
+
 - (void)pulseRippleWithColor:(UIColor *)color {
     if (self.hidden || self.lastViewPt.x < 0 || self.lastViewPt.y < 0) return;
-    UIColor *c = color ? color : [UIColor whiteColor];
+    UIColor *c = (color && ![color isEqual:[UIColor whiteColor]])
+        ? color
+        : [UIColor colorWithRed:0.22 green:0.92 blue:0.36 alpha:1.0];
+    /* Iconic Plumbob-shaped diamond pulse radiating from exact pointer tip. */
+    UIBezierPath *diamond = [UIBezierPath bezierPath];
+    [diamond moveToPoint:CGPointMake(0, -14)];
+    [diamond addLineToPoint:CGPointMake(9.5, 0)];
+    [diamond addLineToPoint:CGPointMake(0, 14)];
+    [diamond addLineToPoint:CGPointMake(-9.5, 0)];
+    [diamond closePath];
+
     CAShapeLayer *ring = [CAShapeLayer layer];
-    ring.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(-16, -16, 32, 32)].CGPath;
+    ring.path = diamond.CGPath;
     ring.position = self.lastViewPt;
-    ring.fillColor = [c colorWithAlphaComponent:0.18].CGColor;
-    ring.strokeColor = [c colorWithAlphaComponent:0.92].CGColor;
-    ring.lineWidth = 2.0;
+    ring.fillColor = [c colorWithAlphaComponent:0.20].CGColor;
+    ring.strokeColor = [c colorWithAlphaComponent:0.95].CGColor;
+    ring.lineWidth = 1.8;
+    ring.lineJoin = kCALineJoinRound;
     [self.layer addSublayer:ring];
 
     CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
-    scale.fromValue = @(0.35);
-    scale.toValue = @(1.85);
+    scale.fromValue = @(0.32);
+    scale.toValue = @(1.75);
 
     CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
-    fade.fromValue = @(0.95);
+    fade.fromValue = @(0.96);
     fade.toValue = @(0.0);
 
     CAAnimationGroup *grp = [CAAnimationGroup animation];
@@ -115,6 +281,12 @@ static NSString * const kSims2PrefTouchpadAccel       = @"s2_ios_touchpad_accel_
 - (void)updateForGameView:(Sims2MetalView *)mv holdActive:(BOOL)hold {
     if (!mv) return;
     self.holdActive = hold;
+    Sims2CursorVisualState nextState = hold
+        ? Sims2CursorVisualStateDragHold
+        : ([mv isHoldingAnyObject] ? Sims2CursorVisualStateHoldingObject : Sims2CursorVisualStateNormal);
+    if (nextState != self.visualState) {
+        [self applyVisualState:nextState];
+    }
     if (self.hidden) return;
     int gw = 0, gh = 0;
     void_input_screen_size(&gw, &gh);
@@ -128,8 +300,7 @@ static NSString * const kSims2PrefTouchpadAccel       = @"s2_ios_touchpad_accel_
     self.lastViewPt = pt;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    self.arrowLayer.position = pt;
-    self.holdDotLayer.position = pt;
+    self.cursorRoot.position = pt;
     [CATransaction commit];
 }
 @end
@@ -163,27 +334,30 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
     Sims2TpCam2ModePitch = 4
 };
 
-@interface Sims2PitchStripView : UIView
+@interface Sims2EdgeAxisStripView : UIView
+@property (nonatomic, assign) BOOL horizontal;
 @property (nonatomic, strong) UIView *trackView;
 @property (nonatomic, strong) UIView *thumbView;
-@property (nonatomic, strong) UIView *topDot;
-@property (nonatomic, strong) UIView *botDot;
+@property (nonatomic, strong) UIView *startDot;
+@property (nonatomic, strong) UIView *endDot;
 @property (nonatomic, strong) UITouch *activeTouch;
-@property (nonatomic, assign) CGFloat lastY;
-@property (nonatomic, assign) CGFloat startY;
+@property (nonatomic, assign) CGFloat lastCoord;
+@property (nonatomic, assign) CGFloat startCoord;
 @property (nonatomic, copy) void (^onTouchBegan)(void);
-@property (nonatomic, copy) void (^onPitchDelta)(CGFloat dy, CGFloat trackH);
+@property (nonatomic, copy) void (^onAxisDelta)(CGFloat delta, CGFloat trackLen);
 @property (nonatomic, copy) void (^onTouchEnded)(void);
+- (instancetype)initWithFrame:(CGRect)frame horizontal:(BOOL)horizontal;
 - (void)resetAnimated:(BOOL)animated;
 @end
 
-@implementation Sims2PitchStripView
-- (instancetype)initWithFrame:(CGRect)frame {
+@implementation Sims2EdgeAxisStripView
+- (instancetype)initWithFrame:(CGRect)frame horizontal:(BOOL)horizontal {
     if ((self = [super initWithFrame:frame])) {
+        _horizontal = horizontal;
         self.backgroundColor = [UIColor clearColor];
         self.multipleTouchEnabled = NO;
         self.exclusiveTouch = YES;
-        self.alpha = 0.48;
+        self.alpha = 0.46;
 
         UIView *track = [[UIView alloc] initWithFrame:CGRectZero];
         track.userInteractionEnabled = NO;
@@ -196,21 +370,21 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
         [self addSubview:track];
         self.trackView = track;
 
-        UIView *td = [[UIView alloc] initWithFrame:CGRectZero];
-        td.userInteractionEnabled = NO;
-        td.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.65];
-        td.layer.cornerRadius = 2.0;
-        [self addSubview:td];
-        self.topDot = td;
+        UIView *sd = [[UIView alloc] initWithFrame:CGRectZero];
+        sd.userInteractionEnabled = NO;
+        sd.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.65];
+        sd.layer.cornerRadius = 2.0;
+        [self addSubview:sd];
+        self.startDot = sd;
 
-        UIView *bd = [[UIView alloc] initWithFrame:CGRectZero];
-        bd.userInteractionEnabled = NO;
-        bd.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.65];
-        bd.layer.cornerRadius = 2.0;
-        [self addSubview:bd];
-        self.botDot = bd;
+        UIView *ed = [[UIView alloc] initWithFrame:CGRectZero];
+        ed.userInteractionEnabled = NO;
+        ed.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.65];
+        ed.layer.cornerRadius = 2.0;
+        [self addSubview:ed];
+        self.endDot = ed;
 
-        UIView *thumb = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10.0, 26.0)];
+        UIView *thumb = [[UIView alloc] initWithFrame:(horizontal ? CGRectMake(0, 0, 26.0, 10.0) : CGRectMake(0, 0, 10.0, 26.0))];
         thumb.userInteractionEnabled = NO;
         thumb.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.86];
         thumb.layer.cornerRadius = 5.0;
@@ -231,13 +405,20 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
     CGFloat w = self.bounds.size.width;
     CGFloat h = self.bounds.size.height;
     if (w <= 0 || h <= 0) return;
-    CGFloat cx = w * 0.5;
-    CGFloat trackH = MAX(40.0, h - 22.0);
-    self.trackView.frame = CGRectMake(cx - 2.0, (h - trackH) * 0.5, 4.0, trackH);
-    self.topDot.frame = CGRectMake(cx - 2.0, (h - trackH) * 0.5 - 8.0, 4.0, 4.0);
-    self.botDot.frame = CGRectMake(cx - 2.0, (h + trackH) * 0.5 + 4.0, 4.0, 4.0);
-    if (!self.activeTouch) {
-        self.thumbView.center = CGPointMake(cx, h * 0.5);
+    if (self.horizontal) {
+        CGFloat cy = h * 0.5;
+        CGFloat trackW = MAX(40.0, w - 22.0);
+        self.trackView.frame = CGRectMake((w - trackW) * 0.5, cy - 2.0, trackW, 4.0);
+        self.startDot.frame = CGRectMake((w - trackW) * 0.5 - 8.0, cy - 2.0, 4.0, 4.0);
+        self.endDot.frame = CGRectMake((w + trackW) * 0.5 + 4.0, cy - 2.0, 4.0, 4.0);
+        if (!self.activeTouch) self.thumbView.center = CGPointMake(w * 0.5, cy);
+    } else {
+        CGFloat cx = w * 0.5;
+        CGFloat trackH = MAX(40.0, h - 22.0);
+        self.trackView.frame = CGRectMake(cx - 2.0, (h - trackH) * 0.5, 4.0, trackH);
+        self.startDot.frame = CGRectMake(cx - 2.0, (h - trackH) * 0.5 - 8.0, 4.0, 4.0);
+        self.endDot.frame = CGRectMake(cx - 2.0, (h + trackH) * 0.5 + 4.0, 4.0, 4.0);
+        if (!self.activeTouch) self.thumbView.center = CGPointMake(cx, h * 0.5);
     }
 }
 
@@ -245,7 +426,7 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
     self.activeTouch = nil;
     CGPoint home = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
     void (^apply)(void) = ^{
-        self.alpha = 0.48;
+        self.alpha = 0.46;
         self.thumbView.center = home;
         self.thumbView.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.86];
         self.trackView.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.24];
@@ -268,9 +449,10 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
     UITouch *t = [ts anyObject];
     if (!t) return;
     self.activeTouch = t;
-    CGFloat y = [t locationInView:self].y;
-    self.startY = y;
-    self.lastY = y;
+    CGPoint pt = [t locationInView:self];
+    CGFloat c = self.horizontal ? pt.x : pt.y;
+    self.startCoord = c;
+    self.lastCoord = c;
     if (self.onTouchBegan) self.onTouchBegan();
     [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
         self.alpha = 0.94;
@@ -282,20 +464,25 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
 - (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     (void)e;
     if (!self.activeTouch || ![ts containsObject:self.activeTouch]) return;
-    CGFloat y = [self.activeTouch locationInView:self].y;
-    CGFloat dy = y - self.lastY;
-    self.lastY = y;
+    CGPoint pt = [self.activeTouch locationInView:self];
+    CGFloat c = self.horizontal ? pt.x : pt.y;
+    CGFloat delta = c - self.lastCoord;
+    self.lastCoord = c;
 
+    CGFloat w = self.bounds.size.width;
     CGFloat h = self.bounds.size.height;
-    CGFloat trackH = MAX(40.0, h - 22.0);
-    CGFloat maxOff = MAX(10.0, trackH * 0.5 - 13.0);
-    CGFloat off = y - self.startY;
+    CGFloat span = self.horizontal ? w : h;
+    CGFloat trackLen = MAX(40.0, span - 22.0);
+    CGFloat maxOff = MAX(10.0, trackLen * 0.5 - 13.0);
+    CGFloat off = c - self.startCoord;
     if (off < -maxOff) off = -maxOff;
     if (off > maxOff) off = maxOff;
-    self.thumbView.center = CGPointMake(self.bounds.size.width * 0.5, h * 0.5 + off);
+    self.thumbView.center = self.horizontal
+        ? CGPointMake(w * 0.5 + off, h * 0.5)
+        : CGPointMake(w * 0.5, h * 0.5 + off);
 
-    if (fabs(dy) >= 0.35 && self.onPitchDelta) {
-        self.onPitchDelta(dy, trackH);
+    if (fabs(delta) >= 0.35 && self.onAxisDelta) {
+        self.onAxisDelta(delta, trackLen);
     }
 }
 
@@ -329,7 +516,8 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
 @property (nonatomic, strong) UIVisualEffectView *topPill;
 @property (nonatomic, strong) UIButton *speedBtn;
 @property (nonatomic, strong) UIVisualEffectView *rotatePill;
-@property (nonatomic, strong) Sims2PitchStripView *pitchStrip;
+@property (nonatomic, strong) Sims2EdgeAxisStripView *pitchStrip;
+@property (nonatomic, strong) Sims2EdgeAxisStripView *yawStrip;
 
 @property (nonatomic, strong) NSMutableArray<UITouch *> *cursorTouches;
 @property (nonatomic, strong) UITouch *cursorPrimaryTouch;
@@ -365,6 +553,8 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
 @property (nonatomic, assign) CGPoint camPan1StartPt;
 @property (nonatomic, assign) CGPoint camPan1LastNorm;
 @property (nonatomic, assign) Sims2TpCam2Mode cam2Mode;
+@property (nonatomic, assign) CGPoint cam2Start0;
+@property (nonatomic, assign) CGPoint cam2Start1;
 @property (nonatomic, assign) CGPoint cam2StartCenter;
 @property (nonatomic, assign) CGPoint cam2LastNorm;
 @property (nonatomic, assign) CGFloat cam2InitialDist;
@@ -529,18 +719,28 @@ static const double kSims2TpCursorFraction = 0.60;
         [self addSubview:rpill];
         self.rotatePill = rpill;
 
-        /* Ultra-slim translucent edge pitch strip on the camera side (replaces bulky camera buttons;
-         * pan/zoom/twist stay pure touch gestures on the open camera side). */
+        /* Ultra-slim translucent edge pitch strip (vertical) and yaw rotate strip (horizontal)
+         * on the camera side — zero bulky buttons; open area keeps full 1/2-finger touch gestures. */
         __weak typeof(self) weakSelf = self;
-        Sims2PitchStripView *ps = [[Sims2PitchStripView alloc] initWithFrame:CGRectMake(0, 0, 30, 132)];
-        ps.onTouchBegan = ^{
+        void (^stripBegan)(void) = ^{
             Sims2TouchpadOverlayView *ss = weakSelf;
             if (!ss) return;
             if (ss.onOverlayTouchBegan) ss.onOverlayTouchBegan();
             if (!ss.guidesAmbient) [ss fadeGuidesToAmbientAnimated:YES];
             if (is_world_camera_context()) [ss ensureCamContact];
         };
-        ps.onPitchDelta = ^(CGFloat dy, CGFloat trackH) {
+        void (^stripEnded)(void) = ^{
+            Sims2TouchpadOverlayView *ss = weakSelf;
+            if (!ss) return;
+            if (!ss.camPan1Engaged && ss.cam2Mode == Sims2TpCam2ModeNone &&
+                !ss.pitchStrip.activeTouch && !ss.yawStrip.activeTouch) {
+                [ss releaseCamContactIfNeeded];
+            }
+        };
+
+        Sims2EdgeAxisStripView *ps = [[Sims2EdgeAxisStripView alloc] initWithFrame:CGRectMake(0, 0, 30, 128) horizontal:NO];
+        ps.onTouchBegan = stripBegan;
+        ps.onAxisDelta = ^(CGFloat dy, CGFloat trackH) {
             Sims2TouchpadOverlayView *ss = weakSelf;
             if (!ss || !is_world_camera_context() || trackH <= 0.0) return;
             float pitch = (float)(-dy / trackH) * 1.65f;
@@ -549,15 +749,24 @@ static const double kSims2TpCursorFraction = 0.60;
             [ss ensureCamContact];
             s2_touch_camera(0.0f, 0.0f, 0.0f, 0.0f, pitch);
         };
-        ps.onTouchEnded = ^{
-            Sims2TouchpadOverlayView *ss = weakSelf;
-            if (!ss) return;
-            if (!ss.camPan1Engaged && ss.cam2Mode == Sims2TpCam2ModeNone) {
-                [ss releaseCamContactIfNeeded];
-            }
-        };
+        ps.onTouchEnded = stripEnded;
         [self addSubview:ps];
         self.pitchStrip = ps;
+
+        Sims2EdgeAxisStripView *ys = [[Sims2EdgeAxisStripView alloc] initWithFrame:CGRectMake(0, 0, 124, 30) horizontal:YES];
+        ys.onTouchBegan = stripBegan;
+        ys.onAxisDelta = ^(CGFloat dx, CGFloat trackW) {
+            Sims2TouchpadOverlayView *ss = weakSelf;
+            if (!ss || !is_world_camera_context() || trackW <= 0.0) return;
+            float yaw = (float)(dx / trackW) * 3.6f;
+            if (yaw > 1.5f) yaw = 1.5f;
+            if (yaw < -1.5f) yaw = -1.5f;
+            [ss ensureCamContact];
+            s2_touch_camera(0.0f, 0.0f, yaw, 0.0f, 0.0f);
+        };
+        ys.onTouchEnded = stripEnded;
+        [self addSubview:ys];
+        self.yawStrip = ys;
 
         [self updateSpeedButtonAppearance];
     }
@@ -625,10 +834,15 @@ static const double kSims2TpCursorFraction = 0.60;
     CGFloat rpY = MAX(safe.origin.y + 56.0, CGRectGetMaxY(safe) - rpH - hudClear);
     self.rotatePill.frame = CGRectMake(rpX, rpY, rpW, rpH);
 
+    CGFloat yawW = MIN(132.0, MAX(92.0, b.width * 0.14)), yawH = 30.0;
+    CGFloat yawY = MAX(safe.origin.y + 56.0, CGRectGetMaxY(safe) - hudClear - yawH - 2.0);
+    CGFloat yawX = self.cursorOnRight ? (safe.origin.x + 14.0) : (CGRectGetMaxX(safe) - yawW - 14.0);
+    self.yawStrip.frame = CGRectMake(yawX, yawY, yawW, yawH);
+
     CGFloat psW = 30.0;
     CGFloat usableTop = safe.origin.y + 52.0;
-    CGFloat usableBot = MAX(usableTop + 96.0, CGRectGetMaxY(safe) - hudClear - 12.0);
-    CGFloat psH = MIN(144.0, MAX(96.0, (usableBot - usableTop) * 0.45));
+    CGFloat usableBot = MAX(usableTop + 92.0, yawY - 10.0);
+    CGFloat psH = MIN(138.0, MAX(92.0, (usableBot - usableTop) * 0.50));
     CGFloat psY = usableTop + (usableBot - usableTop - psH) * 0.5;
     CGFloat psX = self.cursorOnRight ? (safe.origin.x + 8.0) : (CGRectGetMaxX(safe) - psW - 8.0);
     self.pitchStrip.frame = CGRectMake(psX, psY, psW, psH);
@@ -644,6 +858,10 @@ static const double kSims2TpCursorFraction = 0.60;
     CGPoint pPs = [self.pitchStrip convertPoint:point fromView:self];
     if (!self.pitchStrip.hidden && CGRectContainsPoint(CGRectInset(self.pitchStrip.bounds, -4.0, -4.0), pPs)) {
         return self.pitchStrip;
+    }
+    CGPoint pYs = [self.yawStrip convertPoint:point fromView:self];
+    if (!self.yawStrip.hidden && CGRectContainsPoint(CGRectInset(self.yawStrip.bounds, -4.0, -6.0), pYs)) {
+        return self.yawStrip;
     }
     if (!self.rotatePill.hidden && self.rotatePill.alpha > 0.05) {
         CGPoint pRot = [self.rotatePill convertPoint:point fromView:self];
@@ -834,6 +1052,7 @@ static const double kSims2TpCursorFraction = 0.60;
 - (void)cancelPendingClicksAndTouches {
     self.clickSeq++;
     [self.pitchStrip resetAnimated:NO];
+    [self.yawStrip resetAnimated:NO];
     [self flushPendingTapDownIfNeeded];
     [self resetCursorSideState];
     [self resetCameraSideState];
@@ -856,7 +1075,10 @@ static const double kSims2TpCursorFraction = 0.60;
     void_input_mouse_move_to(gx, gy, gx, gy);
     if (self.onCursorMoved) self.onCursorMoved();
     if (self.onCursorRipple) {
-        self.onCursorRipple(button == 1 ? [UIColor systemOrangeColor] : [UIColor whiteColor]);
+        UIColor *rc = (button == 1)
+            ? [UIColor colorWithRed:1.00 green:0.64 blue:0.12 alpha:1.0]
+            : [UIColor colorWithRed:0.22 green:0.92 blue:0.36 alpha:1.0];
+        self.onCursorRipple(rc);
     }
     if (button == 0) {
         [gv notifyVirtualLeftClickAtGameX:gx y:gy];
@@ -889,6 +1111,8 @@ static const double kSims2TpCursorFraction = 0.60;
     CGPoint p1 = [self.cameraTouches[1] locationInView:self];
     self.camPan1Engaged = NO;
     self.cam2Mode = Sims2TpCam2ModeNone;
+    self.cam2Start0 = p0;
+    self.cam2Start1 = p1;
     self.cam2StartCenter = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
     self.cam2LastNorm = [self.gameView normPoint:self.cam2StartCenter];
     self.cam2InitialDist = hypot(p1.x - p0.x, p1.y - p0.y);
@@ -1085,18 +1309,22 @@ static const double kSims2TpCursorFraction = 0.60;
             self.cam2AngleAccum += dAng;
 
             if (self.cam2Mode == Sims2TpCam2ModeNone) {
-                if (fabs(vy) > 14.0 && fabs(vy) > fabs(vx) * 1.2 && fabs(distDelta) < 22.0 && fabs(self.cam2AngleAccum) < 0.22) {
-                    self.cam2Mode = Sims2TpCam2ModePitch;
-                    self.cam2LastY = center.y;
-                    [self ensureCamContact];
-                    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
-                } else if (fabs(distDelta) > 22.0 && fabs(distDelta) > moveDelta * 1.15) {
+                CGFloat d0x = p0.x - self.cam2Start0.x, d0y = p0.y - self.cam2Start0.y;
+                CGFloat d1x = p1.x - self.cam2Start1.x, d1y = p1.y - self.cam2Start1.y;
+                BOOL opposingMove = (d0x * d1x + d0y * d1y) < -12.0;
+                BOOL sameVertDir = (d0y * d1y > 0.0) && (fabs(d0y) > 8.0) && (fabs(d1y) > 8.0);
+                if (fabs(distDelta) > 22.0 && fabs(distDelta) > moveDelta * 1.15 && fabs(self.cam2AngleAccum) < 0.18) {
                     self.cam2Mode = Sims2TpCam2ModePinch;
                     self.cam2LastDist = dist;
                     [self ensureCamContact];
                     if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
-                } else if (fabs(self.cam2AngleAccum) > 0.14) {
+                } else if (fabs(self.cam2AngleAccum) > 0.075 || (opposingMove && fabs(self.cam2AngleAccum) > 0.045)) {
                     self.cam2Mode = Sims2TpCam2ModeRotate;
+                    [self ensureCamContact];
+                    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
+                } else if (sameVertDir && fabs(vy) > 14.0 && fabs(vy) > fabs(vx) * 1.2 && fabs(distDelta) < 24.0) {
+                    self.cam2Mode = Sims2TpCam2ModePitch;
+                    self.cam2LastY = center.y;
                     [self ensureCamContact];
                     if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
                 } else if (moveDelta > 20.0) {
@@ -1110,7 +1338,10 @@ static const double kSims2TpCursorFraction = 0.60;
 
             if (self.cam2Mode == Sims2TpCam2ModeRotate) {
                 if (fabs(dAng) >= 0.002) {
-                    s2_touch_camera(0.0f, 0.0f, (float)dAng, 0.0f, 0.0f);
+                    float yaw = (float)(dAng * 1.4);
+                    if (yaw > 1.5f) yaw = 1.5f;
+                    if (yaw < -1.5f) yaw = -1.5f;
+                    s2_touch_camera(0.0f, 0.0f, yaw, 0.0f, 0.0f);
                 }
             } else if (self.cam2Mode == Sims2TpCam2ModePinch) {
                 CGFloat d = dist - self.cam2LastDist;
