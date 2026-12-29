@@ -511,10 +511,6 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
 @property (nonatomic, strong) UIButton *speedBtn;
 @property (nonatomic, strong) UIVisualEffectView *rotatePill;
 @property (nonatomic, strong) Sims2EdgeAxisStripView *pitchStrip;
-@property (nonatomic, strong) UIVisualEffectView *camRotLeftBtn;
-@property (nonatomic, strong) UIVisualEffectView *camRotRightBtn;
-@property (nonatomic, assign) NSInteger camRotDir; /* 0=none, 1=left, -1=right */
-@property (nonatomic, strong) CADisplayLink *camRotLink;
 
 @property (nonatomic, strong) NSMutableArray<UITouch *> *cursorTouches;
 @property (nonatomic, strong) UITouch *cursorPrimaryTouch;
@@ -729,8 +725,7 @@ static const double kSims2TpCursorFraction = 0.60;
         void (^stripEnded)(void) = ^{
             Sims2TouchpadOverlayView *ss = weakSelf;
             if (!ss) return;
-            if (!ss.camPan1Engaged && ss.cam2Mode == Sims2TpCam2ModeNone &&
-                !ss.pitchStrip.activeTouch && ss.camRotDir == 0) {
+            if (!ss.camPan1Engaged && ss.cam2Mode == Sims2TpCam2ModeNone && !ss.pitchStrip.activeTouch) {
                 [ss releaseCamContactIfNeeded];
             }
         };
@@ -750,106 +745,9 @@ static const double kSims2TpCursorFraction = 0.60;
         [self addSubview:ps];
         self.pitchStrip = ps;
 
-        /* Two separate circular glass buttons for 360° camera rotation (Option B split). */
-        self.camRotLeftBtn = [self makeSeparateCamRotBtn:@"rotate.left" tag:1 accessibility:@"Rotate Camera Left"];
-        self.camRotRightBtn = [self makeSeparateCamRotBtn:@"rotate.right" tag:-1 accessibility:@"Rotate Camera Right"];
-        [self addSubview:self.camRotLeftBtn];
-        [self addSubview:self.camRotRightBtn];
-
         [self updateSpeedButtonAppearance];
     }
     return self;
-}
-
-- (void)dealloc {
-    if (self.camRotLink) {
-        [self.camRotLink invalidate];
-        self.camRotLink = nil;
-    }
-}
-
-- (UIVisualEffectView *)makeSeparateCamRotBtn:(NSString *)symbol tag:(NSInteger)tag accessibility:(NSString *)label {
-    UIVisualEffectView *wrap = [[UIVisualEffectView alloc] initWithEffect:nil];
-    wrap.frame = CGRectMake(0, 0, 44.0, 44.0);
-    wrap.backgroundColor = [UIColor clearColor];
-    wrap.contentView.backgroundColor = [UIColor clearColor];
-    wrap.layer.borderWidth = 0.0;
-    wrap.layer.masksToBounds = NO;
-
-    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
-    cfg.image = [UIImage systemImageNamed:symbol];
-    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:21.0 weight:UIImageSymbolWeightSemibold];
-    cfg.baseForegroundColor = [UIColor colorWithWhite:1.0 alpha:0.88];
-    cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
-    UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
-    btn.frame = wrap.bounds;
-    btn.tag = tag;
-    btn.accessibilityLabel = label;
-    btn.layer.shadowColor = [UIColor blackColor].CGColor;
-    btn.layer.shadowOpacity = 0.65f;
-    btn.layer.shadowRadius = 4.0f;
-    btn.layer.shadowOffset = CGSizeMake(0.0, 1.5);
-    [btn addTarget:self action:@selector(onSeparateCamRotDown:) forControlEvents:UIControlEventTouchDown];
-    [btn addTarget:self action:@selector(onSeparateCamRotUp:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
-    [wrap.contentView addSubview:btn];
-    return wrap;
-}
-
-- (void)onSeparateCamRotTick:(CADisplayLink *)dl {
-    if (self.camRotDir == 0 || self.hidden) {
-        if (self.camRotLink) self.camRotLink.paused = YES;
-        return;
-    }
-    if (!is_world_camera_context()) return;
-    double dt = dl.targetTimestamp > dl.timestamp ? (dl.targetTimestamp - dl.timestamp) : (1.0 / 60.0);
-    if (dt < 0.004) dt = 0.004;
-    if (dt > 0.05) dt = 0.05;
-    [self ensureCamContact];
-    s2_touch_camera(0.0f, 0.0f, (float)((double)self.camRotDir * 1.65 * dt), 0.0f, 0.0f);
-}
-
-- (void)onSeparateCamRotDown:(UIButton *)sender {
-    if (self.onOverlayTouchBegan) self.onOverlayTouchBegan();
-    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
-    self.camRotDir = sender.tag;
-    UIButtonConfiguration *cfg = [sender.configuration copy];
-    cfg.baseForegroundColor = [UIColor colorWithRed:0.20 green:0.86 blue:0.46 alpha:1.0];
-    sender.configuration = cfg;
-    sender.transform = CGAffineTransformMakeScale(0.90, 0.90);
-    if (is_world_camera_context()) {
-        [self ensureCamContact];
-        s2_touch_camera(0.0f, 0.0f, (float)((double)sender.tag * 0.14), 0.0f, 0.0f);
-    }
-    if (!self.camRotLink) {
-        Sims2DisplayLinkProxy *proxy = [[Sims2DisplayLinkProxy alloc] initWithTarget:self selector:@selector(onSeparateCamRotTick:)];
-        CADisplayLink *dl = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(handleTick:)];
-        [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-        self.camRotLink = dl;
-    }
-    self.camRotLink.paused = NO;
-}
-
-- (void)onSeparateCamRotUp:(UIButton *)sender {
-    (void)sender;
-    [self stopSeparateCamRot];
-}
-
-- (void)stopSeparateCamRot {
-    self.camRotDir = 0;
-    if (self.camRotLink) self.camRotLink.paused = YES;
-    for (UIVisualEffectView *wrap in @[self.camRotLeftBtn ?: [NSNull null], self.camRotRightBtn ?: [NSNull null]]) {
-        if (![wrap isKindOfClass:[UIVisualEffectView class]]) continue;
-        UIButton *btn = (UIButton *)wrap.contentView.subviews.firstObject;
-        if ([btn isKindOfClass:[UIButton class]]) {
-            UIButtonConfiguration *cfg = [btn.configuration copy];
-            cfg.baseForegroundColor = [UIColor colorWithWhite:1.0 alpha:0.88];
-            btn.configuration = cfg;
-            btn.transform = CGAffineTransformIdentity;
-        }
-    }
-    if (!self.camPan1Engaged && self.cam2Mode == Sims2TpCam2ModeNone && !self.pitchStrip.activeTouch) {
-        [self releaseCamContactIfNeeded];
-    }
 }
 
 - (void)updateSpeedButtonAppearance {
@@ -909,8 +807,8 @@ static const double kSims2TpCursorFraction = 0.60;
     CGFloat rpY = MAX(safe.origin.y + 56.0, CGRectGetMaxY(safe) - rpH - hudClear - 8.0);
     self.rotatePill.frame = CGRectMake(rpX, rpY, rpW, rpH);
 
-    /* Balanced camera-side vertical cluster: slim pitchStrip along outer edge + 18pt gap +
-     * borderless 44x44pt rotate icons locked to the exact same vertical center (no hit-box overlap). */
+    /* Minimal outer-edge pitchStrip locked to the camera-side vertical center;
+     * open camera area stays completely clear for 1/2-finger pan, pinch, twist, and pitch. */
     CGFloat usableTop = safe.origin.y + 56.0;
     CGFloat usableBot = MAX(usableTop + 104.0, CGRectGetMaxY(safe) - hudClear - 12.0);
     CGFloat camMidY = (usableTop + usableBot) * 0.5;
@@ -920,13 +818,6 @@ static const double kSims2TpCursorFraction = 0.60;
     CGFloat psY = camMidY - psH * 0.5;
     CGFloat psX = self.cursorOnRight ? (safe.origin.x + 12.0) : (CGRectGetMaxX(safe) - psW - 12.0);
     self.pitchStrip.frame = CGRectMake(psX, psY, psW, psH);
-
-    CGFloat rbSize = 44.0, rbGap = 12.0;
-    CGFloat totalH = rbSize * 2.0 + rbGap;
-    CGFloat topBtnY = camMidY - totalH * 0.5;
-    CGFloat rbX = self.cursorOnRight ? (safe.origin.x + 58.0) : (CGRectGetMaxX(safe) - rbSize - 58.0);
-    self.camRotLeftBtn.frame = CGRectMake(rbX, topBtnY, rbSize, rbSize);
-    self.camRotRightBtn.frame = CGRectMake(rbX, topBtnY + rbSize + rbGap, rbSize, rbSize);
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
@@ -939,16 +830,6 @@ static const double kSims2TpCursorFraction = 0.60;
     CGPoint pPs = [self.pitchStrip convertPoint:point fromView:self];
     if (!self.pitchStrip.hidden && CGRectContainsPoint(CGRectInset(self.pitchStrip.bounds, -4.0, -4.0), pPs)) {
         return self.pitchStrip;
-    }
-    CGPoint pRl = [self.camRotLeftBtn convertPoint:point fromView:self];
-    if (!self.camRotLeftBtn.hidden && CGRectContainsPoint(CGRectInset(self.camRotLeftBtn.bounds, -4.0, -4.0), pRl)) {
-        UIView *hit = [self.camRotLeftBtn hitTest:pRl withEvent:event];
-        return hit ? hit : self.camRotLeftBtn;
-    }
-    CGPoint pRr = [self.camRotRightBtn convertPoint:point fromView:self];
-    if (!self.camRotRightBtn.hidden && CGRectContainsPoint(CGRectInset(self.camRotRightBtn.bounds, -4.0, -4.0), pRr)) {
-        UIView *hit = [self.camRotRightBtn hitTest:pRr withEvent:event];
-        return hit ? hit : self.camRotRightBtn;
     }
     if (!self.rotatePill.hidden && self.rotatePill.alpha > 0.05) {
         CGPoint pRot = [self.rotatePill convertPoint:point fromView:self];
@@ -1400,15 +1281,19 @@ static const double kSims2TpCursorFraction = 0.60;
                 CGFloat d1x = p1.x - self.cam2Start1.x, d1y = p1.y - self.cam2Start1.y;
                 BOOL opposingMove = (d0x * d1x + d0y * d1y) < -12.0;
                 BOOL sameVertDir = (d0y * d1y > 0.0) && (fabs(d0y) > 8.0) && (fabs(d1y) > 8.0);
-                if (fabs(distDelta) > 22.0 && fabs(distDelta) > moveDelta * 1.15 && fabs(self.cam2AngleAccum) < 0.18) {
+                if (fabs(distDelta) > 24.0 && fabs(distDelta) > moveDelta * 1.15 && fabs(self.cam2AngleAccum) < 0.16) {
                     self.cam2Mode = Sims2TpCam2ModePinch;
                     self.cam2LastDist = dist;
                     [self ensureCamContact];
                     if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
-                } else if (fabs(self.cam2AngleAccum) > 0.075 || (opposingMove && fabs(self.cam2AngleAccum) > 0.045)) {
+                } else if (fabs(self.cam2AngleAccum) > 0.06 || (opposingMove && fabs(self.cam2AngleAccum) > 0.035)) {
                     self.cam2Mode = Sims2TpCam2ModeRotate;
                     [self ensureCamContact];
                     if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
+                    float initYaw = (float)(self.cam2AngleAccum * 1.65);
+                    if (initYaw > 1.5f) initYaw = 1.5f;
+                    if (initYaw < -1.5f) initYaw = -1.5f;
+                    s2_touch_camera(0.0f, 0.0f, initYaw, 0.0f, 0.0f);
                 } else if (sameVertDir && fabs(vy) > 14.0 && fabs(vy) > fabs(vx) * 1.2 && fabs(distDelta) < 24.0) {
                     self.cam2Mode = Sims2TpCam2ModePitch;
                     self.cam2LastY = center.y;
@@ -1424,8 +1309,8 @@ static const double kSims2TpCursorFraction = 0.60;
             }
 
             if (self.cam2Mode == Sims2TpCam2ModeRotate) {
-                if (fabs(dAng) >= 0.002) {
-                    float yaw = (float)(dAng * 1.4);
+                if (fabs(dAng) >= 0.0015) {
+                    float yaw = (float)(dAng * 1.65);
                     if (yaw > 1.5f) yaw = 1.5f;
                     if (yaw < -1.5f) yaw = -1.5f;
                     s2_touch_camera(0.0f, 0.0f, yaw, 0.0f, 0.0f);
