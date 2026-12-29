@@ -1276,16 +1276,20 @@ static const double kSims2TpCursorFraction = 0.60;
             self.cam2AngleAccum += dAng;
 
             if (self.cam2Mode == Sims2TpCam2ModeNone) {
-                CGFloat d0x = p0.x - self.cam2Start0.x, d0y = p0.y - self.cam2Start0.y;
-                CGFloat d1x = p1.x - self.cam2Start1.x, d1y = p1.y - self.cam2Start1.y;
-                BOOL opposingMove = (d0x * d1x + d0y * d1y) < -12.0;
+                CGFloat d0y = p0.y - self.cam2Start0.y;
+                CGFloat d1y = p1.y - self.cam2Start1.y;
                 BOOL sameVertDir = (d0y * d1y > 0.0) && (fabs(d0y) > 8.0) && (fabs(d1y) > 8.0);
-                if (fabs(distDelta) > 24.0 && fabs(distDelta) > moveDelta * 1.15 && fabs(self.cam2AngleAccum) < 0.16) {
+                /* Compare radial pinch change vs tangential twist arc length in the same unit (points)
+                 * so opposing finger motion during zoom never misfires Rotate from a 2° wrist tilt. */
+                CGFloat avgDist = MAX(40.0, (self.cam2InitialDist + dist) * 0.5);
+                CGFloat radialLen = fabs(distDelta);
+                CGFloat arcLen = fabs(self.cam2AngleAccum) * avgDist;
+                if (radialLen > 14.0 && radialLen > arcLen * 1.15 && radialLen > moveDelta * 0.85) {
                     self.cam2Mode = Sims2TpCam2ModePinch;
                     self.cam2LastDist = dist;
                     [self ensureCamContact];
                     if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
-                } else if (fabs(self.cam2AngleAccum) > 0.06 || (opposingMove && fabs(self.cam2AngleAccum) > 0.035)) {
+                } else if (arcLen > 14.0 && arcLen > radialLen * 1.25 && fabs(self.cam2AngleAccum) > 0.08) {
                     self.cam2Mode = Sims2TpCam2ModeRotate;
                     [self ensureCamContact];
                     if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
@@ -1293,7 +1297,7 @@ static const double kSims2TpCursorFraction = 0.60;
                     if (initYaw > 1.5f) initYaw = 1.5f;
                     if (initYaw < -1.5f) initYaw = -1.5f;
                     s2_touch_camera(0.0f, 0.0f, initYaw, 0.0f, 0.0f);
-                } else if (sameVertDir && fabs(vy) > 14.0 && fabs(vy) > fabs(vx) * 1.2 && fabs(distDelta) < 24.0) {
+                } else if (sameVertDir && fabs(vy) > 14.0 && fabs(vy) > fabs(vx) * 1.2 && radialLen < 22.0) {
                     self.cam2Mode = Sims2TpCam2ModePitch;
                     self.cam2LastY = center.y;
                     [self ensureCamContact];
