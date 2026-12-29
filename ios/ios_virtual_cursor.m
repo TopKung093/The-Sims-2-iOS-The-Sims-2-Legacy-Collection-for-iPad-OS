@@ -900,17 +900,18 @@ static const double kSims2TpCursorFraction = 0.60;
     CGFloat rpY = MAX(safe.origin.y + 56.0, CGRectGetMaxY(safe) - rpH - hudClear);
     self.rotatePill.frame = CGRectMake(rpX, rpY, rpW, rpH);
 
-    CGFloat yawW = MIN(132.0, MAX(92.0, b.width * 0.14)), yawH = 30.0;
-    CGFloat yawY = MAX(safe.origin.y + 56.0, CGRectGetMaxY(safe) - hudClear - yawH - 2.0);
-    CGFloat yawX = self.cursorOnRight ? (safe.origin.x + 14.0) : (CGRectGetMaxX(safe) - yawW - 14.0);
-    self.yawStrip.frame = CGRectMake(yawX, yawY, yawW, yawH);
+    CGFloat rbSize = 36.0, rbGap = 10.0;
+    CGFloat rbX = self.cursorOnRight ? (safe.origin.x + 12.0) : (CGRectGetMaxX(safe) - rbSize - 12.0);
+    CGFloat rbBotY = MAX(safe.origin.y + 96.0, CGRectGetMaxY(safe) - hudClear - rbSize - 4.0);
+    self.camRotRightBtn.frame = CGRectMake(rbX, rbBotY, rbSize, rbSize);
+    self.camRotLeftBtn.frame = CGRectMake(rbX, rbBotY - rbGap - rbSize, rbSize, rbSize);
 
     CGFloat psW = 30.0;
     CGFloat usableTop = safe.origin.y + 52.0;
-    CGFloat usableBot = MAX(usableTop + 92.0, yawY - 10.0);
-    CGFloat psH = MIN(138.0, MAX(92.0, (usableBot - usableTop) * 0.50));
+    CGFloat usableBot = MAX(usableTop + 88.0, self.camRotLeftBtn.frame.origin.y - 12.0);
+    CGFloat psH = MIN(132.0, MAX(88.0, (usableBot - usableTop) * 0.55));
     CGFloat psY = usableTop + (usableBot - usableTop - psH) * 0.5;
-    CGFloat psX = self.cursorOnRight ? (safe.origin.x + 8.0) : (CGRectGetMaxX(safe) - psW - 8.0);
+    CGFloat psX = self.cursorOnRight ? (safe.origin.x + 15.0) : (CGRectGetMaxX(safe) - psW - 15.0);
     self.pitchStrip.frame = CGRectMake(psX, psY, psW, psH);
 }
 
@@ -925,9 +926,15 @@ static const double kSims2TpCursorFraction = 0.60;
     if (!self.pitchStrip.hidden && CGRectContainsPoint(CGRectInset(self.pitchStrip.bounds, -4.0, -4.0), pPs)) {
         return self.pitchStrip;
     }
-    CGPoint pYs = [self.yawStrip convertPoint:point fromView:self];
-    if (!self.yawStrip.hidden && CGRectContainsPoint(CGRectInset(self.yawStrip.bounds, -4.0, -6.0), pYs)) {
-        return self.yawStrip;
+    CGPoint pRl = [self.camRotLeftBtn convertPoint:point fromView:self];
+    if (!self.camRotLeftBtn.hidden && CGRectContainsPoint(CGRectInset(self.camRotLeftBtn.bounds, -4.0, -4.0), pRl)) {
+        UIView *hit = [self.camRotLeftBtn hitTest:pRl withEvent:event];
+        return hit ? hit : self.camRotLeftBtn;
+    }
+    CGPoint pRr = [self.camRotRightBtn convertPoint:point fromView:self];
+    if (!self.camRotRightBtn.hidden && CGRectContainsPoint(CGRectInset(self.camRotRightBtn.bounds, -4.0, -4.0), pRr)) {
+        UIView *hit = [self.camRotRightBtn hitTest:pRr withEvent:event];
+        return hit ? hit : self.camRotRightBtn;
     }
     if (!self.rotatePill.hidden && self.rotatePill.alpha > 0.05) {
         CGPoint pRot = [self.rotatePill convertPoint:point fromView:self];
