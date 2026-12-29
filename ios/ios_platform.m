@@ -848,10 +848,10 @@ static void start_game_once(void) {
         act.state = (self.currentPerfMode == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
         [perfActions addObject:act];
     }
-    UIMenu *perfMenu = [UIMenu menuWithTitle:@"Performance & Frame Gen"
-                                       image:nil
+    UIMenu *perfMenu = [UIMenu menuWithTitle:(self.currentPerfMode == S2_PERF_60_NATIVE ? @"Native" : (self.currentPerfMode == S2_PERF_30_TO_60_FG ? @"FG" : @"Eco"))
+                                       image:[UIImage systemImageNamed:@"bolt.fill"]
                                   identifier:nil
-                                     options:UIMenuOptionsDisplayInline
+                                     options:0
                                     children:perfActions];
 
     NSArray<NSDictionary *> *aspectPresets = @[
@@ -869,10 +869,11 @@ static void start_game_once(void) {
         act.state = (self.currentAspectMode == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
         [aspectActions addObject:act];
     }
-    UIMenu *aspectMenu = [UIMenu menuWithTitle:@"Aspect Ratio"
-                                         image:nil
+    NSString *aspectLabel = (self.currentAspectMode == 1) ? @"4:3" : ((self.currentAspectMode == 2) ? @"16:9" : (isPad ? @"Full" : @"Full"));
+    UIMenu *aspectMenu = [UIMenu menuWithTitle:aspectLabel
+                                         image:[UIImage systemImageNamed:@"aspectratio.fill"]
                                     identifier:nil
-                                       options:UIMenuOptionsDisplayInline
+                                       options:0
                                       children:aspectActions];
 
     NSArray<NSDictionary *> *upscalePresets = @[
@@ -884,8 +885,12 @@ static void start_game_once(void) {
         @{ @"title": @"Ultra Perf (45%)",       @"val": @5 },
     ];
     NSMutableArray<UIAction *> *upscaleActions = [NSMutableArray array];
+    NSString *upscaleVal = @"Off";
     for (NSDictionary *p in upscalePresets) {
         int val = [p[@"val"] intValue];
+        if (self.currentUpscalingMode == val) {
+            upscaleVal = (val == 0) ? @"Off" : ((val == 1) ? @"75%" : ((val == 2) ? @"70%" : ((val == 3) ? @"65%" : ((val == 4) ? @"55%" : @"45%"))));
+        }
         UIAction *act = [UIAction actionWithTitle:p[@"title"] image:nil identifier:nil handler:^(__kindof UIAction *action) {
             (void)action;
             [weakSelf selectUpscalingMode:val];
@@ -893,13 +898,14 @@ static void start_game_once(void) {
         act.state = (self.currentUpscalingMode == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
         [upscaleActions addObject:act];
     }
-    UIMenu *upscaleMenu = [UIMenu menuWithTitle:@"Upscaling (MetalFX)"
-                                          image:nil
+    UIMenu *upscaleMenu = [UIMenu menuWithTitle:upscaleVal
+                                          image:[UIImage systemImageNamed:@"sparkles"]
                                      identifier:nil
-                                        options:UIMenuOptionsDisplayInline
+                                        options:0
                                        children:upscaleActions];
 
     NSMutableArray<UIAction *> *resActions = [NSMutableArray array];
+    NSString *resVal = mfxActive ? @"Auto" : @"Native";
     if (mfxActive) {
         UIAction *autoAct = [UIAction actionWithTitle:@"Auto (MetalFX)" image:nil identifier:nil handler:^(__kindof UIAction *action) {
             (void)action;
@@ -918,6 +924,7 @@ static void start_game_once(void) {
             double val = [p[@"val"] doubleValue];
             BOOL selected = (val <= 0.0 && self.currentResScale <= 0.0) ||
                             (val > 0.0 && fabs(self.currentResScale - val) < 0.05);
+            if (selected) resVal = p[@"title"];
             UIAction *act = [UIAction actionWithTitle:p[@"title"] image:nil identifier:nil handler:^(__kindof UIAction *action) {
                 (void)action;
                 [weakSelf selectResolutionScale:val];
@@ -926,10 +933,10 @@ static void start_game_once(void) {
             [resActions addObject:act];
         }
     }
-    UIMenu *resMenu = [UIMenu menuWithTitle:@"Render Resolution"
-                                      image:nil
+    UIMenu *resMenu = [UIMenu menuWithTitle:resVal
+                                      image:[UIImage systemImageNamed:@"viewfinder"]
                                  identifier:nil
-                                    options:UIMenuOptionsDisplayInline
+                                    options:0
                                    children:resActions];
 
     NSArray<NSDictionary *> *aaPresets = @[
@@ -939,8 +946,10 @@ static void start_game_once(void) {
         @{ @"title": @"4x MSAA", @"val": @4 },
     ];
     NSMutableArray<UIAction *> *aaActions = [NSMutableArray array];
+    NSString *aaVal = @"Off";
     for (NSDictionary *p in aaPresets) {
         int val = [p[@"val"] intValue];
+        if (!mfxActive && self.currentAaMode == val) aaVal = p[@"title"];
         UIAction *act = [UIAction actionWithTitle:p[@"title"] image:nil identifier:nil handler:^(__kindof UIAction *action) {
             (void)action;
             [weakSelf selectAaMode:val];
@@ -953,10 +962,10 @@ static void start_game_once(void) {
         }
         [aaActions addObject:act];
     }
-    UIMenu *aaMenu = [UIMenu menuWithTitle:@"Anti-Aliasing"
-                                     image:nil
+    UIMenu *aaMenu = [UIMenu menuWithTitle:aaVal
+                                     image:[UIImage systemImageNamed:@"square.split.2x2.fill"]
                                 identifier:nil
-                                   options:UIMenuOptionsDisplayInline
+                                   options:0
                                   children:aaActions];
 
     NSArray<NSDictionary *> *uiScalePresets = @[
@@ -973,10 +982,10 @@ static void start_game_once(void) {
         act.state = (self.currentUiScaleMode == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
         [uiScaleActions addObject:act];
     }
-    UIMenu *uiScaleMenu = [UIMenu menuWithTitle:@"Adaptive UI Scale"
-                                          image:nil
+    UIMenu *uiScaleMenu = [UIMenu menuWithTitle:(self.currentUiScaleMode ? @"Large" : @"Normal")
+                                          image:[UIImage systemImageNamed:@"textformat.size"]
                                      identifier:nil
-                                        options:UIMenuOptionsDisplayInline
+                                        options:0
                                        children:uiScaleActions];
 
     NSInteger maxHz = [UIScreen mainScreen].maximumFramesPerSecond;
@@ -997,13 +1006,13 @@ static void start_game_once(void) {
         }
         [fpsActions addObject:act];
     }
-    UIMenu *fpsMenu = [UIMenu menuWithTitle:@"Target FPS"
-                                      image:nil
+    UIMenu *fpsMenu = [UIMenu menuWithTitle:[NSString stringWithFormat:@"%d", self.currentTargetFps]
+                                      image:[UIImage systemImageNamed:@"gauge.with.dots.needle.67percent"]
                                  identifier:nil
-                                    options:UIMenuOptionsDisplayInline
+                                    options:0
                                    children:fpsActions];
 
-    return [UIMenu menuWithTitle:@"Graphics & Power" children:@[perfMenu, aspectMenu, upscaleMenu, resMenu, aaMenu, uiScaleMenu, fpsMenu]];
+    return [UIMenu menuWithTitle:@"" children:@[perfMenu, upscaleMenu, resMenu, aaMenu, fpsMenu, aspectMenu, uiScaleMenu]];
 }
 
 - (void)updateToggleBtnAppearance {
@@ -1182,18 +1191,12 @@ static void start_game_once(void) {
 
     NSArray *items = @[
         self.toggleBtn,
+        self.padBtn,
+        self.orbitBtn,
         self.cheatsBtn,
+        kbBtn,
         self.perfBtn,
         self.gfxBtn,
-        self.orbitBtn,
-        self.padBtn,
-        wallsBtn,
-        rotBtn,
-        pauseBtn,
-        spd1Btn,
-        spd2Btn,
-        spd3Btn,
-        kbBtn,
     ];
     for (UIView *sub in items) {
         if (sub != self.toggleBtn) sub.hidden = YES; /* Hidden by default on launch */
@@ -1206,10 +1209,10 @@ static void start_game_once(void) {
 
     self.toolbarContainer = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
     self.toolbarContainer.translatesAutoresizingMaskIntoConstraints = NO;
-    self.toolbarContainer.layer.cornerRadius = 15.0;
+    self.toolbarContainer.layer.cornerRadius = 22.0;
     self.toolbarContainer.layer.masksToBounds = YES;
-    self.toolbarContainer.layer.borderWidth = 0.75;
-    self.toolbarContainer.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.24].CGColor;
+    self.toolbarContainer.layer.borderWidth = 0.85;
+    self.toolbarContainer.layer.borderColor = [[UIColor colorWithRed:0.20 green:0.83 blue:0.60 alpha:0.32] CGColor];
     [self.toolbarContainer.contentView addSubview:self.toolbar];
     [self.view addSubview:self.toolbarContainer];
 
