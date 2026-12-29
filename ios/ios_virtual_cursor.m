@@ -769,23 +769,26 @@ static const double kSims2TpCursorFraction = 0.60;
 }
 
 - (UIVisualEffectView *)makeSeparateCamRotBtn:(NSString *)symbol tag:(NSInteger)tag accessibility:(NSString *)label {
-    UIVisualEffectView *wrap = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+    UIVisualEffectView *wrap = [[UIVisualEffectView alloc] initWithEffect:nil];
     wrap.frame = CGRectMake(0, 0, 44.0, 44.0);
-    wrap.contentView.backgroundColor = [UIColor colorWithRed:0.08 green:0.10 blue:0.14 alpha:0.34];
-    wrap.layer.cornerRadius = 22.0;
-    wrap.layer.masksToBounds = YES;
-    wrap.layer.borderWidth = 0.75;
-    wrap.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
+    wrap.backgroundColor = [UIColor clearColor];
+    wrap.contentView.backgroundColor = [UIColor clearColor];
+    wrap.layer.borderWidth = 0.0;
+    wrap.layer.masksToBounds = NO;
 
     UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
     cfg.image = [UIImage systemImageNamed:symbol];
-    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
-    cfg.baseForegroundColor = [UIColor colorWithWhite:1.0 alpha:0.92];
+    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:21.0 weight:UIImageSymbolWeightSemibold];
+    cfg.baseForegroundColor = [UIColor colorWithWhite:1.0 alpha:0.88];
     cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
     UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
     btn.frame = wrap.bounds;
     btn.tag = tag;
     btn.accessibilityLabel = label;
+    btn.layer.shadowColor = [UIColor blackColor].CGColor;
+    btn.layer.shadowOpacity = 0.65f;
+    btn.layer.shadowRadius = 4.0f;
+    btn.layer.shadowOffset = CGSizeMake(0.0, 1.5);
     [btn addTarget:self action:@selector(onSeparateCamRotDown:) forControlEvents:UIControlEventTouchDown];
     [btn addTarget:self action:@selector(onSeparateCamRotUp:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
     [wrap.contentView addSubview:btn];
@@ -809,8 +812,10 @@ static const double kSims2TpCursorFraction = 0.60;
     if (self.onOverlayTouchBegan) self.onOverlayTouchBegan();
     if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
     self.camRotDir = sender.tag;
-    UIVisualEffectView *wrap = (sender.tag > 0) ? self.camRotLeftBtn : self.camRotRightBtn;
-    wrap.contentView.backgroundColor = [[UIColor colorWithRed:0.20 green:0.83 blue:0.60 alpha:1.0] colorWithAlphaComponent:0.32];
+    UIButtonConfiguration *cfg = [sender.configuration copy];
+    cfg.baseForegroundColor = [UIColor colorWithRed:0.20 green:0.86 blue:0.46 alpha:1.0];
+    sender.configuration = cfg;
+    sender.transform = CGAffineTransformMakeScale(0.90, 0.90);
     if (is_world_camera_context()) {
         [self ensureCamContact];
         s2_touch_camera(0.0f, 0.0f, (float)((double)sender.tag * 0.14), 0.0f, 0.0f);
@@ -832,8 +837,16 @@ static const double kSims2TpCursorFraction = 0.60;
 - (void)stopSeparateCamRot {
     self.camRotDir = 0;
     if (self.camRotLink) self.camRotLink.paused = YES;
-    self.camRotLeftBtn.contentView.backgroundColor = [UIColor colorWithRed:0.05 green:0.08 blue:0.12 alpha:0.28];
-    self.camRotRightBtn.contentView.backgroundColor = [UIColor colorWithRed:0.05 green:0.08 blue:0.12 alpha:0.28];
+    for (UIVisualEffectView *wrap in @[self.camRotLeftBtn ?: [NSNull null], self.camRotRightBtn ?: [NSNull null]]) {
+        if (![wrap isKindOfClass:[UIVisualEffectView class]]) continue;
+        UIButton *btn = (UIButton *)wrap.contentView.subviews.firstObject;
+        if ([btn isKindOfClass:[UIButton class]]) {
+            UIButtonConfiguration *cfg = [btn.configuration copy];
+            cfg.baseForegroundColor = [UIColor colorWithWhite:1.0 alpha:0.88];
+            btn.configuration = cfg;
+            btn.transform = CGAffineTransformIdentity;
+        }
+    }
     if (!self.camPan1Engaged && self.cam2Mode == Sims2TpCam2ModeNone && !self.pitchStrip.activeTouch) {
         [self releaseCamContactIfNeeded];
     }
