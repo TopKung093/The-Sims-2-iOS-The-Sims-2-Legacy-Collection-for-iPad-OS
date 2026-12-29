@@ -1209,10 +1209,10 @@ static void start_game_once(void) {
 
     self.toolbarContainer = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
     self.toolbarContainer.translatesAutoresizingMaskIntoConstraints = NO;
-    self.toolbarContainer.layer.cornerRadius = 22.0;
+    self.toolbarContainer.layer.cornerRadius = 16.0;
     self.toolbarContainer.layer.masksToBounds = YES;
-    self.toolbarContainer.layer.borderWidth = 0.85;
-    self.toolbarContainer.layer.borderColor = [[UIColor colorWithRed:0.20 green:0.83 blue:0.60 alpha:0.32] CGColor];
+    self.toolbarContainer.layer.borderWidth = 0.75;
+    self.toolbarContainer.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.16].CGColor;
     [self.toolbarContainer.contentView addSubview:self.toolbar];
     [self.view addSubview:self.toolbarContainer];
 

@@ -770,17 +770,17 @@ static const double kSims2TpCursorFraction = 0.60;
 
 - (UIVisualEffectView *)makeSeparateCamRotBtn:(NSString *)symbol tag:(NSInteger)tag accessibility:(NSString *)label {
     UIVisualEffectView *wrap = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
-    wrap.frame = CGRectMake(0, 0, 36.0, 36.0);
-    wrap.contentView.backgroundColor = [UIColor colorWithRed:0.05 green:0.08 blue:0.12 alpha:0.28];
-    wrap.layer.cornerRadius = 18.0;
+    wrap.frame = CGRectMake(0, 0, 44.0, 44.0);
+    wrap.contentView.backgroundColor = [UIColor colorWithRed:0.08 green:0.10 blue:0.14 alpha:0.34];
+    wrap.layer.cornerRadius = 22.0;
     wrap.layer.masksToBounds = YES;
-    wrap.layer.borderWidth = 0.9;
-    wrap.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.24].CGColor;
+    wrap.layer.borderWidth = 0.75;
+    wrap.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
 
     UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
     cfg.image = [UIImage systemImageNamed:symbol];
-    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:14.0 weight:UIImageSymbolWeightSemibold];
-    cfg.baseForegroundColor = [UIColor colorWithWhite:1.0 alpha:0.95];
+    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
+    cfg.baseForegroundColor = [UIColor colorWithWhite:1.0 alpha:0.92];
     cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
     UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
     btn.frame = wrap.bounds;
@@ -900,18 +900,20 @@ static const double kSims2TpCursorFraction = 0.60;
     CGFloat rpY = MAX(safe.origin.y + 56.0, CGRectGetMaxY(safe) - rpH - hudClear);
     self.rotatePill.frame = CGRectMake(rpX, rpY, rpW, rpH);
 
-    CGFloat rbSize = 36.0, rbGap = 10.0;
-    CGFloat rbX = self.cursorOnRight ? (safe.origin.x + 12.0) : (CGRectGetMaxX(safe) - rbSize - 12.0);
-    CGFloat rbBotY = MAX(safe.origin.y + 96.0, CGRectGetMaxY(safe) - hudClear - rbSize - 4.0);
-    self.camRotRightBtn.frame = CGRectMake(rbX, rbBotY, rbSize, rbSize);
-    self.camRotLeftBtn.frame = CGRectMake(rbX, rbBotY - rbGap - rbSize, rbSize, rbSize);
+    CGFloat rbSize = 44.0, rbGap = 14.0;
+    CGFloat midY = (safe.origin.y + 44.0 + (CGRectGetMaxY(safe) - hudClear)) * 0.5;
+    CGFloat totalH = rbSize * 2.0 + rbGap;
+    CGFloat topBtnY = MAX(safe.origin.y + 56.0, midY - totalH * 0.5);
+    CGFloat rbX = self.cursorOnRight ? (safe.origin.x + 40.0) : (CGRectGetMaxX(safe) - rbSize - 40.0);
+    self.camRotLeftBtn.frame = CGRectMake(rbX, topBtnY, rbSize, rbSize);
+    self.camRotRightBtn.frame = CGRectMake(rbX, topBtnY + rbSize + rbGap, rbSize, rbSize);
 
-    CGFloat psW = 30.0;
-    CGFloat usableTop = safe.origin.y + 52.0;
-    CGFloat usableBot = MAX(usableTop + 88.0, self.camRotLeftBtn.frame.origin.y - 12.0);
-    CGFloat psH = MIN(132.0, MAX(88.0, (usableBot - usableTop) * 0.55));
+    CGFloat psW = 28.0;
+    CGFloat usableTop = safe.origin.y + 56.0;
+    CGFloat usableBot = MAX(usableTop + 96.0, CGRectGetMaxY(safe) - hudClear - 12.0);
+    CGFloat psH = MIN(156.0, MAX(96.0, (usableBot - usableTop) * 0.55));
     CGFloat psY = usableTop + (usableBot - usableTop - psH) * 0.5;
-    CGFloat psX = self.cursorOnRight ? (safe.origin.x + 15.0) : (CGRectGetMaxX(safe) - psW - 15.0);
+    CGFloat psX = self.cursorOnRight ? (safe.origin.x + 6.0) : (CGRectGetMaxX(safe) - psW - 6.0);
     self.pitchStrip.frame = CGRectMake(psX, psY, psW, psH);
 }
 
@@ -958,14 +960,14 @@ static const double kSims2TpCursorFraction = 0.60;
         [UIView animateWithDuration:0.42 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:apply completion:nil];
         [CATransaction begin];
         [CATransaction setAnimationDuration:0.42];
-        self.dividerLayer.opacity = 0.15f;
+        self.dividerLayer.opacity = 0.0f;
         self.cursorEdgeGlow.opacity = 0.25f;
         [CATransaction commit];
     } else {
         apply();
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        self.dividerLayer.opacity = 0.15f;
+        self.dividerLayer.opacity = 0.0f;
         self.cursorEdgeGlow.opacity = 0.25f;
         [CATransaction commit];
     }
@@ -978,7 +980,7 @@ static const double kSims2TpCursorFraction = 0.60;
     [self layoutIfNeeded];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    self.dividerLayer.opacity = 0.74f;
+    self.dividerLayer.opacity = 0.0f;
     self.cursorEdgeGlow.opacity = 1.0f;
     [CATransaction commit];
     self.cameraCueView.alpha = 0.92;
