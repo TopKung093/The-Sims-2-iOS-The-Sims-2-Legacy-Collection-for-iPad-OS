@@ -593,6 +593,11 @@ int s2_inv_can_pan1(int base_pan1_allowed, int cur_tool, int inv_holding) {
     return (cur_tool == 8 && !inv_holding) ? 1 : 0;
 }
 
+int s2_inv_can_pan1_with_pending(int base_pan1_allowed, int cur_tool, int inv_holding, int pending_inv_pick) {
+    if (cur_tool == 8 && pending_inv_pick) return 0;
+    return s2_inv_can_pan1(base_pan1_allowed, cur_tool, inv_holding);
+}
+
 int s2_inv_should_hold_on_drag_out(int is_live_mode, int cur_tool, int is_inv_buy_like) {
     return (is_live_mode || cur_tool == 8 || is_inv_buy_like) ? 1 : 0;
 }
@@ -605,6 +610,16 @@ s2_inv_lift_action_t s2_inv_on_buy_anchor_lift(int was_cancel, int flushed_picku
     if (was_cancel) return S2_INV_LIFT_CLEAR_NOW;
     if (!flushed_pickup) return S2_INV_LIFT_CLEAR_NOW;
     return moved_ge_10 ? S2_INV_LIFT_CLEAR_DELAYED : S2_INV_LIFT_KEEP;
+}
+
+s2_inv_lift_action_t s2_inv_on_buy_anchor_lift_ex(int was_cancel,
+                                                  int flushed_pickup,
+                                                  int moved_ge_10,
+                                                  int lift_in_bottom_panel) {
+    if (was_cancel) return S2_INV_LIFT_CLEAR_NOW;
+    if (!flushed_pickup) return S2_INV_LIFT_CLEAR_NOW;
+    if (!moved_ge_10 || lift_in_bottom_panel) return S2_INV_LIFT_KEEP;
+    return S2_INV_LIFT_CLEAR_DELAYED;
 }
 
 int s2_inv_on_direct_tap(int was_holding,
@@ -623,6 +638,20 @@ int s2_inv_on_direct_tap(int was_holding,
     }
     if (was_holding && pick_is_world) return 0;
     return was_holding ? 1 : 0;
+}
+
+int s2_inv_on_pending_pick_resolved(int was_holding,
+                                    int in_inv_context,
+                                    int cur_tool,
+                                    int tap_tool,
+                                    int pick_result) {
+    if (!in_inv_context) return 0;
+    if (!pick_result) return 0;
+    int pick_is_thumb = (pick_result & 64) != 0;
+    int pick_is_world = ((pick_result & 3) == 2) || ((pick_result & 8192) != 0);
+    if (pick_is_thumb) return 1;
+    if (!was_holding && (cur_tool == 8 || tap_tool == 8) && pick_is_world) return 1;
+    return 0;
 }
 
 int s2_inv_on_mode_sync(int was_holding,

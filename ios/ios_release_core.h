@@ -193,6 +193,9 @@ typedef enum {
  * tool == 8 only when empty-handed. */
 int s2_inv_can_pan1(int base_pan1_allowed, int cur_tool, int inv_holding);
 
+/* Same as s2_inv_can_pan1, also blocking tool == 8 pan while a quick-tap pick is still unresolved. */
+int s2_inv_can_pan1_with_pending(int base_pan1_allowed, int cur_tool, int inv_holding, int pending_inv_pick);
+
 /* Return 1 when starting a catalog/inventory drag-out (moved >= 10pt) should
  * mark invHoldingItem = 1 (covers Live Mode tool == 1 during the 25ms pickup click). */
 int s2_inv_should_hold_on_drag_out(int is_live_mode, int cur_tool, int is_inv_buy_like);
@@ -203,6 +206,13 @@ int s2_inv_should_anchor_world_touch(int cur_tool, int in_catalog_region, int in
 /* Decide how invHoldingItem transitions when buyAnchorTouch lifts. */
 s2_inv_lift_action_t s2_inv_on_buy_anchor_lift(int was_cancel, int flushed_pickup, int moved_ge_10);
 
+/* Extended buy-anchor lift decision: also keep holding if a flushed pickup flick
+ * lifted while the finger was still inside the bottom Inventory panel zone. */
+s2_inv_lift_action_t s2_inv_on_buy_anchor_lift_ex(int was_cancel,
+                                                  int flushed_pickup,
+                                                  int moved_ge_10,
+                                                  int lift_in_bottom_panel);
+
 /* Decide the next invHoldingItem value after a non-anchor direct tap/release. */
 int s2_inv_on_direct_tap(int was_holding,
                          int in_inv_context,
@@ -210,6 +220,14 @@ int s2_inv_on_direct_tap(int was_holding,
                          int pick_done,
                          int pick_result,
                          int moved_small);
+
+/* Decide the next invHoldingItem value when an async s2_touch_pick from a quick tap
+ * finishes after touchesEnded already fired. */
+int s2_inv_on_pending_pick_resolved(int was_holding,
+                                    int in_inv_context,
+                                    int cur_tool,
+                                    int tap_tool,
+                                    int pick_result);
 
 /* Decide the next invHoldingItem value on syncInventoryBuyLikeMode. */
 int s2_inv_on_mode_sync(int was_holding,

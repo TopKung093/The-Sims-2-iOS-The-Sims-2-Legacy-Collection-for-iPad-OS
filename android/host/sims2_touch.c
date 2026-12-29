@@ -1161,7 +1161,12 @@ static uint32_t touch_bound_catalog_proc(uint32_t window)
 {
     unsigned context = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
     uint32_t manager = s2_touch_owner_manager();
-    if ((context != S2_TOUCH_BUY && context != S2_TOUCH_BUILD && context != S2_TOUCH_TOWN) || !manager ||
+#ifdef __APPLE__
+    int bad_context = (context != S2_TOUCH_BUY && context != S2_TOUCH_BUILD && context != S2_TOUCH_TOWN && context != S2_TOUCH_LIVE);
+#else
+    int bad_context = (context != S2_TOUCH_BUY && context != S2_TOUCH_BUILD && context != S2_TOUCH_TOWN);
+#endif
+    if (bad_context || !manager ||
         !void_vm_readable(window, 0x130) || MEM32(window + 4) != manager) return 0;
     uint32_t table = MEM32(window), interface = MEM32(window + 0xF8);
     if (!((table == 0xA0E54498u && interface == 0xA0E54754u) ||

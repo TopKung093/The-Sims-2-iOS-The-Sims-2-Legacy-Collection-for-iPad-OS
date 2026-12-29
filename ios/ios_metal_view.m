@@ -156,6 +156,9 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @property (nonatomic, assign) BOOL catalogRegionTouch;
 @property (nonatomic, assign) BOOL topEdgeGuardTouch;
 @property (nonatomic, assign) BOOL invHoldingItem;
+@property (nonatomic, assign) uint32_t pan1PickSeq;
+@property (nonatomic, assign) uint32_t pendingInvTapSeq;
+@property (nonatomic, assign) int pendingInvTapTool;
 @property (nonatomic, assign) BOOL pickupClickPending;
 @property (nonatomic, assign) uint32_t pickupClickSeq;
 @property (nonatomic, assign) BOOL pendingAutoLeftUp;
@@ -622,12 +625,22 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     [self releaseVirtualHoldIfNeeded];
     self.topEdgeGuardTouch = NO;
-    self.invHoldingItem = NO;
+    [self setInvHolding:NO reason:"reset"];
+    self.pan1PickSeq = 0;
+    self.pendingInvTapSeq = 0;
     self.primaryDragTouch = nil;
     self.secondFingerTouch = nil;
     if (self.cameraOrbitMode) s2_touch_camera_contact(0);
     [self endAllCameraGestures];
     self.multiTouchActive = NO;
+}
+
+- (void)setInvHolding:(BOOL)hold reason:(const char *)reason {
+    if (self.invHoldingItem != hold) {
+        ilog("[inv-state] hold %d->%d reason=%s tool=%d ctx=%X",
+             self.invHoldingItem ? 1 : 0, hold ? 1 : 0, reason, s2_touch_tool(), s2_touch_context());
+        self.invHoldingItem = hold;
+    }
 }
 
 - (void)syncInventoryBuyLikeMode {
@@ -643,12 +656,15 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.draggingLeft = NO;
         self.secondFingerTouch = nil;
         self.catalogRegionTouch = NO;
+        self.pan1PickSeq = 0;
+        self.pendingInvTapSeq = 0;
     }
-    self.invHoldingItem = (s2_inv_on_mode_sync(self.invHoldingItem,
-                                               self.wasInventoryBuyLikeMode,
-                                               nowInvBuyLike,
-                                               is_live_mode(),
-                                               s2_touch_tool()) != 0);
+    BOOL nextHold = (s2_inv_on_mode_sync(self.invHoldingItem,
+                                         self.wasInventoryBuyLikeMode,
+                                         nowInvBuyLike,
+                                         is_live_mode(),
+                                         s2_touch_tool()) != 0);
+    [self setInvHolding:nextHold reason:"mode_sync"];
     self.wasInventoryBuyLikeMode = nowInvBuyLike;
 }
 
@@ -810,7 +826,9 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     NSArray<UITouch *> *all = e.allTouches.allObjects;
     if (self.buyAnchorTouch && all.count >= 3) {
         self.buyCancelled = YES;
-        self.invHoldingItem = NO;
+        [self setInvHolding:NO reason:"3finger_cancel"];
+        self.pan1PickSeq = 0;
+        self.pendingInvTapSeq = 0;
         [self releasePendingPickupClickIfNeeded];
         self.secondFingerTouch = nil;
         if (self.rot2Engaged) {
@@ -838,7 +856,9 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.rot2Engaged = NO;
         self.catalogRegionTouch = NO;
         self.suppressTap2 = YES;
-        self.invHoldingItem = NO;
+        [self setInvHolding:NO reason:"3finger_reset"];
+        self.pan1PickSeq = 0;
+        self.pendingInvTapSeq = 0;
         self.secondFingerTouch = nil;
         if (self.draggingLeft) { void_input_mouse_button(0, 0); self.draggingLeft = NO; }
         return;
@@ -917,6 +937,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     self.pan1Engaged = NO;
     self.pan1PickDone = NO;
     self.pan1PickResult = 0;
+    self.pan1PickSeq = 0;
     self.startPt = pt;
     self.lastTouchPt = pt;
     self.topEdgeGuardTouch = (s2_ios_is_top_system_edge(pt.y, self.bounds.size.height, self.safeAreaInsets.top) != 0);
@@ -943,6 +964,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     self.buyAnchorTouch = nil;
     uint32_t seq = self.touchSeq;
     if (is_pan1_allowed_state() || placementMode) {
+        self.pan1PickSeq = seq;
         int gx = 0, gy = 0;
         [self mapPoint:pt toX:&gx y:&gy];
         __weak typeof(self) weakSelf = self;
@@ -950,7 +972,20 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             int kind = s2_touch_pick(gx, gy);
             dispatch_async(dispatch_get_main_queue(), ^{
                 Sims2MetalView *strongSelf = weakSelf;
-                if (!strongSelf || strongSelf.touchSeq != seq) return;
+                if (!strongSelf) return;
+                if (strongSelf.pendingInvTapSeq == seq) {
+                    int tapTool = strongSelf.pendingInvTapTool;
+                    strongSelf.pendingInvTapSeq = 0;
+                    int resolvedTool = s2_touch_tool();
+                    BOOL resolvedCtx = is_live_mode() || resolvedTool == 8 || is_inventory_buy_like_mode();
+                    BOOL nextHold = (s2_inv_on_pending_pick_resolved(strongSelf.invHoldingItem,
+                                                                     resolvedCtx,
+                                                                     resolvedTool,
+                                                                     tapTool,
+                                                                     kind) != 0);
+                    [strongSelf setInvHolding:nextHold reason:"pending_pick"];
+                }
+                if (strongSelf.touchSeq != seq) return;
                 strongSelf.pan1PickResult = kind;
                 strongSelf.pan1PickDone = YES;
                 if (is_object_placement_mode()) {
@@ -1121,7 +1156,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.buyRotateLocked = NO;
         self.buyCancelled = NO;
         if (s2_inv_should_hold_on_drag_out(0, s2_touch_tool(), is_inventory_buy_like_mode())) {
-            self.invHoldingItem = YES;
+            [self setInvHolding:YES reason:"drag_promote"];
         }
         [self moveCursorFrom:prevPt to:pt];
         return;
@@ -1164,7 +1199,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             self.buyCancelled = NO;
             self.catalogRegionTouch = NO;
             if (s2_inv_should_hold_on_drag_out(is_live_mode(), s2_touch_tool(), is_inventory_buy_like_mode())) {
-                self.invHoldingItem = YES;
+                [self setInvHolding:YES reason:"catalog_drag"];
             }
             if (self.touchSeq != lastDiagSeq) {
                 lastDiagSeq = self.touchSeq;
@@ -1187,7 +1222,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         }
         return;
     }
-    if (s2_touch_tool() == 8 && self.invHoldingItem && pickIsWorld && !self.draggingLeft && !self.pan1Engaged && moved1 >= 10.0) {
+    if (s2_touch_tool() == 8 && (self.invHoldingItem || self.pendingInvTapSeq != 0) && pickIsWorld && !self.draggingLeft && !self.pan1Engaged && moved1 >= 10.0) {
         /* Inventory tool dragging on lower 3D world strip while holding an item: promote to buyAnchorTouch so
          * 2nd-finger rotate (0xBE) and 3-finger cancel work identically across the whole lot. */
         self.buyAnchorTouch = t;
@@ -1198,7 +1233,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         [self moveCursorFrom:prevPt to:pt];
         return;
     }
-    BOOL pan1ToolAllowed = (s2_inv_can_pan1(is_pan1_allowed_state(), s2_touch_tool(), self.invHoldingItem) != 0);
+    BOOL pan1ToolAllowed = (s2_inv_can_pan1_with_pending(is_pan1_allowed_state(), s2_touch_tool(), self.invHoldingItem, self.pendingInvTapSeq != 0) != 0);
     BOOL canPan1 = moved1 >= 14.0 &&
         !is_holding_object() &&
         !inCatalog &&
@@ -1268,9 +1303,15 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.catalogRegionTouch = NO;
         self.pan1PickDone = NO;
         self.pan1PickResult = 0;
-        s2_inv_lift_action_t liftAct = s2_inv_on_buy_anchor_lift(wasCancel, flushedPickup, moved >= 10.0);
+        self.pan1PickSeq = 0;
+        self.pendingInvTapSeq = 0;
+        BOOL liftInBottomPanel = (pt.y >= self.bounds.size.height * 0.62);
+        s2_inv_lift_action_t liftAct = s2_inv_on_buy_anchor_lift_ex(wasCancel, flushedPickup, moved >= 10.0, liftInBottomPanel);
         if (liftAct == S2_INV_LIFT_CLEAR_NOW) {
-            self.invHoldingItem = NO;
+            [self setInvHolding:NO reason:"buy_anchor_clear"];
+        } else if (liftAct == S2_INV_LIFT_KEEP && self.invHoldingItem) {
+            ilog("[inv-state] hold=1 keep reason=buy_anchor_flushed_keep bottom=%d moved=%.1f tool=%d ctx=%X",
+                 liftInBottomPanel ? 1 : 0, moved, s2_touch_tool(), s2_touch_context());
         }
         if (wasCancel) return;
         unfreeze_held_object();
@@ -1287,7 +1328,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(16 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                     Sims2MetalView *ss = weakSelf;
                     if (!ss || ss.touchSeq != seq) return;
-                    ss.invHoldingItem = NO;
+                    [ss setInvHolding:NO reason:"buy_anchor_flushed_delayed"];
                     [ss sendTrackedLeftClickAt:pt releaseAfterMs:40];
                 });
             }
@@ -1319,7 +1360,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
                 [self warpCursorTo:self.pan2StartCenter];
                 void_input_mouse_button(1, 1);
                 [self scheduleAutoButtonUp:1 afterMs:35];
-                self.invHoldingItem = NO;
+                self.pendingInvTapSeq = 0;
+                [self setInvHolding:NO reason:"tap2_right_click"];
                 ilog("[tap2] right click (%d ms)", (int)elapsedMs);
             }
             [self endAllCameraGestures];
@@ -1331,6 +1373,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         return;
     }
     if (self.pan1Engaged) {
+        self.pan1PickSeq = 0;
         [self endAllCameraGestures];
         self.primaryDragTouch = nil;
         self.secondFingerTouch = nil;
@@ -1339,6 +1382,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     BOOL pickDone = self.pan1PickDone;
     int pickResult = self.pan1PickResult;
+    uint32_t pickSeq = self.pan1PickSeq;
+    self.pan1PickSeq = 0;
     self.catalogRegionTouch = NO;
     self.pan1PickDone = NO;
     self.pan1PickResult = 0;
@@ -1363,12 +1408,25 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     int curTool = s2_touch_tool();
     BOOL inInvCtx = is_live_mode() || curTool == 8 || is_inventory_buy_like_mode();
-    self.invHoldingItem = (s2_inv_on_direct_tap(self.invHoldingItem,
-                                                inInvCtx,
-                                                curTool,
-                                                pickDone,
-                                                pickResult,
-                                                moved < 10.0) != 0);
+    if (moved < 10.0 && !pickDone && inInvCtx && pickSeq != 0) {
+        /* Async s2_touch_pick has not returned yet: keep current hold state and resolve on callback
+         * while blocking tool == 8 pan1 so a fast tap-then-drag cannot pan the camera under a held item. */
+        self.pendingInvTapSeq = pickSeq;
+        self.pendingInvTapTool = curTool;
+        ilog("[inv-state] pending_pick armed seq=%u tool=%d hold=%d ctx=%X",
+             pickSeq, curTool, self.invHoldingItem ? 1 : 0, s2_touch_context());
+    } else {
+        if (pickDone || moved < 10.0 || !inInvCtx) {
+            self.pendingInvTapSeq = 0;
+        }
+        BOOL nextHold = (s2_inv_on_direct_tap(self.invHoldingItem,
+                                             inInvCtx,
+                                             curTool,
+                                             pickDone,
+                                             pickResult,
+                                             moved < 10.0) != 0);
+        [self setInvHolding:nextHold reason:"direct_tap"];
+    }
     if (self.draggingLeft) {
         [self moveCursorFrom:self.lastTouchPt to:pt];
         if (!self.virtualHoldLeftDown) void_input_mouse_button(0, 0);

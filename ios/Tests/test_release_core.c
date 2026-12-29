@@ -500,6 +500,37 @@ static void test_inventory_holding_state_transitions(void) {
     CHECK(s2_inv_on_mode_sync(1, 0, 0, 0, 8) == 1); /* Build tool 8 without prior inv-buy-like */
     CHECK(s2_inv_on_mode_sync(0, 0, 1, 1, 8) == 0); /* entered Inventory empty-handed -> MUST stay 0 */
     CHECK(s2_inv_on_mode_sync(0, 0, 1, 0, 8) == 0); /* entered Buy tool 8 empty-handed -> MUST stay 0 */
+
+    /* 7. Pending quick-tap pick guard for 1-finger camera pan */
+    CHECK(s2_inv_can_pan1_with_pending(0, 8, 0, 1) == 0); /* tool 8 blocks pan1 while quick-tap pick unresolved */
+    CHECK(s2_inv_can_pan1_with_pending(0, 8, 0, 0) == 1); /* tool 8 empty-handed pans once resolved */
+    CHECK(s2_inv_can_pan1_with_pending(0, 8, 1, 0) == 0); /* tool 8 holding stays blocked */
+    CHECK(s2_inv_can_pan1_with_pending(1, 1, 0, 1) == 1); /* base allowed non-tool-8 stays allowed */
+    CHECK(s2_inv_can_pan1_with_pending(1, 0, 0, 1) == 1);
+
+    /* 8. Extended buyAnchorTouch lift decision (bottom-panel flushed flick) */
+    CHECK(s2_inv_on_buy_anchor_lift_ex(1, 1, 1, 1) == S2_INV_LIFT_CLEAR_NOW);
+    CHECK(s2_inv_on_buy_anchor_lift_ex(0, 0, 1, 1) == S2_INV_LIFT_CLEAR_NOW);
+    CHECK(s2_inv_on_buy_anchor_lift_ex(0, 0, 0, 1) == S2_INV_LIFT_CLEAR_NOW);
+    CHECK(s2_inv_on_buy_anchor_lift_ex(0, 1, 0, 0) == S2_INV_LIFT_KEEP);
+    CHECK(s2_inv_on_buy_anchor_lift_ex(0, 1, 1, 1) == S2_INV_LIFT_KEEP); /* flick stayed inside bottom panel */
+    CHECK(s2_inv_on_buy_anchor_lift_ex(0, 1, 1, 0) == S2_INV_LIFT_CLEAR_DELAYED); /* flick left panel onto floor */
+
+    /* 9. Late async s2_touch_pick resolution after quick-tap touchesEnded */
+    CHECK(s2_inv_on_pending_pick_resolved(0, 1, 1, 1, 1 | 64) == 1); /* Live thumbnail picked */
+    CHECK(s2_inv_on_pending_pick_resolved(0, 1, 8, 8, 1 | 64) == 1); /* Inventory thumbnail picked */
+    CHECK(s2_inv_on_pending_pick_resolved(1, 1, 8, 8, 1 | 64) == 1); /* swap to another thumbnail */
+    CHECK(s2_inv_on_pending_pick_resolved(0, 1, 8, 8, 2) == 1);      /* placed object picked (cur_tool=8) */
+    CHECK(s2_inv_on_pending_pick_resolved(0, 1, 1, 8, 2) == 1);      /* placed object picked (tap_tool=8) */
+    CHECK(s2_inv_on_pending_pick_resolved(0, 1, 1, 8, 1 | 8192) == 1);
+    CHECK(s2_inv_on_pending_pick_resolved(0, 1, 1, 1, 2) == 0);      /* Live tool=1 world tap is not holding */
+    CHECK(s2_inv_on_pending_pick_resolved(1, 1, 8, 8, 2) == 0);      /* world tap while holding places item */
+    CHECK(s2_inv_on_pending_pick_resolved(0, 1, 8, 8, 1) == 0);      /* UI button does not hold */
+    CHECK(s2_inv_on_pending_pick_resolved(1, 1, 8, 8, 1) == 0);      /* UI button clears hold */
+    CHECK(s2_inv_on_pending_pick_resolved(0, 1, 8, 8, 0) == 0);      /* timeout/empty does not hold */
+    CHECK(s2_inv_on_pending_pick_resolved(1, 1, 8, 8, 0) == 0);      /* timeout/empty clears hold */
+    CHECK(s2_inv_on_pending_pick_resolved(0, 0, 1, 1, 1 | 64) == 0); /* outside inv context stays 0 */
+    CHECK(s2_inv_on_pending_pick_resolved(1, 0, 8, 8, 1 | 64) == 0);
 }
 
 int main(void) {
