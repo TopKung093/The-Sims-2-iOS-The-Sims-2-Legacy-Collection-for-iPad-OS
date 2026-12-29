@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <math.h>
 #include <unistd.h>
 
 static int g_tests_run = 0;
@@ -531,6 +532,58 @@ static void test_inventory_holding_state_transitions(void) {
     CHECK(s2_inv_on_pending_pick_resolved(1, 1, 8, 8, 0) == 0);      /* timeout/empty clears hold */
     CHECK(s2_inv_on_pending_pick_resolved(0, 0, 1, 1, 1 | 64) == 0); /* outside inv context stays 0 */
     CHECK(s2_inv_on_pending_pick_resolved(1, 0, 8, 8, 1 | 64) == 0);
+
+    /* 10. Engine-fused Inventory holding ground truth + pickup grace window */
+    CHECK(s2_inv_effective_holding(1, 0, 0) == 1);  /* engine holding ALWAYS wins (fixes red-tile drop!) */
+    CHECK(s2_inv_effective_holding(1, 1, 0) == 1);
+    CHECK(s2_inv_effective_holding(0, 0, 0) == 0);  /* engine empty -> allows 1-finger pan */
+    CHECK(s2_inv_effective_holding(0, 1, 0) == 0);  /* engine empty outside grace clears stale client hold */
+    CHECK(s2_inv_effective_holding(0, 1, 1) == 1);  /* inside 220ms pickup grace keeps client hold */
+    CHECK(s2_inv_effective_holding(0, 0, 1) == 0);  /* inside grace with client=0 stays 0 */
+    CHECK(s2_inv_effective_holding(-1, 1, 0) == 1); /* unknown engine falls back to client hold */
+    CHECK(s2_inv_effective_holding(-1, 0, 0) == 0);
+}
+
+static void test_split_touchpad_helpers(void) {
+    g_tests_run++;
+
+    /* 1. Split-screen zone classification (default 60% right / 40% left, swappable) */
+    CHECK(s2_touchpad_point_is_cursor(399.0, 1000.0, 1, 0.60) == 0); /* left 40% = Camera */
+    CHECK(s2_touchpad_point_is_cursor(400.0, 1000.0, 1, 0.60) == 1); /* right 60% = Cursor */
+    CHECK(s2_touchpad_point_is_cursor(950.0, 1000.0, 1, 0.60) == 1);
+    CHECK(s2_touchpad_point_is_cursor(599.0, 1000.0, 0, 0.60) == 1); /* swapped: left 60% = Cursor */
+    CHECK(s2_touchpad_point_is_cursor(600.0, 1000.0, 0, 0.60) == 0); /* swapped: right 40% = Camera */
+    CHECK(s2_touchpad_point_is_cursor(10.0, 0.0, 1, 0.60) == 1);     /* zero width fallback */
+
+    /* 2. Zero-drift fixed gain (1.80x) vs smooth clamped acceleration */
+    CHECK(fabs(s2_touchpad_pointer_gain(50.0, 0) - 1.80) < 1e-6);
+    CHECK(fabs(s2_touchpad_pointer_gain(1000.0, 0) - 1.80) < 1e-6);
+    CHECK(fabs(s2_touchpad_pointer_gain(80.0, 1) - 0.92) < 1e-6);
+    CHECK(fabs(s2_touchpad_pointer_gain(900.0, 1) - 2.65) < 1e-6);
+    double midGain = s2_touchpad_pointer_gain(450.0, 1);
+    CHECK(midGain > 0.92 && midGain < 2.65);
+
+    /* 3. Symmetric relative delta-to-game-pixel mapping (zero diagonal skew across aspect modes) */
+    double gx = 0.0, gy = 0.0;
+    /* Full iPad 1366x1024 -> 2732x2048 (2x retina), gain=1.80 => 10pt -> 36 game px on both X and Y */
+    s2_touchpad_rel_delta_to_game(10.0, 10.0, 1366.0, 1024.0, 2732, 2048, 1.80, &gx, &gy);
+    CHECK(fabs(gx - 36.0) < 1e-4 && fabs(gy - 36.0) < 1e-4);
+    /* Letterboxed 16:9 (2732x1536) on 1366x1024 iPad: fitted width=1366, height=768 -> unit=2.0 on both axes */
+    s2_touchpad_rel_delta_to_game(10.0, -10.0, 1366.0, 1024.0, 2732, 1536, 1.80, &gx, &gy);
+    CHECK(fabs(gx - 36.0) < 1e-4 && fabs(gy + 36.0) < 1e-4);
+    /* Pillarbox 4:3 (1720x1290) on iPhone 932x430: fitted height=430, width=573.33 -> unit=3.0 on both axes */
+    s2_touchpad_rel_delta_to_game(5.0, 5.0, 932.0, 430.0, 1720, 1290, 1.0, &gx, &gy);
+    CHECK(fabs(gx - 15.0) < 1e-4 && fabs(gy - 15.0) < 1e-4);
+    /* Degenerate inputs produce zero safely */
+    s2_touchpad_rel_delta_to_game(10.0, 10.0, 0.0, 1024.0, 2732, 2048, 1.80, &gx, &gy);
+    CHECK(gx == 0.0 && gy == 0.0);
+
+    /* 4. 2nd-finger classification on Cursor side (Right Click vs Rotate Tap vs Ignore) */
+    CHECK(s2_touchpad_classify_second_finger(0, 40, 2.0) == S2_TP_SECOND_TWO_FINGER);  /* simultaneous -> R-click/scroll */
+    CHECK(s2_touchpad_classify_second_finger(1, 50, 3.0) == S2_TP_SECOND_TWO_FINGER);  /* simultaneous even when holding -> R-click */
+    CHECK(s2_touchpad_classify_second_finger(1, 200, 3.0) == S2_TP_SECOND_ROTATE_TAP); /* held >=150ms + holding -> rotate */
+    CHECK(s2_touchpad_classify_second_finger(1, 80, 15.0) == S2_TP_SECOND_ROTATE_TAP); /* dragged >=10pt + holding -> rotate */
+    CHECK(s2_touchpad_classify_second_finger(0, 220, 18.0) == S2_TP_SECOND_IGNORE);    /* mid-drag not holding -> ignore */
 }
 
 int main(void) {
@@ -541,6 +594,7 @@ int main(void) {
     test_save_paths_and_atomic_flush();
     test_virtual_cursor_math_helpers();
     test_inventory_holding_state_transitions();
+    test_split_touchpad_helpers();
     printf("PASS: %d test suites, %d assertions passed with 0 failures.\n", g_tests_run, g_assertions);
     return 0;
 }

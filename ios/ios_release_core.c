@@ -663,3 +663,72 @@ int s2_inv_on_mode_sync(int was_holding,
     if (!now_inv_buy_like && !is_live_mode && cur_tool != 8) return 0;
     return was_holding ? 1 : 0;
 }
+
+int s2_inv_effective_holding(int engine_holding, int client_holding, int in_pickup_grace) {
+    if (engine_holding == 1) return 1;
+    if (engine_holding == 0) return (in_pickup_grace && client_holding) ? 1 : 0;
+    return client_holding ? 1 : 0;
+}
+
+/* --------------------------------------------------------------------------
+ * Part 9: Invisible Split-Screen Touchpad Mode (Zero-Drift Relative Cursor)
+ * -------------------------------------------------------------------------- */
+int s2_touchpad_point_is_cursor(double x, double view_w, int cursor_on_right, double cursor_fraction) {
+    if (view_w <= 0.0) return cursor_on_right ? 1 : 0;
+    if (cursor_fraction < 0.25) cursor_fraction = 0.25;
+    if (cursor_fraction > 0.85) cursor_fraction = 0.85;
+    if (cursor_on_right) {
+        double divider = view_w * (1.0 - cursor_fraction);
+        return x >= divider ? 1 : 0;
+    } else {
+        double divider = view_w * cursor_fraction;
+        return x < divider ? 1 : 0;
+    }
+}
+
+double s2_touchpad_pointer_gain(double speed_pt_per_sec, int accel_enabled) {
+    if (!accel_enabled) return 1.80;
+    if (!isfinite(speed_pt_per_sec) || speed_pt_per_sec <= 140.0) return 0.92;
+    if (speed_pt_per_sec >= 760.0) return 2.65;
+    double t = (speed_pt_per_sec - 140.0) / (760.0 - 140.0);
+    return 0.92 + pow(t, 1.35) * (2.65 - 0.92);
+}
+
+void s2_touchpad_rel_delta_to_game(double dx_pt, double dy_pt,
+                                   double view_w, double view_h,
+                                   int game_w, int game_h,
+                                   double gain,
+                                   double *out_gx, double *out_gy) {
+    if (!out_gx || !out_gy) return;
+    if (view_w <= 0.0 || view_h <= 0.0 || game_w <= 0 || game_h <= 0 ||
+        !isfinite(dx_pt) || !isfinite(dy_pt) || !isfinite(gain) || gain <= 0.0) {
+        *out_gx = 0.0;
+        *out_gy = 0.0;
+        return;
+    }
+    double sx = view_w / (double)game_w;
+    double sy = view_h / (double)game_h;
+    double scale = (sx < sy) ? sx : sy;
+    double fw = (double)game_w * scale;
+    double fh = (double)game_h * scale;
+    if (fw + 2.0 >= view_w && fh + 2.0 >= view_h) {
+        fw = view_w;
+        fh = view_h;
+    }
+    double gx_per_pt = fw > 0.0 ? ((double)game_w / fw) : 1.0;
+    double gy_per_pt = fh > 0.0 ? ((double)game_h / fh) : 1.0;
+    /* Use uniform geometric scale so diagonal sweeps never drift or skew. */
+    double unit = (gx_per_pt + gy_per_pt) * 0.5;
+    *out_gx = dx_pt * unit * gain;
+    *out_gy = dy_pt * unit * gain;
+}
+
+s2_tp_second_finger_mode_t s2_touchpad_classify_second_finger(int holding_object,
+                                                              uint64_t primary_held_ms,
+                                                              double primary_moved_pt) {
+    int already_dragging = (primary_held_ms >= 150ull) || (primary_moved_pt >= 10.0);
+    if (!already_dragging) {
+        return S2_TP_SECOND_TWO_FINGER;
+    }
+    return holding_object ? S2_TP_SECOND_ROTATE_TAP : S2_TP_SECOND_IGNORE;
+}

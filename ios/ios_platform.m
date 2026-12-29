@@ -35,6 +35,7 @@ void ios_audio_set_paused(int paused);
 void s2_ios_framegen_set_display_hz(int hz);
 void s2_ios_framegen_set_active(int active);
 int s2_ios_framegen_supported(void);
+int s2_ios_inv_tool_holding(void);
 extern const char *void_command_line;
 
 static CAMetalLayer *g_metal_layer = nil;
@@ -476,7 +477,7 @@ static void start_game_once(void) {
 @property (nonatomic, strong) UIButton *stickBtn;
 @property (nonatomic, strong) UIButton *toggleBtn;
 @property (nonatomic, strong) Sims2CursorOverlayView *cursorOverlay;
-@property (nonatomic, strong) Sims2TouchpadPanelView *touchpadPanel;
+@property (nonatomic, strong) Sims2TouchpadOverlayView *touchpadOverlay;
 @property (nonatomic, strong) Sims2AnalogStickPanelView *analogPanel;
 @property (nonatomic, assign) BOOL padVisible;
 @property (nonatomic, assign) BOOL stickVisible;
@@ -640,6 +641,9 @@ static void start_game_once(void) {
     Sims2MetalView *mv = (Sims2MetalView *)self.view;
     if ([mv isKindOfClass:[Sims2MetalView class]]) {
         [self.cursorOverlay updateForGameView:mv holdActive:mv.virtualHoldLeftDown];
+        if (self.padVisible) {
+            [self.touchpadOverlay updateHoldingObjectState:[mv isHoldingAnyObject]];
+        }
     }
 }
 
@@ -653,7 +657,7 @@ static void start_game_once(void) {
 }
 
 - (void)stopAllVirtualControlsForReset {
-    [self.touchpadPanel cancelPendingClicksAndTouches];
+    [self.touchpadOverlay cancelPendingClicksAndTouches];
     [self.analogPanel stopStickAndRelease];
     Sims2MetalView *mv = (Sims2MetalView *)self.view;
     if ([mv isKindOfClass:[Sims2MetalView class]]) {
@@ -664,15 +668,21 @@ static void start_game_once(void) {
 
 - (void)setTouchpadVisible:(BOOL)visible {
     self.padVisible = visible;
-    self.touchpadPanel.hidden = !visible;
+    self.touchpadOverlay.hidden = !visible;
+    Sims2MetalView *mv = (Sims2MetalView *)self.view;
+    BOOL isMetal = [mv isKindOfClass:[Sims2MetalView class]];
+    if (isMetal) {
+        mv.touchpadModeActive = visible;
+    }
     if (visible) {
-        [self.touchpadPanel clampToSafeAreaInSuperview];
+        if (isMetal) [mv resetTouchState];
+        self.touchpadOverlay.frame = self.view.bounds;
+        [self.touchpadOverlay flashZoneGuides];
+        if (isMetal) [self.touchpadOverlay updateHoldingObjectState:[mv isHoldingAnyObject]];
     } else {
-        [self.touchpadPanel cancelPendingClicksAndTouches];
-        Sims2MetalView *mv = (Sims2MetalView *)self.view;
-        if ([mv isKindOfClass:[Sims2MetalView class]]) {
-            [mv releaseVirtualHoldIfNeeded];
-        }
+        [self.touchpadOverlay cancelPendingClicksAndTouches];
+        [self.touchpadOverlay updateHoldingObjectState:NO];
+        if (isMetal) [mv releaseVirtualHoldIfNeeded];
     }
     [self updatePadStickBtnAppearances];
     [self updateCursorOverlayVisibility];
@@ -1250,16 +1260,22 @@ static void start_game_once(void) {
     __weak typeof(self) weakSelf = self;
     Sims2MetalView *mv = (Sims2MetalView *)self.view;
 
-    /* Separate floating virtual cursor panels (outside self.toolbar so toolbar auto-hide keeps them open). */
-    self.touchpadPanel = [[Sims2TouchpadPanelView alloc] initWithGameView:mv];
-    self.touchpadPanel.hidden = YES;
-    self.touchpadPanel.onCloseRequested = ^{
+    /* Invisible split-screen Touchpad overlay and floating Analog Stick panel (outside toolbar). */
+    self.touchpadOverlay = [[Sims2TouchpadOverlayView alloc] initWithGameView:mv];
+    self.touchpadOverlay.hidden = YES;
+    self.touchpadOverlay.onCloseRequested = ^{
         [weakSelf setTouchpadVisible:NO];
     };
-    self.touchpadPanel.onCursorMoved = ^{
+    self.touchpadOverlay.onCursorMoved = ^{
         [weakSelf syncCursorOverlay];
     };
-    [self.view addSubview:self.touchpadPanel];
+    self.touchpadOverlay.onCursorRipple = ^(UIColor *color) {
+        [weakSelf.cursorOverlay pulseRippleWithColor:color];
+    };
+    self.touchpadOverlay.onOverlayTouchBegan = ^{
+        [weakSelf handleCanvasOutsideTap];
+    };
+    [self.view addSubview:self.touchpadOverlay];
 
     self.analogPanel = [[Sims2AnalogStickPanelView alloc] initWithGameView:mv];
     self.analogPanel.hidden = YES;
@@ -1277,9 +1293,9 @@ static void start_game_once(void) {
     [self.view addSubview:self.cursorOverlay];
 
     mv.onVirtualHoldChanged = ^(BOOL held) {
+        (void)held;
         Sims2ViewController *ss = weakSelf;
         if (!ss) return;
-        [ss.touchpadPanel updateHoldButtonState:held];
         [ss syncCursorOverlay];
     };
     mv.onCanvasTouchBegan = ^{
@@ -1320,14 +1336,14 @@ static void start_game_once(void) {
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     [self clampToolbarPosition];
-    [self.touchpadPanel clampToSafeAreaInSuperview];
+    self.touchpadOverlay.frame = self.view.bounds;
     [self.analogPanel clampToSafeAreaInSuperview];
     self.cursorOverlay.frame = self.view.bounds;
     if (self.padVisible || self.stickVisible) {
         self.cursorOverlay.lastViewPt = CGPointMake(-1, -1);
         [self syncCursorOverlay];
     }
-    [self.view bringSubviewToFront:self.touchpadPanel];
+    [self.view bringSubviewToFront:self.touchpadOverlay];
     [self.view bringSubviewToFront:self.analogPanel];
     [self.view bringSubviewToFront:self.cursorOverlay];
     [self.view bringSubviewToFront:self.toolbarContainer];
@@ -1343,7 +1359,7 @@ static void start_game_once(void) {
         Sims2ViewController *ss = weakSelf;
         if (!ss) return;
         [ss clampToolbarPosition];
-        [ss.touchpadPanel clampToSafeAreaInSuperview];
+        ss.touchpadOverlay.frame = ss.view.bounds;
         [ss.analogPanel clampToSafeAreaInSuperview];
         ss.cursorOverlay.lastViewPt = CGPointMake(-1, -1);
         [ss syncCursorOverlay];
