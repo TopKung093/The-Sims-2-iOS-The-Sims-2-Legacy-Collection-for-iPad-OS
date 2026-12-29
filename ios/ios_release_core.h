@@ -270,6 +270,24 @@ s2_tp_second_finger_mode_t s2_touchpad_classify_second_finger(int holding_object
                                                               uint64_t primary_held_ms,
                                                               double primary_moved_pt);
 
+typedef enum {
+    S2_TP_CAM2_NONE = 0,
+    S2_TP_CAM2_PAN = 1,
+    S2_TP_CAM2_PINCH = 2,
+    S2_TP_CAM2_ROTATE = 3,
+    S2_TP_CAM2_PITCH = 4
+} s2_tp_cam2_mode_t;
+
+/* Classify a 2-finger gesture on the Touchpad camera side while separating
+ * radial pinch zoom from tangential twist rotation across close and wide spans. */
+s2_tp_cam2_mode_t s2_touchpad_classify_cam2(double initial_dist,
+                                            double cur_dist,
+                                            double angle_accum_rad,
+                                            double center_dx,
+                                            double center_dy,
+                                            double finger0_dy,
+                                            double finger1_dy);
+
 #ifdef __cplusplus
 }
 #endif

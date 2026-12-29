@@ -1263,46 +1263,52 @@ static const double kSims2TpCursorFraction = 0.60;
             CGPoint p1 = [c1 locationInView:self];
             CGPoint center = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
             CGFloat dist = hypot(p1.x - p0.x, p1.y - p0.y);
-            CGFloat distDelta = dist - self.cam2InitialDist;
             CGFloat vx = center.x - self.cam2StartCenter.x;
             CGFloat vy = center.y - self.cam2StartCenter.y;
-            CGFloat moveDelta = hypot(vx, vy);
 
             double angle = atan2(p1.y - p0.y, p1.x - p0.x);
             double dAng = angle - self.cam2LastAngle;
             while (dAng > M_PI) dAng -= 2.0 * M_PI;
             while (dAng < -M_PI) dAng += 2.0 * M_PI;
             self.cam2LastAngle = angle;
-            self.cam2AngleAccum += dAng;
+            /* Ignore atan2 singularities when fingers are nearly touching (<38pt). */
+            if (self.cam2InitialDist >= 42.0 && dist >= 38.0) {
+                self.cam2AngleAccum += dAng;
+            }
 
             if (self.cam2Mode == Sims2TpCam2ModeNone) {
                 CGFloat d0y = p0.y - self.cam2Start0.y;
                 CGFloat d1y = p1.y - self.cam2Start1.y;
-                BOOL sameVertDir = (d0y * d1y > 0.0) && (fabs(d0y) > 8.0) && (fabs(d1y) > 8.0);
-                /* Compare radial pinch change vs tangential twist arc length in the same unit (points)
-                 * so opposing finger motion during zoom never misfires Rotate from a 2° wrist tilt. */
-                CGFloat avgDist = MAX(40.0, (self.cam2InitialDist + dist) * 0.5);
-                CGFloat radialLen = fabs(distDelta);
-                CGFloat arcLen = fabs(self.cam2AngleAccum) * avgDist;
-                if (radialLen > 14.0 && radialLen > arcLen * 1.15 && radialLen > moveDelta * 0.85) {
+                s2_tp_cam2_mode_t nextMode = s2_touchpad_classify_cam2(
+                    (double)self.cam2InitialDist,
+                    (double)dist,
+                    self.cam2AngleAccum,
+                    (double)vx,
+                    (double)vy,
+                    (double)d0y,
+                    (double)d1y);
+                if (nextMode == S2_TP_CAM2_PINCH) {
                     self.cam2Mode = Sims2TpCam2ModePinch;
                     self.cam2LastDist = dist;
                     [self ensureCamContact];
                     if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
-                } else if (arcLen > 14.0 && arcLen > radialLen * 1.25 && fabs(self.cam2AngleAccum) > 0.08) {
+                } else if (nextMode == S2_TP_CAM2_ROTATE) {
                     self.cam2Mode = Sims2TpCam2ModeRotate;
                     [self ensureCamContact];
                     if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
-                    float initYaw = (float)(self.cam2AngleAccum * 1.65);
-                    if (initYaw > 1.5f) initYaw = 1.5f;
-                    if (initYaw < -1.5f) initYaw = -1.5f;
-                    s2_touch_camera(0.0f, 0.0f, initYaw, 0.0f, 0.0f);
-                } else if (sameVertDir && fabs(vy) > 14.0 && fabs(vy) > fabs(vx) * 1.2 && radialLen < 22.0) {
+                    double excess = self.cam2AngleAccum - copysign(0.08, self.cam2AngleAccum);
+                    float initYaw = (float)(excess * 1.55);
+                    if (initYaw > 0.35f) initYaw = 0.35f;
+                    if (initYaw < -0.35f) initYaw = -0.35f;
+                    if (fabsf(initYaw) >= 0.002f) {
+                        s2_touch_camera(0.0f, 0.0f, initYaw, 0.0f, 0.0f);
+                    }
+                } else if (nextMode == S2_TP_CAM2_PITCH) {
                     self.cam2Mode = Sims2TpCam2ModePitch;
                     self.cam2LastY = center.y;
                     [self ensureCamContact];
                     if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
-                } else if (moveDelta > 20.0) {
+                } else if (nextMode == S2_TP_CAM2_PAN) {
                     self.cam2Mode = Sims2TpCam2ModePan;
                     self.cam2LastNorm = [gv normPoint:center];
                     [self ensureCamContact];
@@ -1312,8 +1318,8 @@ static const double kSims2TpCursorFraction = 0.60;
             }
 
             if (self.cam2Mode == Sims2TpCam2ModeRotate) {
-                if (fabs(dAng) >= 0.0015) {
-                    float yaw = (float)(dAng * 1.65);
+                if (dist >= 32.0 && fabs(dAng) >= 0.0015) {
+                    float yaw = (float)(dAng * 1.55);
                     if (yaw > 1.5f) yaw = 1.5f;
                     if (yaw < -1.5f) yaw = -1.5f;
                     s2_touch_camera(0.0f, 0.0f, yaw, 0.0f, 0.0f);
