@@ -981,7 +981,7 @@ static int mtl_image_read(s2r_device *d, s2r_image *img, uint32_t face, uint32_t
         /* Synchronize GPU before CPU readback (eliminates thumbnail readback race). */
         s2_mtl_commit(1, nil);
         MTLRegion region = MTLRegionMake2D(x0, y0, w, h);
-        [mt->tex getBytes:out bytesPerRow:pitch fromRegion:region mipmapLevel:level slice:sliceIdx];
+        [mt->tex getBytes:out bytesPerRow:pitch bytesPerImage:(NSUInteger)pitch * h fromRegion:region mipmapLevel:level slice:sliceIdx];
         return 1;
     }
 }
