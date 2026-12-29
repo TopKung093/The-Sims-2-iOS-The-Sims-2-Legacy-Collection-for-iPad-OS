@@ -56,20 +56,14 @@ static CAShapeLayer *s2_make_facet(CGPoint a, CGPoint b, CGPoint c) {
         [self.layer addSublayer:root];
         self.cursorRoot = root;
 
-        /* Sculpted compact Sims 2 pearl-chrome arrow (~15x21pt). */
+        /* Compact tailless Sims 2 pearl-chrome triangle pointer (~11x13pt). */
         UIBezierPath *arrow = [UIBezierPath bezierPath];
         [arrow moveToPoint:CGPointMake(0.0, 0.0)];
-        [arrow addLineToPoint:CGPointMake(0.0, 15.8)];
-        [arrow addQuadCurveToPoint:CGPointMake(1.4, 16.4) controlPoint:CGPointMake(0.0, 17.1)];
-        [arrow addLineToPoint:CGPointMake(4.8, 13.4)];
-        [arrow addLineToPoint:CGPointMake(7.5, 19.4)];
-        [arrow addQuadCurveToPoint:CGPointMake(9.4, 19.8) controlPoint:CGPointMake(8.2, 20.4)];
-        [arrow addLineToPoint:CGPointMake(9.9, 19.5)];
-        [arrow addQuadCurveToPoint:CGPointMake(10.3, 17.7) controlPoint:CGPointMake(10.8, 18.8)];
-        [arrow addLineToPoint:CGPointMake(7.7, 12.0)];
-        [arrow addLineToPoint:CGPointMake(12.5, 12.0)];
-        [arrow addQuadCurveToPoint:CGPointMake(13.1, 10.3) controlPoint:CGPointMake(13.8, 11.9)];
-        [arrow addLineToPoint:CGPointMake(1.3, 0.1)];
+        [arrow addLineToPoint:CGPointMake(0.4, 12.2)];
+        [arrow addQuadCurveToPoint:CGPointMake(1.8, 12.7) controlPoint:CGPointMake(0.4, 13.4)];
+        [arrow addQuadCurveToPoint:CGPointMake(10.8, 8.2) controlPoint:CGPointMake(6.2, 8.6)];
+        [arrow addQuadCurveToPoint:CGPointMake(10.8, 6.7) controlPoint:CGPointMake(11.7, 7.6)];
+        [arrow addLineToPoint:CGPointMake(1.2, 0.1)];
         [arrow addQuadCurveToPoint:CGPointMake(0.0, 0.0) controlPoint:CGPointMake(0.4, -0.4)];
         [arrow closePath];
 
@@ -78,12 +72,12 @@ static CAShapeLayer *s2_make_facet(CGPoint a, CGPoint b, CGPoint c) {
         shadowMask.fillColor = [UIColor whiteColor].CGColor;
         shadowMask.shadowColor = [UIColor colorWithRed:0.02 green:0.08 blue:0.18 alpha:1.0].CGColor;
         shadowMask.shadowOpacity = 0.46f;
-        shadowMask.shadowRadius = 2.8f;
-        shadowMask.shadowOffset = CGSizeMake(0.0, 1.4);
+        shadowMask.shadowRadius = 2.6f;
+        shadowMask.shadowOffset = CGSizeMake(0.0, 1.3);
         [root addSublayer:shadowMask];
 
         CAGradientLayer *grad = [CAGradientLayer layer];
-        grad.frame = CGRectMake(-1, -1, 16, 22);
+        grad.frame = CGRectMake(-1, -1, 14, 16);
         grad.startPoint = CGPointMake(0.10, 0.05);
         grad.endPoint = CGPointMake(0.88, 0.92);
         CAShapeLayer *clipMask = [CAShapeLayer layer];
@@ -96,9 +90,9 @@ static CAShapeLayer *s2_make_facet(CGPoint a, CGPoint b, CGPoint c) {
 
         /* Glossy Sims-UI top-left inner bevel highlight. */
         UIBezierPath *sheen = [UIBezierPath bezierPath];
-        [sheen moveToPoint:CGPointMake(1.1, 13.8)];
-        [sheen addLineToPoint:CGPointMake(1.1, 1.8)];
-        [sheen addLineToPoint:CGPointMake(10.8, 10.6)];
+        [sheen moveToPoint:CGPointMake(1.3, 10.6)];
+        [sheen addLineToPoint:CGPointMake(1.1, 1.5)];
+        [sheen addLineToPoint:CGPointMake(8.8, 6.8)];
         CAShapeLayer *sheenLayer = [CAShapeLayer layer];
         sheenLayer.path = sheen.CGPath;
         sheenLayer.fillColor = [UIColor clearColor].CGColor;
@@ -111,18 +105,18 @@ static CAShapeLayer *s2_make_facet(CGPoint a, CGPoint b, CGPoint c) {
         CAShapeLayer *outline = [CAShapeLayer layer];
         outline.path = arrow.CGPath;
         outline.fillColor = [UIColor clearColor].CGColor;
-        outline.lineWidth = 1.15;
+        outline.lineWidth = 1.1;
         outline.lineJoin = kCALineJoinRound;
         [root addSublayer:outline];
         self.arrowOutline = outline;
 
-        /* Signature faceted mini Sims 2 Plumbob jewel beside the arrow shoulder. */
-        CGFloat cx = 14.8, cy = 15.6;
-        CGPoint pTop = CGPointMake(cx, cy - 6.2);
-        CGPoint pRight = CGPointMake(cx + 3.9, cy);
-        CGPoint pBot = CGPointMake(cx, cy + 6.2);
-        CGPoint pLeft = CGPointMake(cx - 3.9, cy);
-        CGPoint pMid = CGPointMake(cx - 0.55, cy - 0.35);
+        /* Signature faceted mini Sims 2 Plumbob jewel beside the triangle. */
+        CGFloat cx = 11.4, cy = 11.8;
+        CGPoint pTop = CGPointMake(cx, cy - 5.2);
+        CGPoint pRight = CGPointMake(cx + 3.3, cy);
+        CGPoint pBot = CGPointMake(cx, cy + 5.2);
+        CGPoint pLeft = CGPointMake(cx - 3.3, cy);
+        CGPoint pMid = CGPointMake(cx - 0.45, cy - 0.30);
 
         CALayer *pb = [CALayer layer];
         pb.bounds = CGRectMake(0, 0, 1, 1);
