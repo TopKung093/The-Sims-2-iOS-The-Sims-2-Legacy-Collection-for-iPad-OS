@@ -1020,7 +1020,6 @@ static const double kSims2TpCursorFraction = 0.60;
 - (void)cancelPendingClicksAndTouches {
     self.clickSeq++;
     [self.pitchStrip resetAnimated:NO];
-    [self stopSeparateCamRot];
     [self flushPendingTapDownIfNeeded];
     [self resetCursorSideState];
     [self resetCameraSideState];
