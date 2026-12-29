@@ -896,12 +896,8 @@ static const double kSims2TpCursorFraction = 0.60;
     self.cursorCueView.center = CGPointMake(curCenterX, b.height * 0.5);
 
     CGFloat pillW = 114.0, pillH = 34.0;
-    CGFloat pillX = divX - pillW * 0.5;
-    CGFloat minX = safe.origin.x + 10.0;
-    CGFloat maxX = MAX(minX, CGRectGetMaxX(safe) - pillW - 10.0);
-    if (pillX < minX) pillX = minX;
-    if (pillX > maxX) pillX = maxX;
-    self.topPill.frame = CGRectMake(pillX, safe.origin.y + 8.0, pillW, pillH);
+    CGFloat pillX = MAX(safe.origin.x + 12.0, CGRectGetMaxX(safe) - pillW - 12.0);
+    self.topPill.frame = CGRectMake(pillX, safe.origin.y + 10.0, pillW, pillH);
 
     /* Keep floating mini controls cleanly above the bottom Sims 2 HUD on both iPad and iPhone. */
     CGFloat hudClear = (b.height >= 650.0)
@@ -909,25 +905,28 @@ static const double kSims2TpCursorFraction = 0.60;
         : MAX(72.0, MIN(94.0, b.height * 0.21));
 
     CGFloat rpW = 92.0, rpH = 44.0;
-    CGFloat rpX = self.cursorOnRight ? (CGRectGetMaxX(safe) - rpW - 14.0) : (safe.origin.x + 14.0);
-    CGFloat rpY = MAX(safe.origin.y + 56.0, CGRectGetMaxY(safe) - rpH - hudClear);
+    CGFloat rpX = self.cursorOnRight ? (CGRectGetMaxX(safe) - rpW - 16.0) : (safe.origin.x + 16.0);
+    CGFloat rpY = MAX(safe.origin.y + 56.0, CGRectGetMaxY(safe) - rpH - hudClear - 8.0);
     self.rotatePill.frame = CGRectMake(rpX, rpY, rpW, rpH);
 
-    CGFloat rbSize = 44.0, rbGap = 14.0;
-    CGFloat midY = (safe.origin.y + 44.0 + (CGRectGetMaxY(safe) - hudClear)) * 0.5;
-    CGFloat totalH = rbSize * 2.0 + rbGap;
-    CGFloat topBtnY = MAX(safe.origin.y + 56.0, midY - totalH * 0.5);
-    CGFloat rbX = self.cursorOnRight ? (safe.origin.x + 40.0) : (CGRectGetMaxX(safe) - rbSize - 40.0);
-    self.camRotLeftBtn.frame = CGRectMake(rbX, topBtnY, rbSize, rbSize);
-    self.camRotRightBtn.frame = CGRectMake(rbX, topBtnY + rbSize + rbGap, rbSize, rbSize);
+    /* Balanced camera-side vertical cluster: slim pitchStrip along outer edge + 18pt gap +
+     * borderless 44x44pt rotate icons locked to the exact same vertical center (no hit-box overlap). */
+    CGFloat usableTop = safe.origin.y + 56.0;
+    CGFloat usableBot = MAX(usableTop + 104.0, CGRectGetMaxY(safe) - hudClear - 12.0);
+    CGFloat camMidY = (usableTop + usableBot) * 0.5;
 
     CGFloat psW = 28.0;
-    CGFloat usableTop = safe.origin.y + 56.0;
-    CGFloat usableBot = MAX(usableTop + 96.0, CGRectGetMaxY(safe) - hudClear - 12.0);
-    CGFloat psH = MIN(156.0, MAX(96.0, (usableBot - usableTop) * 0.55));
-    CGFloat psY = usableTop + (usableBot - usableTop - psH) * 0.5;
-    CGFloat psX = self.cursorOnRight ? (safe.origin.x + 6.0) : (CGRectGetMaxX(safe) - psW - 6.0);
+    CGFloat psH = MIN(152.0, MAX(96.0, (usableBot - usableTop) * 0.52));
+    CGFloat psY = camMidY - psH * 0.5;
+    CGFloat psX = self.cursorOnRight ? (safe.origin.x + 12.0) : (CGRectGetMaxX(safe) - psW - 12.0);
     self.pitchStrip.frame = CGRectMake(psX, psY, psW, psH);
+
+    CGFloat rbSize = 44.0, rbGap = 12.0;
+    CGFloat totalH = rbSize * 2.0 + rbGap;
+    CGFloat topBtnY = camMidY - totalH * 0.5;
+    CGFloat rbX = self.cursorOnRight ? (safe.origin.x + 58.0) : (CGRectGetMaxX(safe) - rbSize - 58.0);
+    self.camRotLeftBtn.frame = CGRectMake(rbX, topBtnY, rbSize, rbSize);
+    self.camRotRightBtn.frame = CGRectMake(rbX, topBtnY + rbSize + rbGap, rbSize, rbSize);
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
