@@ -163,6 +163,126 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
     Sims2TpCam2ModePitch = 4
 };
 
+@interface Sims2MiniPanJoystickView : UIVisualEffectView
+@property (nonatomic, strong) UIView *knobView;
+@property (nonatomic, strong) UITouch *activeTouch;
+@property (nonatomic, assign) CGPoint startPt;
+@property (nonatomic, assign) CGPoint vector; /* normalized -1..1 */
+@property (nonatomic, copy) void (^onTouchBegan)(void);
+@property (nonatomic, copy) void (^onVectorChanged)(CGPoint vec);
+- (void)resetStickAnimated:(BOOL)animated;
+@end
+
+@implementation Sims2MiniPanJoystickView
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]])) {
+        self.frame = CGRectMake(frame.origin.x, frame.origin.y, 64.0, 64.0);
+        self.contentView.backgroundColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.14 alpha:0.24];
+        self.layer.cornerRadius = 32.0;
+        self.layer.masksToBounds = YES;
+        self.layer.borderWidth = 0.9;
+        self.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.26].CGColor;
+        self.multipleTouchEnabled = NO;
+        self.exclusiveTouch = YES;
+
+        /* Subtle 4-way directional tick dots inside the ring. */
+        CGPoint ticks[4] = {
+            CGPointMake(32.0, 8.0), CGPointMake(32.0, 56.0),
+            CGPointMake(8.0, 32.0), CGPointMake(56.0, 32.0)
+        };
+        for (int i = 0; i < 4; ++i) {
+            UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(ticks[i].x - 1.75, ticks[i].y - 1.75, 3.5, 3.5)];
+            dot.userInteractionEnabled = NO;
+            dot.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.42];
+            dot.layer.cornerRadius = 1.75;
+            [self.contentView addSubview:dot];
+        }
+
+        UIView *knob = [[UIView alloc] initWithFrame:CGRectMake(18.0, 18.0, 28.0, 28.0)];
+        knob.userInteractionEnabled = NO;
+        knob.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.78];
+        knob.layer.cornerRadius = 14.0;
+        knob.layer.borderWidth = 1.0;
+        knob.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.92].CGColor;
+        knob.layer.shadowColor = [UIColor blackColor].CGColor;
+        knob.layer.shadowOpacity = 0.38f;
+        knob.layer.shadowRadius = 4.0f;
+        knob.layer.shadowOffset = CGSizeMake(0, 2.0);
+        [self.contentView addSubview:knob];
+        self.knobView = knob;
+    }
+    return self;
+}
+
+- (void)resetStickAnimated:(BOOL)animated {
+    self.activeTouch = nil;
+    self.vector = CGPointZero;
+    void (^apply)(void) = ^{
+        self.knobView.center = CGPointMake(32.0, 32.0);
+        self.knobView.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.78];
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.18
+                              delay:0
+             usingSpringWithDamping:0.68
+              initialSpringVelocity:0.4
+                            options:(UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction)
+                         animations:apply
+                         completion:nil];
+    } else {
+        apply();
+    }
+    if (self.onVectorChanged) self.onVectorChanged(CGPointZero);
+}
+
+- (void)updateForPoint:(CGPoint)pt {
+    double maxR = 19.0;
+    double dx = pt.x - self.startPt.x;
+    double dy = pt.y - self.startPt.y;
+    double d = hypot(dx, dy);
+    if (d > maxR && d > 1e-6) {
+        dx = (dx * maxR) / d;
+        dy = (dy * maxR) / d;
+    }
+    self.knobView.center = CGPointMake(32.0 + (CGFloat)dx, 32.0 + (CGFloat)dy);
+    s2_analog_out_t out = s2_ios_analog_stick_eval(dx, dy, maxR, 0.12, 1.45);
+    CGPoint vec = out.active ? CGPointMake(out.nx, out.ny) : CGPointZero;
+    self.vector = vec;
+    self.knobView.backgroundColor = out.active
+        ? [[UIColor systemTealColor] colorWithAlphaComponent:0.88]
+        : [[UIColor whiteColor] colorWithAlphaComponent:0.78];
+    if (self.onVectorChanged) self.onVectorChanged(vec);
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+    (void)e;
+    UITouch *t = [ts anyObject];
+    if (!t) return;
+    self.activeTouch = t;
+    self.startPt = [t locationInView:self];
+    if (self.onTouchBegan) self.onTouchBegan();
+    [self updateForPoint:self.startPt];
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+    (void)e;
+    if (!self.activeTouch || ![ts containsObject:self.activeTouch]) return;
+    [self updateForPoint:[self.activeTouch locationInView:self]];
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+    (void)e;
+    if (self.activeTouch && [ts containsObject:self.activeTouch]) {
+        [self resetStickAnimated:YES];
+    }
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+    (void)ts; (void)e;
+    [self resetStickAnimated:YES];
+}
+@end
+
 @interface Sims2TouchpadOverlayView : UIView
 @property (nonatomic, weak) Sims2MetalView *gameView;
 @property (nonatomic, assign) BOOL cursorOnRight;
@@ -178,8 +298,10 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
 @property (nonatomic, strong) UIVisualEffectView *topPill;
 @property (nonatomic, strong) UIButton *speedBtn;
 @property (nonatomic, strong) UIVisualEffectView *rotatePill;
-@property (nonatomic, strong) UIVisualEffectView *cameraPod;
-@property (nonatomic, assign) NSInteger camHoldAction;
+@property (nonatomic, strong) Sims2MiniPanJoystickView *miniJoystick;
+@property (nonatomic, strong) UIVisualEffectView *camRotatePill;
+@property (nonatomic, assign) CGPoint camJoyVec;
+@property (nonatomic, assign) NSInteger camHoldRotDir; /* 0=none, 1=left, -1=right */
 @property (nonatomic, strong) CADisplayLink *camDisplayLink;
 
 @property (nonatomic, strong) NSMutableArray<UITouch *> *cursorTouches;
@@ -380,43 +502,48 @@ static const double kSims2TpCursorFraction = 0.60;
         [self addSubview:rpill];
         self.rotatePill = rpill;
 
-        /* Compact translucent Camera Pod (Pan D-Pad + Rotate + Zoom) anchored on the Camera side. */
-        UIVisualEffectView *cpod = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
-        cpod.layer.cornerRadius = 18.0;
-        cpod.layer.masksToBounds = YES;
-        cpod.layer.borderWidth = 0.75;
-        cpod.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.20].CGColor;
-        cpod.alpha = 0.82;
+        /* Compact Option D: 64pt glass Mini Pan Joystick + slim vertical 30x64pt Rotate Pill
+         * placed cleanly above the bottom Sims 2 HUD so it never obscures UI controls. */
+        __weak typeof(self) weakSelf = self;
+        Sims2MiniPanJoystickView *joy = [[Sims2MiniPanJoystickView alloc] initWithFrame:CGRectMake(0, 0, 64, 64)];
+        joy.onTouchBegan = ^{
+            Sims2TouchpadOverlayView *ss = weakSelf;
+            if (!ss) return;
+            if (ss.onOverlayTouchBegan) ss.onOverlayTouchBegan();
+            if (!ss.guidesAmbient) [ss fadeGuidesToAmbientAnimated:YES];
+        };
+        joy.onVectorChanged = ^(CGPoint vec) {
+            Sims2TouchpadOverlayView *ss = weakSelf;
+            if (!ss) return;
+            ss.camJoyVec = vec;
+            if (fabs(vec.x) > 1e-4 || fabs(vec.y) > 1e-4) {
+                [ss ensureCamDisplayLinkRunning];
+            } else {
+                [ss updateCamDisplayLinkState];
+            }
+        };
+        [self addSubview:joy];
+        self.miniJoystick = joy;
 
-        UIButton *panUp    = [self makeCamHoldBtn:@"chevron.up" tag:1 accessibility:@"Pan Camera Up"];
-        UIButton *panDown  = [self makeCamHoldBtn:@"chevron.down" tag:2 accessibility:@"Pan Camera Down"];
-        UIButton *panLeft  = [self makeCamHoldBtn:@"chevron.left" tag:3 accessibility:@"Pan Camera Left"];
-        UIButton *panRight = [self makeCamHoldBtn:@"chevron.right" tag:4 accessibility:@"Pan Camera Right"];
-        UIButton *cRotL    = [self makeCamHoldBtn:@"rotate.left" tag:5 accessibility:@"Rotate Camera Left"];
-        UIButton *cRotR    = [self makeCamHoldBtn:@"rotate.right" tag:6 accessibility:@"Rotate Camera Right"];
-        UIButton *zoomIn   = [self makeCamHoldBtn:@"plus" tag:7 accessibility:@"Zoom In"];
-        UIButton *zoomOut  = [self makeCamHoldBtn:@"minus" tag:8 accessibility:@"Zoom Out"];
+        UIVisualEffectView *crp = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+        crp.contentView.backgroundColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.14 alpha:0.24];
+        crp.layer.cornerRadius = 15.0;
+        crp.layer.masksToBounds = YES;
+        crp.layer.borderWidth = 0.9;
+        crp.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.26].CGColor;
 
-        /* 3x3 D-pad cluster on the left (up/down/left/right) + 2x2 rotate/zoom on the right. */
-        panUp.frame    = CGRectMake(38, 6,  32, 32);
-        panLeft.frame  = CGRectMake(6,  38, 32, 32);
-        panRight.frame = CGRectMake(70, 38, 32, 32);
-        panDown.frame  = CGRectMake(38, 70, 32, 32);
-        cRotL.frame    = CGRectMake(112, 16, 32, 32);
-        cRotR.frame    = CGRectMake(148, 16, 32, 32);
-        zoomOut.frame  = CGRectMake(112, 56, 32, 32);
-        zoomIn.frame   = CGRectMake(148, 56, 32, 32);
-
-        [cpod.contentView addSubview:panUp];
-        [cpod.contentView addSubview:panDown];
-        [cpod.contentView addSubview:panLeft];
-        [cpod.contentView addSubview:panRight];
-        [cpod.contentView addSubview:cRotL];
-        [cpod.contentView addSubview:cRotR];
-        [cpod.contentView addSubview:zoomOut];
-        [cpod.contentView addSubview:zoomIn];
-        [self addSubview:cpod];
-        self.cameraPod = cpod;
+        UIButton *cRotL = [self makeCamRotBtn:@"rotate.left" tag:1 accessibility:@"Rotate Camera Left"];
+        UIButton *cRotR = [self makeCamRotBtn:@"rotate.right" tag:-1 accessibility:@"Rotate Camera Right"];
+        cRotL.frame = CGRectMake(1, 2, 28, 28);
+        cRotR.frame = CGRectMake(1, 34, 28, 28);
+        UIView *sep = [[UIView alloc] initWithFrame:CGRectMake(8, 31.5, 14, 0.75)];
+        sep.userInteractionEnabled = NO;
+        sep.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.22];
+        [crp.contentView addSubview:cRotL];
+        [crp.contentView addSubview:sep];
+        [crp.contentView addSubview:cRotR];
+        [self addSubview:crp];
+        self.camRotatePill = crp;
 
         [self updateSpeedButtonAppearance];
     }
@@ -427,19 +554,17 @@ static const double kSims2TpCursorFraction = 0.60;
     [self invalidateCamDisplayLink];
 }
 
-- (UIButton *)makeCamHoldBtn:(NSString *)symbol tag:(NSInteger)tag accessibility:(NSString *)label {
+- (UIButton *)makeCamRotBtn:(NSString *)symbol tag:(NSInteger)tag accessibility:(NSString *)label {
     UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
     cfg.image = [UIImage systemImageNamed:symbol];
-    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightSemibold];
-    cfg.baseForegroundColor = [UIColor colorWithWhite:1.0 alpha:0.92];
+    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:12.0 weight:UIImageSymbolWeightSemibold];
+    cfg.baseForegroundColor = [UIColor colorWithWhite:1.0 alpha:0.94];
     cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
-    cfg.background.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.12];
-    cfg.background.cornerRadius = 10.0;
     UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
     btn.tag = tag;
     btn.accessibilityLabel = label;
-    [btn addTarget:self action:@selector(onCamPodDown:) forControlEvents:UIControlEventTouchDown];
-    [btn addTarget:self action:@selector(onCamPodUp:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
+    [btn addTarget:self action:@selector(onCamRotDown:) forControlEvents:UIControlEventTouchDown];
+    [btn addTarget:self action:@selector(onCamRotUp:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
     return btn;
 }
 
@@ -450,50 +575,9 @@ static const double kSims2TpCursorFraction = 0.60;
     }
 }
 
-- (void)stopCamPodHold {
-    if (self.camHoldAction != 0) {
-        self.camHoldAction = 0;
-        [self releaseCamContactIfNeeded];
-    }
-    if (self.camDisplayLink) {
-        self.camDisplayLink.paused = YES;
-    }
-}
-
-- (void)applyCamPodAction:(NSInteger)act dt:(double)dt {
-    if (!is_world_camera_context()) return;
-    float panStep = (float)(0.52 * dt);
-    float rotStep = (float)(1.45 * dt);
-    switch (act) {
-        case 1: [self ensureCamContact]; s2_touch_camera(0.0f,  panStep, 0.0f, 0.0f, 0.0f); break; /* Up */
-        case 2: [self ensureCamContact]; s2_touch_camera(0.0f, -panStep, 0.0f, 0.0f, 0.0f); break; /* Down */
-        case 3: [self ensureCamContact]; s2_touch_camera( panStep, 0.0f, 0.0f, 0.0f, 0.0f); break; /* Left */
-        case 4: [self ensureCamContact]; s2_touch_camera(-panStep, 0.0f, 0.0f, 0.0f, 0.0f); break; /* Right */
-        case 5: [self ensureCamContact]; s2_touch_camera(0.0f, 0.0f,  rotStep, 0.0f, 0.0f); break; /* Rot L */
-        case 6: [self ensureCamContact]; s2_touch_camera(0.0f, 0.0f, -rotStep, 0.0f, 0.0f); break; /* Rot R */
-        case 7: void_input_mouse_wheel( 42); break; /* Zoom In */
-        case 8: void_input_mouse_wheel(-42); break; /* Zoom Out */
-        default: break;
-    }
-}
-
-- (void)onCamPodTick:(CADisplayLink *)dl {
-    if (self.camHoldAction == 0 || self.hidden) {
-        [self stopCamPodHold];
-        return;
-    }
-    double dt = dl.targetTimestamp > dl.timestamp ? (dl.targetTimestamp - dl.timestamp) : (1.0 / 60.0);
-    if (dt < 0.004) dt = 0.004;
-    if (dt > 0.05) dt = 0.05;
-    [self applyCamPodAction:self.camHoldAction dt:dt];
-}
-
-- (void)onCamPodDown:(UIButton *)sender {
-    if (self.onOverlayTouchBegan) self.onOverlayTouchBegan();
-    self.camHoldAction = sender.tag;
-    [self applyCamPodAction:sender.tag dt:(1.0 / 30.0)];
+- (void)ensureCamDisplayLinkRunning {
     if (!self.camDisplayLink) {
-        Sims2DisplayLinkProxy *proxy = [[Sims2DisplayLinkProxy alloc] initWithTarget:self selector:@selector(onCamPodTick:)];
+        Sims2DisplayLinkProxy *proxy = [[Sims2DisplayLinkProxy alloc] initWithTarget:self selector:@selector(onCamControlTick:)];
         CADisplayLink *dl = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(handleTick:)];
         [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
         self.camDisplayLink = dl;
@@ -501,9 +585,60 @@ static const double kSims2TpCursorFraction = 0.60;
     self.camDisplayLink.paused = NO;
 }
 
-- (void)onCamPodUp:(UIButton *)sender {
+- (void)updateCamDisplayLinkState {
+    BOOL joyActive = (fabs(self.camJoyVec.x) > 1e-4 || fabs(self.camJoyVec.y) > 1e-4);
+    BOOL rotActive = (self.camHoldRotDir != 0);
+    if (!joyActive && !rotActive) {
+        if (self.camDisplayLink) self.camDisplayLink.paused = YES;
+        if (!self.camPan1Engaged && self.cam2Mode == Sims2TpCam2ModeNone) {
+            [self releaseCamContactIfNeeded];
+        }
+    }
+}
+
+- (void)stopCamPodHold {
+    self.camHoldRotDir = 0;
+    self.camJoyVec = CGPointZero;
+    [self.miniJoystick resetStickAnimated:NO];
+    if (self.camDisplayLink) {
+        self.camDisplayLink.paused = YES;
+    }
+    [self releaseCamContactIfNeeded];
+}
+
+- (void)onCamControlTick:(CADisplayLink *)dl {
+    BOOL joyActive = (fabs(self.camJoyVec.x) > 1e-4 || fabs(self.camJoyVec.y) > 1e-4);
+    BOOL rotActive = (self.camHoldRotDir != 0);
+    if ((!joyActive && !rotActive) || self.hidden) {
+        [self updateCamDisplayLinkState];
+        return;
+    }
+    if (!is_world_camera_context()) return;
+    double dt = dl.targetTimestamp > dl.timestamp ? (dl.targetTimestamp - dl.timestamp) : (1.0 / 60.0);
+    if (dt < 0.004) dt = 0.004;
+    if (dt > 0.05) dt = 0.05;
+    float dx = joyActive ? (float)(-self.camJoyVec.x * dt * 0.56) : 0.0f;
+    float dy = joyActive ? (float)(-self.camJoyVec.y * dt * 0.56) : 0.0f;
+    float yaw = rotActive ? (float)((double)self.camHoldRotDir * 1.48 * dt) : 0.0f;
+    [self ensureCamContact];
+    s2_touch_camera(dx, dy, yaw, 0.0f, 0.0f);
+}
+
+- (void)onCamRotDown:(UIButton *)sender {
+    if (self.onOverlayTouchBegan) self.onOverlayTouchBegan();
+    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
+    self.camHoldRotDir = sender.tag;
+    if (is_world_camera_context()) {
+        [self ensureCamContact];
+        s2_touch_camera(0.0f, 0.0f, (float)((double)sender.tag * 1.48 / 30.0), 0.0f, 0.0f);
+    }
+    [self ensureCamDisplayLinkRunning];
+}
+
+- (void)onCamRotUp:(UIButton *)sender {
     (void)sender;
-    [self stopCamPodHold];
+    self.camHoldRotDir = 0;
+    [self updateCamDisplayLinkState];
 }
 
 - (void)updateSpeedButtonAppearance {
@@ -557,15 +692,27 @@ static const double kSims2TpCursorFraction = 0.60;
     if (pillX > maxX) pillX = maxX;
     self.topPill.frame = CGRectMake(pillX, safe.origin.y + 8.0, pillW, pillH);
 
+    /* Keep floating mini controls cleanly above the bottom Sims 2 HUD on both iPad and iPhone. */
+    CGFloat hudClear = (b.height >= 650.0)
+        ? MAX(118.0, MIN(148.0, b.height * 0.145))
+        : MAX(72.0, MIN(94.0, b.height * 0.21));
+
     CGFloat rpW = 92.0, rpH = 44.0;
     CGFloat rpX = self.cursorOnRight ? (CGRectGetMaxX(safe) - rpW - 14.0) : (safe.origin.x + 14.0);
-    CGFloat rpY = MAX(safe.origin.y + 56.0, CGRectGetMaxY(safe) - rpH - 92.0);
+    CGFloat rpY = MAX(safe.origin.y + 56.0, CGRectGetMaxY(safe) - rpH - hudClear);
     self.rotatePill.frame = CGRectMake(rpX, rpY, rpW, rpH);
 
-    CGFloat cpW = 186.0, cpH = 108.0;
-    CGFloat cpX = self.cursorOnRight ? (safe.origin.x + 12.0) : (CGRectGetMaxX(safe) - cpW - 12.0);
-    CGFloat cpY = MAX(safe.origin.y + 56.0, CGRectGetMaxY(safe) - cpH - 14.0);
-    self.cameraPod.frame = CGRectMake(cpX, cpY, cpW, cpH);
+    CGFloat joySize = 64.0, rotW = 30.0, rotH = 64.0, gap = 6.0;
+    CGFloat baseY = MAX(safe.origin.y + 56.0, CGRectGetMaxY(safe) - joySize - hudClear);
+    if (self.cursorOnRight) {
+        CGFloat jX = safe.origin.x + 14.0;
+        self.miniJoystick.frame = CGRectMake(jX, baseY, joySize, joySize);
+        self.camRotatePill.frame = CGRectMake(jX + joySize + gap, baseY, rotW, rotH);
+    } else {
+        CGFloat jX = CGRectGetMaxX(safe) - joySize - 14.0;
+        self.miniJoystick.frame = CGRectMake(jX, baseY, joySize, joySize);
+        self.camRotatePill.frame = CGRectMake(jX - gap - rotW, baseY, rotW, rotH);
+    }
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
@@ -575,10 +722,14 @@ static const double kSims2TpCursorFraction = 0.60;
         UIView *hit = [self.topPill hitTest:pTop withEvent:event];
         return hit ? hit : self.topPill;
     }
-    CGPoint pCam = [self.cameraPod convertPoint:point fromView:self];
-    if (!self.cameraPod.hidden && CGRectContainsPoint(self.cameraPod.bounds, pCam)) {
-        UIView *hit = [self.cameraPod hitTest:pCam withEvent:event];
-        return hit ? hit : self.cameraPod;
+    CGPoint pJoy = [self.miniJoystick convertPoint:point fromView:self];
+    if (!self.miniJoystick.hidden && CGRectContainsPoint(CGRectInset(self.miniJoystick.bounds, -6.0, -6.0), pJoy)) {
+        return self.miniJoystick;
+    }
+    CGPoint pCrp = [self.camRotatePill convertPoint:point fromView:self];
+    if (!self.camRotatePill.hidden && CGRectContainsPoint(self.camRotatePill.bounds, pCrp)) {
+        UIView *hit = [self.camRotatePill hitTest:pCrp withEvent:event];
+        return hit ? hit : self.camRotatePill;
     }
     if (!self.rotatePill.hidden && self.rotatePill.alpha > 0.05) {
         CGPoint pRot = [self.rotatePill convertPoint:point fromView:self];
