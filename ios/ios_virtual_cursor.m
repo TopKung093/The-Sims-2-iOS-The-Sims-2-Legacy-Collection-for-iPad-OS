@@ -798,9 +798,7 @@ static const double kSims2TpCursorFraction = 0.60;
     self.topPill.frame = CGRectMake(pillX, safe.origin.y + 10.0, pillW, pillH);
 
     /* Keep floating mini controls cleanly above the bottom Sims 2 HUD on both iPad and iPhone. */
-    CGFloat hudClear = (b.height >= 650.0)
-        ? MAX(118.0, MIN(148.0, b.height * 0.145))
-        : MAX(72.0, MIN(94.0, b.height * 0.21));
+    CGFloat hudClear = (CGFloat)s2_touchpad_bottom_hud_clear(b.height, 0);
 
     CGFloat rpW = 92.0, rpH = 44.0;
     CGFloat rpX = self.cursorOnRight ? (CGRectGetMaxX(safe) - rpW - 16.0) : (safe.origin.x + 16.0);
@@ -837,6 +835,14 @@ static const double kSims2TpCursorFraction = 0.60;
             UIView *hit = [self.rotatePill hitTest:pRot withEvent:event];
             return hit ? hit : self.rotatePill;
         }
+    }
+    /* Let direct finger touches on the bottom Sims 2 HUD (and Buy/Build/Inventory catalog)
+     * pass straight through to Sims2MetalView underneath. */
+    CGRect safe = self.safeAreaLayoutGuide.layoutFrame;
+    CGFloat safeMaxY = (safe.size.height > 0.0) ? CGRectGetMaxY(safe) : self.bounds.size.height;
+    int catalogMode = (self.gameView && [self.gameView isObjectPlacementModeActive]) ? 1 : 0;
+    if (s2_touchpad_is_bottom_hud_passthrough(point.y, self.bounds.size.height, safeMaxY, catalogMode)) {
+        return nil;
     }
     return [super hitTest:point withEvent:event];
 }

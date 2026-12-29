@@ -169,6 +169,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @property (nonatomic, assign) BOOL virtualHoldLeftDown;
 @property (nonatomic, assign) BOOL touchpadModeActive;
 @property (nonatomic, copy) void (^onVirtualHoldChanged)(BOOL held);
+@property (nonatomic, copy) void (^onDirectTouchCursorMoved)(void);
 @property (nonatomic, assign) CGPoint lastTouchPt;
 @property (nonatomic, strong) dispatch_queue_t pickQueue;
 @property (nonatomic, assign) BOOL pan2Engaged;
@@ -209,6 +210,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 - (CGPoint)normPoint:(CGPoint)pt;
 - (BOOL)isEffectivelyHoldingInventoryObject;
 - (BOOL)isHoldingAnyObject;
+- (BOOL)isObjectPlacementModeActive;
 - (void)armInventoryPickupGrace;
 - (void)notifyVirtualLeftClickAtGameX:(int)gx y:(int)gy;
 - (void)clearCheatPreview;
@@ -485,6 +487,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     int x = 0, y = 0; [self mapPoint:pt toX:&x y:&y];
     void_input_set_cursor(x, y);
     void_input_mouse_warp(x, y);
+    if (self.touchpadModeActive && self.onDirectTouchCursorMoved) self.onDirectTouchCursorMoved();
 }
 
 - (void)moveCursorFrom:(CGPoint)prevPt to:(CGPoint)pt {
@@ -493,6 +496,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     [self mapPoint:pt toX:&x1 y:&y1];
     /* Single-lock atomic move: clamps both endpoints against live screen size and never doubles the delta. */
     void_input_mouse_move_to(x0, y0, x1, y1);
+    if (self.touchpadModeActive && self.onDirectTouchCursorMoved) self.onDirectTouchCursorMoved();
 }
 
 - (void)scheduleAutoButtonUp:(int)btn afterMs:(int64_t)ms {
@@ -669,6 +673,10 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 - (BOOL)isHoldingAnyObject {
     if (is_holding_object()) return YES;
     return (s2_touch_tool() == 8 || is_inventory_buy_like_mode()) && [self isEffectivelyHoldingInventoryObject];
+}
+
+- (BOOL)isObjectPlacementModeActive {
+    return is_object_placement_mode();
 }
 
 - (void)notifyVirtualLeftClickAtGameX:(int)gx y:(int)gy {

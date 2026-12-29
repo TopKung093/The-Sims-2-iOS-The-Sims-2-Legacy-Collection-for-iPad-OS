@@ -776,3 +776,44 @@ s2_tp_cam2_mode_t s2_touchpad_classify_cam2(double initial_dist,
     }
     return S2_TP_CAM2_NONE;
 }
+
+double s2_touchpad_bottom_hud_clear(double view_h, int placement_catalog_mode) {
+    if (!isfinite(view_h) || view_h <= 0.0) return 0.0;
+    if (placement_catalog_mode) {
+        /* Buy/Build/Inventory catalog rows extend higher than the Live Mode bar. */
+        double cat_h = view_h * 0.32;
+        if (view_h >= 650.0) {
+            if (cat_h < 210.0) cat_h = 210.0;
+            if (cat_h > 340.0) cat_h = 340.0;
+        } else {
+            if (cat_h < 116.0) cat_h = 116.0;
+            if (cat_h > 152.0) cat_h = 152.0;
+        }
+        return cat_h;
+    }
+    if (view_h >= 650.0) {
+        double h = view_h * 0.145;
+        if (h < 118.0) h = 118.0;
+        if (h > 148.0) h = 148.0;
+        return h;
+    }
+    double h = view_h * 0.21;
+    if (h < 72.0) h = 72.0;
+    if (h > 94.0) h = 94.0;
+    return h;
+}
+
+int s2_touchpad_is_bottom_hud_passthrough(double y,
+                                          double view_h,
+                                          double safe_max_y,
+                                          int placement_catalog_mode) {
+    if (!isfinite(y) || !isfinite(view_h) || view_h <= 0.0) return 0;
+    if (!isfinite(safe_max_y) || safe_max_y <= 0.0 || safe_max_y > view_h) {
+        safe_max_y = view_h;
+    }
+    double band_h = s2_touchpad_bottom_hud_clear(view_h, placement_catalog_mode);
+    if (band_h <= 0.0) return 0;
+    double top_y = placement_catalog_mode ? (view_h - band_h) : (safe_max_y - band_h);
+    if (top_y < view_h * 0.50) top_y = view_h * 0.50;
+    return (y >= top_y && y <= view_h) ? 1 : 0;
+}
