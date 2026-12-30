@@ -1283,11 +1283,6 @@ static UIColor *s2_toolbar_emerald(void) {
         if (!ss) return;
         [ss syncCursorOverlay];
     };
-    mv.onDirectTouchCursorMoved = ^{
-        Sims2ViewController *ss = weakSelf;
-        if (!ss) return;
-        [ss syncCursorOverlay];
-    };
     mv.onCanvasTouchBegan = ^{
         [weakSelf handleCanvasOutsideTap];
     };

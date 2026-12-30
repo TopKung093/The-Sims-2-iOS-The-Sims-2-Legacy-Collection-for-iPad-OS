@@ -168,8 +168,10 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @property (nonatomic, assign) uint32_t pendingAutoRightUpSeq;
 @property (nonatomic, assign) BOOL virtualHoldLeftDown;
 @property (nonatomic, assign) BOOL touchpadModeActive;
+@property (nonatomic, assign) BOOL hasSavedDirectUiCursor;
+@property (nonatomic, assign) int savedDirectCursorX;
+@property (nonatomic, assign) int savedDirectCursorY;
 @property (nonatomic, copy) void (^onVirtualHoldChanged)(BOOL held);
-@property (nonatomic, copy) void (^onDirectTouchCursorMoved)(void);
 @property (nonatomic, assign) CGPoint lastTouchPt;
 @property (nonatomic, strong) dispatch_queue_t pickQueue;
 @property (nonatomic, assign) BOOL pan2Engaged;
@@ -503,20 +505,45 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     return CGRectContainsPoint(vp, pt);
 }
 
+- (void)saveDirectUiCursorIfNeeded {
+    if (self.touchpadModeActive && !self.hasSavedDirectUiCursor) {
+        uint32_t sx = 0, sy = 0;
+        void_input_cursor(&sx, &sy);
+        self.savedDirectCursorX = (int)sx;
+        self.savedDirectCursorY = (int)sy;
+        self.hasSavedDirectUiCursor = YES;
+    }
+}
+
+- (void)restoreSavedDirectUiCursorIfIdle {
+    if (!self.hasSavedDirectUiCursor) return;
+    if (self.draggingLeft || self.buyAnchorTouch || self.pendingAutoLeftUp || self.pendingAutoRightUp ||
+        self.virtualHoldLeftDown || self.pickupClickPending) {
+        return;
+    }
+    int rx = self.savedDirectCursorX;
+    int ry = self.savedDirectCursorY;
+    self.hasSavedDirectUiCursor = NO;
+    if (self.touchpadModeActive) {
+        void_input_set_cursor(rx, ry);
+        void_input_mouse_warp(rx, ry);
+    }
+}
+
 - (void)warpCursorTo:(CGPoint)pt {
+    [self saveDirectUiCursorIfNeeded];
     int x = 0, y = 0; [self mapPoint:pt toX:&x y:&y];
     void_input_set_cursor(x, y);
     void_input_mouse_warp(x, y);
-    if (self.touchpadModeActive && self.onDirectTouchCursorMoved) self.onDirectTouchCursorMoved();
 }
 
 - (void)moveCursorFrom:(CGPoint)prevPt to:(CGPoint)pt {
+    [self saveDirectUiCursorIfNeeded];
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     [self mapPoint:prevPt toX:&x0 y:&y0];
     [self mapPoint:pt toX:&x1 y:&y1];
     /* Single-lock atomic move: clamps both endpoints against live screen size and never doubles the delta. */
     void_input_mouse_move_to(x0, y0, x1, y1);
-    if (self.touchpadModeActive && self.onDirectTouchCursorMoved) self.onDirectTouchCursorMoved();
 }
 
 - (void)scheduleAutoButtonUp:(int)btn afterMs:(int64_t)ms {
@@ -532,6 +559,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             if (!ss.virtualHoldLeftDown) {
                 void_input_mouse_button(0, 0);
             }
+            [ss restoreSavedDirectUiCursorIfIdle];
         });
     } else if (btn == 1) {
         uint32_t seq = ++self.pendingAutoRightUpSeq;
@@ -541,6 +569,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             if (!ss || ss.pendingAutoRightUpSeq != seq || !ss.pendingAutoRightUp) return;
             ss.pendingAutoRightUp = NO;
             void_input_mouse_button(1, 0);
+            [ss restoreSavedDirectUiCursorIfIdle];
         });
     }
 }
@@ -558,6 +587,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.pendingAutoRightUp = NO;
         void_input_mouse_button(1, 0);
     }
+    [self restoreSavedDirectUiCursorIfIdle];
 }
 
 - (void)setVirtualHoldLeftDownState:(BOOL)hold {
@@ -662,6 +692,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     self.pendingInvTapSeq = 0;
     self.primaryDragTouch = nil;
     self.secondFingerTouch = nil;
+    self.hasSavedDirectUiCursor = NO;
     if (self.cameraOrbitMode) s2_touch_camera_contact(0);
     [self endAllCameraGestures];
     self.multiTouchActive = NO;
@@ -1159,7 +1190,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             CGFloat moveDelta = hypot(vx, vy);
 
             if (!self.pan2Engaged && !self.pinch2Engaged && !self.tilt2Engaged) {
-                if (fabs(distDelta) > 26.0 && fabs(distDelta) > moveDelta * 1.2) {
+                if (!self.touchpadModeActive && fabs(distDelta) > 26.0 && fabs(distDelta) > moveDelta * 1.2) {
                     self.pinch2Engaged = YES;
                     self.lastPinchDist = dist;
                     s2_touch_camera_contact(1);
@@ -1410,11 +1441,15 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             ilog("[inv-state] hold=1 keep reason=buy_anchor_flushed_keep bottom=%d moved=%.1f tool=%d ctx=%X",
                  liftInBottomPanel ? 1 : 0, moved, s2_touch_tool(), s2_touch_context());
         }
-        if (wasCancel) return;
+        if (wasCancel) {
+            [self restoreSavedDirectUiCursorIfIdle];
+            return;
+        }
         unfreeze_held_object();
         if (wasRot) {
             [self warpCursorTo:pt];
             if (!self.virtualHoldLeftDown) void_input_mouse_button(0, 0);
+            [self restoreSavedDirectUiCursorIfIdle];
             ilog("[buy] anchor lifted -> placed after rotation");
         } else if (flushedPickup) {
             /* Quick flick out of Catalog/Inventory before 25ms pickup completed:
@@ -1528,6 +1563,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         [self moveCursorFrom:self.lastTouchPt to:pt];
         if (!self.virtualHoldLeftDown) void_input_mouse_button(0, 0);
         self.draggingLeft = NO;
+        [self restoreSavedDirectUiCursorIfIdle];
     } else {
         /* Direct Tap: immediately send a clean Left Click at the exact tap coordinates. */
         CGPoint clickPt = (moved < 10.0) ? self.startPt : pt;
@@ -1538,6 +1574,13 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     (void)ts; (void)e;
     atomic_store(&g_preview_touch_state, void_monotonic_ns() & ~UINT64_C(1));
+    BOOL hadSaved = self.hasSavedDirectUiCursor;
+    int rx = self.savedDirectCursorX;
+    int ry = self.savedDirectCursorY;
     [self resetTouchState];
+    if (hadSaved && self.touchpadModeActive) {
+        void_input_set_cursor(rx, ry);
+        void_input_mouse_warp(rx, ry);
+    }
 }
 @end
