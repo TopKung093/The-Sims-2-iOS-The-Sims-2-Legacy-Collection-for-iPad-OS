@@ -31,11 +31,19 @@
 #define S2_MTL_HAS_METALFX_SDK 0
 #endif
 
+#if S2_MTL_HAS_METALFX_SDK && __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+#import <MetalFX/MTLFXFrameInterpolator.h>
+#define S2_MTL_HAS_METALFX_FG_SDK 1
+#else
+#define S2_MTL_HAS_METALFX_FG_SDK 0
+#endif
+
 #include "../android/render/s2r_internal.h"
 #include "../android/render/s2r_spec.h"
 #include "../android/host/sims2_settings.h"
 #include "s2r_metal_glsl.h"
 #include "s2r_metal_shaders.h"
+#include <math.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -266,13 +274,35 @@ static struct {
     MTLPixelFormat scaler_fmt;
 #endif
 
+    id<MTLComputePipelineState> fg_motion_pso;
     id<MTLComputePipelineState> fg_pso;
     id<MTLTexture> fg_prev_tex;
     id<MTLTexture> fg_mid_tex;
+    id<MTLTexture> fg_motion_tex;
+    id<MTLTexture> fg_depth_out_tex;
+    id<MTLTexture> fg_depth_snap;
+    id<MTLTexture> fg_scene_depth_src;
+#if S2_MTL_HAS_METALFX_FG_SDK
+    id fg_mfx_interp; /* id<MTLFXFrameInterpolator> on iOS 26+ */
+#endif
     uint32_t fg_w, fg_h;
     MTLPixelFormat fg_fmt;
+    uint32_t fg_scene_depth_w, fg_scene_depth_h;
+    int fg_scene_depth_matched_bb;
+    int fg_scene_depth_valid;
+    int fg_depth_snapped;
+    float fg_curr_view[16];
+    float fg_curr_proj[16];
+    float fg_prev_view[16];
+    float fg_prev_proj[16];
+    float fg_prev_vp[16];
+    int fg_has_cam;
+    int fg_has_prev_cam;
+    float fg_cam_near, fg_cam_far, fg_cam_fov_deg, fg_cam_aspect;
     int fg_has_prev;
+    int fg_logged_path;
     uint64_t fg_last_ns;
+    _Atomic int fg_inflight_drawables;
 
     uint32_t win_serial;
     uint64_t frame_seq;
@@ -662,6 +692,14 @@ static int s2_mtl_init_libraries(void) {
         s2r_fail_note("Metal: present PSO failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
         return 0;
     }
+    id<MTLFunction> fg_mv_fn = [M.util_lib newFunctionWithName:@"s2r_fg_motion_vec"];
+    if (fg_mv_fn) {
+        NSError *mvErr = nil;
+        M.fg_motion_pso = [M.device newComputePipelineStateWithFunction:fg_mv_fn error:&mvErr];
+        if (!M.fg_motion_pso) {
+            S2R_LOG("[metal-fg] motion-vector PSO failed: %s", mvErr ? mvErr.localizedDescription.UTF8String : "unknown");
+        }
+    }
     id<MTLFunction> fg_fn = [M.util_lib newFunctionWithName:@"s2r_fg_interp"];
     if (fg_fn) {
         NSError *fgErr = nil;
@@ -669,7 +707,7 @@ static int s2_mtl_init_libraries(void) {
         if (!M.fg_pso) {
             S2R_LOG("[metal-fg] compute PSO failed: %s", fgErr ? fgErr.localizedDescription.UTF8String : "unknown");
         } else {
-            S2R_LOG("[metal-fg] same-queue async Frame Gen ready");
+            S2R_LOG("[metal-fg] depth-reprojection Frame Gen ready (mfx_fg_sdk=%d)", S2_MTL_HAS_METALFX_FG_SDK);
         }
     }
     for (int i = 0; i < 4; ++i) {
@@ -737,6 +775,7 @@ static int mtl_init(s2r_device *d) {
             M.ds_fast[i] = -1;
         }
         atomic_store_explicit(&M.completed_frame, 0, memory_order_release);
+        atomic_store_explicit(&M.fg_inflight_drawables, 0, memory_order_release);
         M.active_vis_slot = -1;
 
         for (int i = 0; i < S2_MTL_RING; ++i) {
@@ -862,13 +901,29 @@ static void mtl_shutdown(s2r_device *d) {
         M.mfx_out = nil;
         M.scaler_in_w = M.scaler_in_h = M.scaler_out_w = M.scaler_out_h = 0;
 #endif
+        M.fg_motion_pso = nil;
         M.fg_pso = nil;
         M.fg_prev_tex = nil;
         M.fg_mid_tex = nil;
+        M.fg_motion_tex = nil;
+        M.fg_depth_out_tex = nil;
+        M.fg_depth_snap = nil;
+        M.fg_scene_depth_src = nil;
+#if S2_MTL_HAS_METALFX_FG_SDK
+        M.fg_mfx_interp = nil;
+#endif
         M.fg_w = M.fg_h = 0;
         M.fg_fmt = MTLPixelFormatInvalid;
+        M.fg_scene_depth_w = M.fg_scene_depth_h = 0;
+        M.fg_scene_depth_matched_bb = 0;
+        M.fg_scene_depth_valid = 0;
+        M.fg_depth_snapped = 0;
+        M.fg_has_cam = 0;
+        M.fg_has_prev_cam = 0;
         M.fg_has_prev = 0;
+        M.fg_logged_path = 0;
         M.fg_last_ns = 0;
+        atomic_store_explicit(&M.fg_inflight_drawables, 0, memory_order_release);
         M.feedback_tex = nil;
         M.feedback_img = NULL;
         M.vis_buf = nil;
@@ -1390,6 +1445,41 @@ static void s2_mtl_clear_rects(const s2_mtl_pass_key *k, uint32_t flags, const i
     s2_mtl_reset_enc_state();
 }
 
+static void s2_mtl_snapshot_scene_depth(void) {
+    id<MTLTexture> src = M.fg_scene_depth_src;
+    if (!src || !M.device || src.textureType != MTLTextureType2D || src.sampleCount != 1) return;
+    if (!M.fg_depth_snap || M.fg_depth_snap.width != src.width ||
+        M.fg_depth_snap.height != src.height || M.fg_depth_snap.pixelFormat != src.pixelFormat) {
+        MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat
+                                                                                      width:src.width
+                                                                                     height:src.height
+                                                                                  mipmapped:NO];
+        dd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        dd.storageMode = MTLStorageModePrivate;
+        M.fg_depth_snap = [M.device newTextureWithDescriptor:dd];
+        if (!M.fg_depth_snap) return;
+    }
+    s2_mtl_end_encoder();
+    id<MTLCommandBuffer> cb = s2_mtl_cmd();
+    if (!cb) return;
+    id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+    if (!be) return;
+    [be copyFromTexture:src sourceSlice:0 sourceLevel:0
+           sourceOrigin:MTLOriginMake(0, 0, 0)
+             sourceSize:MTLSizeMake(src.width, src.height, 1)
+              toTexture:M.fg_depth_snap destinationSlice:0 destinationLevel:0
+      destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [be endEncoding];
+    M.fg_depth_snapped = 1;
+}
+
+static int s2_fg_is_perspective(const float *m) {
+    if (!m) return 0;
+    if (!isfinite(m[0]) || !isfinite(m[5]) || !isfinite(m[10]) || !isfinite(m[11]) ||
+        !isfinite(m[14]) || !isfinite(m[15])) return 0;
+    return (fabsf(m[11]) > 0.5f && fabsf(m[15]) < 0.05f && fabsf(m[0]) > 0.01f && fabsf(m[5]) > 0.01f);
+}
+
 static void mtl_clear(s2r_device *d, uint32_t count, const int32_t *rects, uint32_t flags,
                       uint32_t color, float z, uint32_t stencil) {
     @autoreleasepool {
@@ -1426,6 +1516,10 @@ static void mtl_clear(s2r_device *d, uint32_t count, const int32_t *rects, uint3
         s2r_targets(d, ct, &zt);
         float scale = ct[0].img ? s2r_scale_of(ct[0].img) : (zt.img ? s2r_scale_of(zt.img) : 1.0f);
         for (uint32_t i = 0; i < 4 * n; ++i) clipped[i] = s2r_scaled(clipped[i], scale);
+        if (n && (flags & 2u) && s2_ios_framegen_active() && M.fg_scene_depth_valid &&
+            !M.fg_depth_snapped && k.has_depth && k.depth == M.fg_scene_depth_src) {
+            s2_mtl_snapshot_scene_depth();
+        }
         s2_mtl_clear_rects(&k, flags, clipped, n, color, z, stencil);
         if (n && (flags & 1u) && ct[0].img && ct[0].img->backend) {
             ((s2_mtl_tex *)ct[0].img->backend)->write_serial++;
@@ -2004,6 +2098,29 @@ static void mtl_draw(s2r_device *d, const s2r_draw *draw) {
     s2r_target ct[4], zt;
     s2r_targets(d, ct, &zt);
 
+    if (s2_ios_framegen_active() && pk.has_depth && pk.color_count > 0 && pk.depth &&
+        pk.d_level == 0 && pk.d_slice == 0 && pk.depth.textureType == MTLTextureType2D &&
+        pk.depth.sampleCount == 1 && pk.width >= 256u && pk.height >= 256u) {
+        const float *proj = d->dev->st.transforms[3];
+        if (s2_fg_is_perspective(proj)) {
+            int match_bb = (ct[0].img && ct[0].img == s2r_backbuffer_image(d));
+            uint64_t area = (uint64_t)pk.width * (uint64_t)pk.height;
+            uint64_t cur_area = (uint64_t)M.fg_scene_depth_w * (uint64_t)M.fg_scene_depth_h;
+            if (!M.fg_has_cam || (match_bb && !M.fg_scene_depth_matched_bb) ||
+                (match_bb == M.fg_scene_depth_matched_bb && area >= cur_area)) {
+                memcpy(M.fg_curr_view, d->dev->st.transforms[2], 64);
+                memcpy(M.fg_curr_proj, proj, 64);
+                M.fg_scene_depth_src = pk.depth;
+                M.fg_scene_depth_w = pk.width;
+                M.fg_scene_depth_h = pk.height;
+                M.fg_scene_depth_matched_bb = match_bb;
+                M.fg_scene_depth_valid = 1;
+                M.fg_depth_snapped = 0;
+                M.fg_has_cam = 1;
+            }
+        }
+    }
+
     uint8_t modes[16];
     uint64_t vs_var = s2r_decode_modes(d, draw->vs, 1, modes) | ((uint64_t)(draw->fog_depth != 0) << 48);
     uint64_t ps_var = (uint64_t)(draw->alpha_func & 15u) | ((uint64_t)(draw->fog & 15u) << 4);
@@ -2454,33 +2571,163 @@ static void s2_mtl_update_gamma(s2r_device *d) {
     M.gamma_serial = d->gamma_serial;
 }
 
+static void s2_fg_mat4_mul(const float *a, const float *b, float *out) {
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            out[r * 4 + c] = a[r * 4 + 0] * b[0 * 4 + c] +
+                             a[r * 4 + 1] * b[1 * 4 + c] +
+                             a[r * 4 + 2] * b[2 * 4 + c] +
+                             a[r * 4 + 3] * b[3 * 4 + c];
+        }
+    }
+}
+
+static int s2_fg_mat4_invert(const float *m, float *invOut) {
+    float inv[16];
+    inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+    inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+    inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+    inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+    inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+    inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+    inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+    inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+    inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6];
+    inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6];
+    inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5];
+    inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5];
+    inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6];
+    inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6];
+    inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5];
+    inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5];
+    float det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+    if (!isfinite(det) || fabsf(det) < 1e-12f) return 0;
+    float rcp = 1.0f / det;
+    for (int i = 0; i < 16; ++i) {
+        invOut[i] = inv[i] * rcp;
+        if (!isfinite(invOut[i])) return 0;
+    }
+    return 1;
+}
+
+static void s2_fg_extract_proj(const float *p, uint32_t w, uint32_t h,
+                               float *near_out, float *far_out,
+                               float *fov_deg_out, float *aspect_out) {
+    float zn = 0.1f, zf = 1000.0f, fov_deg = 45.0f;
+    float aspect = (h > 0) ? ((float)w / (float)h) : (16.0f / 9.0f);
+    if (s2_fg_is_perspective(p)) {
+        float fy = fabsf(p[5]);
+        float fx = fabsf(p[0]);
+        if (fy > 0.01f) fov_deg = 2.0f * atanf(1.0f / fy) * (180.0f / 3.14159265f);
+        if (fx > 0.01f && fy > 0.01f) aspect = fy / fx;
+        if (p[11] > 0.5f && fabsf(p[10]) > 1e-4f && fabsf(p[10] - 1.0f) > 1e-5f) {
+            zn = -p[14] / p[10];
+            zf = (p[10] * zn) / (p[10] - 1.0f);
+        } else if (p[11] < -0.5f && fabsf(p[10]) > 1e-4f && fabsf(p[10] + 1.0f) > 1e-5f) {
+            zn = p[14] / p[10];
+            zf = (p[10] * zn) / (p[10] + 1.0f);
+        }
+    }
+    if (!isfinite(zn) || zn < 0.01f) zn = 0.1f;
+    if (!isfinite(zf) || zf <= zn + 0.1f || zf > 10000.0f) zf = 1000.0f;
+    if (!isfinite(fov_deg) || fov_deg < 10.0f || fov_deg > 140.0f) fov_deg = 45.0f;
+    if (!isfinite(aspect) || aspect < 0.25f || aspect > 4.0f) aspect = (h > 0) ? ((float)w / (float)h) : (16.0f / 9.0f);
+    *near_out = zn; *far_out = zf; *fov_deg_out = fov_deg; *aspect_out = aspect;
+}
+
+static int s2_fg_is_camera_cut(const float *prev_v, const float *curr_v,
+                               const float *prev_p, const float *curr_p) {
+    if (fabsf(prev_p[5] - curr_p[5]) > 0.20f) return 1;
+    if (fabsf(prev_p[0] - curr_p[0]) > 0.20f) return 1;
+    float dt_x = curr_v[12] - prev_v[12];
+    float dt_y = curr_v[13] - prev_v[13];
+    float dt_z = curr_v[14] - prev_v[14];
+    if (dt_x * dt_x + dt_y * dt_y + dt_z * dt_z > 625.0f) return 1; /* >25 world units */
+    /* Forward axis dot product check (column 2 in D3D row-major view matrix). */
+    float dot_f = prev_v[2]*curr_v[2] + prev_v[6]*curr_v[6] + prev_v[10]*curr_v[10];
+    if (dot_f < 0.70f) return 1; /* >45 deg instantaneous camera jump */
+    return 0;
+}
+
+static void s2_mtl_track_drawable_cb(id<MTLCommandBuffer> cb) {
+    if (!cb) return;
+    atomic_fetch_add_explicit(&M.fg_inflight_drawables, 1, memory_order_relaxed);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        (void)completed;
+        atomic_fetch_sub_explicit(&M.fg_inflight_drawables, 1, memory_order_release);
+    }];
+}
+
 static int s2_mtl_ensure_fg_targets(id<MTLTexture> src) {
     if (!src || !M.device || !M.fg_pso) return 0;
     uint32_t w = (uint32_t)src.width;
     uint32_t h = (uint32_t)src.height;
     MTLPixelFormat fmt = src.pixelFormat;
     if (!w || !h) return 0;
-    if (M.fg_prev_tex && M.fg_mid_tex && M.fg_w == w && M.fg_h == h && M.fg_fmt == fmt) {
+    if (M.fg_prev_tex && M.fg_mid_tex && M.fg_motion_tex && M.fg_depth_out_tex &&
+        M.fg_w == w && M.fg_h == h && M.fg_fmt == fmt) {
         return 1;
     }
+    MTLTextureUsage mid_usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+#if S2_MTL_HAS_METALFX_FG_SDK
+    M.fg_mfx_interp = nil;
+    if (@available(iOS 26.0, *)) {
+        if ([MTLFXFrameInterpolatorDescriptor supportsDevice:M.device]) {
+            MTLFXFrameInterpolatorDescriptor *fd = [[MTLFXFrameInterpolatorDescriptor alloc] init];
+            fd.inputWidth = w;
+            fd.inputHeight = h;
+            fd.outputWidth = w;
+            fd.outputHeight = h;
+            fd.colorTextureFormat = fmt;
+            fd.outputTextureFormat = fmt;
+            fd.depthTextureFormat = MTLPixelFormatR32Float;
+            fd.motionTextureFormat = MTLPixelFormatRG16Float;
+            id<MTLFXFrameInterpolator> fi = [fd newFrameInterpolatorWithDevice:M.device];
+            if (fi) {
+                M.fg_mfx_interp = fi;
+                mid_usage |= fi.outputTextureUsage;
+            }
+        }
+    }
+#endif
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     td.storageMode = MTLStorageModePrivate;
+    MTLTextureDescriptor *midD = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+    midD.usage = mid_usage;
+    midD.storageMode = MTLStorageModePrivate;
+    MTLTextureDescriptor *mvD = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:w height:h mipmapped:NO];
+    mvD.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    mvD.storageMode = MTLStorageModePrivate;
+    MTLTextureDescriptor *dpD = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:w height:h mipmapped:NO];
+    dpD.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    dpD.storageMode = MTLStorageModePrivate;
     id<MTLTexture> prevT = [M.device newTextureWithDescriptor:td];
-    id<MTLTexture> midT = [M.device newTextureWithDescriptor:td];
-    if (!prevT || !midT) {
+    id<MTLTexture> midT = [M.device newTextureWithDescriptor:midD];
+    id<MTLTexture> mvT = [M.device newTextureWithDescriptor:mvD];
+    id<MTLTexture> dpT = [M.device newTextureWithDescriptor:dpD];
+    if (!prevT || !midT || !mvT || !dpT) {
         M.fg_prev_tex = nil;
         M.fg_mid_tex = nil;
+        M.fg_motion_tex = nil;
+        M.fg_depth_out_tex = nil;
+#if S2_MTL_HAS_METALFX_FG_SDK
+        M.fg_mfx_interp = nil;
+#endif
         M.fg_w = M.fg_h = 0;
         M.fg_has_prev = 0;
+        M.fg_has_prev_cam = 0;
         return 0;
     }
     M.fg_prev_tex = prevT;
     M.fg_mid_tex = midT;
+    M.fg_motion_tex = mvT;
+    M.fg_depth_out_tex = dpT;
     M.fg_w = w;
     M.fg_h = h;
     M.fg_fmt = fmt;
     M.fg_has_prev = 0;
+    M.fg_has_prev_cam = 0;
     return 1;
 }
 
@@ -2611,27 +2858,112 @@ static void mtl_present(s2r_device *d) {
             fg_ready = 1;
         } else if (!fg_on) {
             M.fg_has_prev = 0;
+            M.fg_has_prev_cam = 0;
+            M.fg_has_cam = 0;
+            M.fg_scene_depth_valid = 0;
+            M.fg_depth_snapped = 0;
+            M.fg_scene_depth_src = nil;
             M.fg_last_ns = 0;
         }
 
-        if (fg_ready && M.fg_has_prev && s2_ios_framegen_should_emit(fg_dt)) {
+        /* Prepare camera reprojection matrices and scene depth source for this frame. */
+        id<MTLTexture> fg_depth_src = M.fg_depth_snapped ? M.fg_depth_snap : M.fg_scene_depth_src;
+        float curr_vp[16], reproj[16];
+        int curr_cam_valid = 0, mv_valid = 0, cam_cut = 0;
+        if (fg_ready && M.fg_has_cam) {
+            s2_fg_mat4_mul(M.fg_curr_view, M.fg_curr_proj, curr_vp);
+            s2_fg_extract_proj(M.fg_curr_proj, M.fg_w, M.fg_h,
+                               &M.fg_cam_near, &M.fg_cam_far, &M.fg_cam_fov_deg, &M.fg_cam_aspect);
+            curr_cam_valid = 1;
+            if (M.fg_has_prev_cam) {
+                cam_cut = s2_fg_is_camera_cut(M.fg_prev_view, M.fg_curr_view, M.fg_prev_proj, M.fg_curr_proj);
+                if (!cam_cut && fg_depth_src && M.fg_motion_pso) {
+                    float curr_inv_vp[16];
+                    if (s2_fg_mat4_invert(curr_vp, curr_inv_vp)) {
+                        s2_fg_mat4_mul(curr_inv_vp, M.fg_prev_vp, reproj);
+                        mv_valid = 1;
+                    }
+                }
+            }
+        }
+
+        int fg_inflight = atomic_load_explicit(&M.fg_inflight_drawables, memory_order_acquire);
+        if (fg_ready && M.fg_has_prev && !cam_cut && fg_inflight <= 1 && s2_ios_framegen_should_emit(fg_dt)) {
             id<CAMetalDrawable> mid_drawable = [M.layer nextDrawable];
             if (mid_drawable && mid_drawable.texture) {
-                /* 1. Compute interpolated midpoint directly on the SAME Metal queue (zero stall). */
-                id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-                if (ce) {
-                    [ce setComputePipelineState:M.fg_pso];
-                    [ce setTexture:M.fg_prev_tex atIndex:0];
-                    [ce setTexture:present_src atIndex:1];
-                    [ce setTexture:M.fg_mid_tex atIndex:2];
-                    MTLSize tg = MTLSizeMake(16, 16, 1);
-                    MTLSize groups = MTLSizeMake((M.fg_w + 15u) / 16u, (M.fg_h + 15u) / 16u, 1);
-                    [ce dispatchThreadgroups:groups threadsPerThreadgroup:tg];
-                    [ce endEncoding];
+                MTLSize tg = MTLSizeMake(16, 16, 1);
+                MTLSize groups = MTLSizeMake((M.fg_w + 15u) / 16u, (M.fg_h + 15u) / 16u, 1);
+                /* 1. Compute RG16Float motion vectors + matching-size R32Float depth when valid. */
+                if (mv_valid) {
+                    id<MTLComputeCommandEncoder> mve = [cb computeCommandEncoder];
+                    if (mve) {
+                        struct { float reproj[16]; float dims[4]; } mp;
+                        memcpy(mp.reproj, reproj, 64);
+                        mp.dims[0] = (float)M.fg_w;
+                        mp.dims[1] = (float)M.fg_h;
+                        mp.dims[2] = 1.0f;
+                        mp.dims[3] = 1.0f;
+                        [mve setComputePipelineState:M.fg_motion_pso];
+                        [mve setTexture:fg_depth_src atIndex:0];
+                        [mve setTexture:M.fg_motion_tex atIndex:1];
+                        [mve setTexture:M.fg_depth_out_tex atIndex:2];
+                        [mve setBytes:&mp length:sizeof mp atIndex:0];
+                        [mve dispatchThreadgroups:groups threadsPerThreadgroup:tg];
+                        [mve endEncoding];
+                    }
                 }
-                /* 2. Render midpoint frame into mid_drawable. */
+                /* 2. Prefer Apple MTLFXFrameInterpolator (iOS 26+ SDK/OS) when motion+depth are valid. */
+                int used_mfx_fg = 0;
+#if S2_MTL_HAS_METALFX_FG_SDK
+                if (mv_valid && M.fg_mfx_interp) {
+                    if (@available(iOS 26.0, *)) {
+                        id<MTLFXFrameInterpolator> fi = (id<MTLFXFrameInterpolator>)M.fg_mfx_interp;
+                        fi.colorTexture = present_src;
+                        fi.prevColorTexture = M.fg_prev_tex;
+                        fi.depthTexture = M.fg_depth_out_tex;
+                        fi.motionTexture = M.fg_motion_tex;
+                        fi.outputTexture = M.fg_mid_tex;
+                        fi.motionVectorScaleX = 1.0f;
+                        fi.motionVectorScaleY = 1.0f;
+                        fi.deltaTime = (fg_dt > 0) ? (float)((double)fg_dt * 1e-9) : (1.0f / 30.0f);
+                        fi.nearPlane = M.fg_cam_near;
+                        fi.farPlane = M.fg_cam_far;
+                        fi.fieldOfView = M.fg_cam_fov_deg;
+                        fi.aspectRatio = M.fg_cam_aspect;
+                        fi.jitterOffsetX = 0.0f;
+                        fi.jitterOffsetY = 0.0f;
+                        fi.depthReversed = NO;
+                        fi.shouldResetHistory = NO;
+                        [fi encodeToCommandBuffer:cb];
+                        used_mfx_fg = 1;
+                        if (!M.fg_logged_path) {
+                            M.fg_logged_path = 1;
+                            S2R_LOG("[metal-fg] active path: MTLFXFrameInterpolator (depth+camera MV)");
+                        }
+                    }
+                }
+#endif
+                if (!used_mfx_fg) {
+                    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                    if (ce) {
+                        struct { float dims[4]; } ip = { { (float)M.fg_w, (float)M.fg_h, mv_valid ? 1.0f : 0.0f, 1.0f } };
+                        [ce setComputePipelineState:M.fg_pso];
+                        [ce setTexture:M.fg_prev_tex atIndex:0];
+                        [ce setTexture:present_src atIndex:1];
+                        [ce setTexture:M.fg_motion_tex atIndex:2];
+                        [ce setTexture:M.fg_mid_tex atIndex:3];
+                        [ce setBytes:&ip length:sizeof ip atIndex:0];
+                        [ce dispatchThreadgroups:groups threadsPerThreadgroup:tg];
+                        [ce endEncoding];
+                    }
+                    if (!M.fg_logged_path && mv_valid) {
+                        M.fg_logged_path = 1;
+                        S2R_LOG("[metal-fg] active path: GPU depth-reprojection MV fallback (Xcode < 26 SDK or iOS < 26)");
+                    }
+                }
+                /* 3. Render midpoint frame into mid_drawable. */
                 s2_mtl_encode_present(cb, M.fg_mid_tex, mid_drawable.texture, out_w, out_h, gamma_on, want_fxaa);
-                /* 3. Snapshot current frame into fg_prev_tex for next frame's motion history. */
+                /* 4. Snapshot current frame into fg_prev_tex for next frame's history. */
                 id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
                 if (be) {
                     [be copyFromTexture:present_src sourceSlice:0 sourceLevel:0
@@ -2641,16 +2973,31 @@ static void mtl_present(s2r_device *d) {
                       destinationOrigin:MTLOriginMake(0, 0, 0)];
                     [be endEncoding];
                 }
+                if (curr_cam_valid) {
+                    memcpy(M.fg_prev_vp, curr_vp, 64);
+                    memcpy(M.fg_prev_view, M.fg_curr_view, 64);
+                    memcpy(M.fg_prev_proj, M.fg_curr_proj, 64);
+                    M.fg_has_prev_cam = 1;
+                } else {
+                    M.fg_has_prev_cam = 0;
+                }
+                M.fg_has_cam = 0;
+                M.fg_scene_depth_valid = 0;
+                M.fg_depth_snapped = 0;
+                M.fg_scene_depth_src = nil;
+
                 int base_fps = s2_fps_limit();
                 double half_dur = (base_fps > 0) ? (0.5 / (double)base_fps) : (1.0 / 60.0);
                 s2r_pace();
+                s2_mtl_track_drawable_cb(cb);
                 [cb presentDrawable:mid_drawable afterMinimumDuration:half_dur];
                 s2_mtl_commit(0, nil);
 
-                /* 4. Present the real frame right after midpoint on the same queue (FIFO, async). */
+                /* 5. Present the real frame right after midpoint on the same queue (FIFO, async). */
                 id<MTLCommandBuffer> cb_real = [M.queue commandBuffer];
                 if (cb_real) {
                     s2_mtl_encode_present(cb_real, present_src, drawable.texture, out_w, out_h, gamma_on, want_fxaa);
+                    s2_mtl_track_drawable_cb(cb_real);
                     [cb_real presentDrawable:drawable afterMinimumDuration:half_dur];
                     M.frame_seq++;
                     M.ring_slot = (M.ring_slot + 1u) % S2_MTL_RING;
@@ -2690,9 +3037,22 @@ static void mtl_present(s2r_device *d) {
                 [be endEncoding];
             }
             M.fg_has_prev = 1;
+            if (curr_cam_valid) {
+                memcpy(M.fg_prev_vp, curr_vp, 64);
+                memcpy(M.fg_prev_view, M.fg_curr_view, 64);
+                memcpy(M.fg_prev_proj, M.fg_curr_proj, 64);
+                M.fg_has_prev_cam = 1;
+            } else {
+                M.fg_has_prev_cam = 0;
+            }
         }
+        M.fg_has_cam = 0;
+        M.fg_scene_depth_valid = 0;
+        M.fg_depth_snapped = 0;
+        M.fg_scene_depth_src = nil;
 
         s2r_pace();
+        s2_mtl_track_drawable_cb(cb);
         [cb presentDrawable:drawable];
         M.frame_seq++;
         M.ring_slot = (M.ring_slot + 1u) % S2_MTL_RING;
