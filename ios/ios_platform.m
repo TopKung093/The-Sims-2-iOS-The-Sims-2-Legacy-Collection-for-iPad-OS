@@ -1018,7 +1018,25 @@ static UIColor *s2_toolbar_emerald(void) {
                                     options:0
                                    children:fpsActions];
 
-    return [UIMenu menuWithTitle:@"" children:@[perfMenu, upscaleMenu, resMenu, aaMenu, fpsMenu, aspectMenu, uiScaleMenu]];
+    Sims2MetalView *mvForMenu = [self.view isKindOfClass:[Sims2MetalView class]] ? (Sims2MetalView *)self.view : nil;
+    BOOL cheatsOn = mvForMenu ? mvForMenu.testingCheatsEnabled : [[NSUserDefaults standardUserDefaults] boolForKey:@"s2_ios_testing_cheats_v1"];
+    UIAction *shiftToggle = [UIAction actionWithTitle:@"Shift (Testing Cheats)"
+                                                image:[UIImage systemImageNamed:@"shift"]
+                                           identifier:nil
+                                              handler:^(__kindof UIAction *action) {
+        (void)action;
+        Sims2ViewController *ss = weakSelf;
+        if (!ss || ![ss.view isKindOfClass:[Sims2MetalView class]]) return;
+        Sims2MetalView *mv = (Sims2MetalView *)ss.view;
+        BOOL next = !mv.testingCheatsEnabled;
+        mv.testingCheatsEnabled = next;
+        [[NSUserDefaults standardUserDefaults] setBool:next forKey:@"s2_ios_testing_cheats_v1"];
+        if (mv.onTestingCheatsChanged) mv.onTestingCheatsChanged(next);
+        ss.gfxBtn.menu = [ss buildGfxMenu];
+    }];
+    shiftToggle.state = cheatsOn ? UIMenuElementStateOn : UIMenuElementStateOff;
+
+    return [UIMenu menuWithTitle:@"" children:@[perfMenu, upscaleMenu, resMenu, aaMenu, fpsMenu, aspectMenu, uiScaleMenu, shiftToggle]];
 }
 
 - (void)updateToggleBtnAppearance {
@@ -1254,10 +1272,12 @@ static UIColor *s2_toolbar_emerald(void) {
 
     __weak typeof(self) weakSelf = self;
     Sims2MetalView *mv = (Sims2MetalView *)self.view;
+    mv.testingCheatsEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:@"s2_ios_testing_cheats_v1"];
 
-    /* Invisible split-screen Touchpad overlay (outside toolbar so toolbar auto-hide keeps it open). */
+    /* Invisible full-screen Touchpad overlay (outside toolbar so toolbar auto-hide keeps it open). */
     self.touchpadOverlay = [[Sims2TouchpadOverlayView alloc] initWithGameView:mv];
     self.touchpadOverlay.hidden = YES;
+    [self.touchpadOverlay updateTestingCheatsVisible:mv.testingCheatsEnabled];
     self.touchpadOverlay.onCloseRequested = ^{
         [weakSelf setTouchpadVisible:NO];
     };
@@ -1277,6 +1297,12 @@ static UIColor *s2_toolbar_emerald(void) {
     self.cursorOverlay.hidden = YES;
     [self.view addSubview:self.cursorOverlay];
 
+    mv.onTestingCheatsChanged = ^(BOOL enabled) {
+        Sims2ViewController *ss = weakSelf;
+        if (!ss) return;
+        [ss.touchpadOverlay updateTestingCheatsVisible:enabled];
+        if (ss.gfxBtn) ss.gfxBtn.menu = [ss buildGfxMenu];
+    };
     mv.onVirtualHoldChanged = ^(BOOL held) {
         (void)held;
         Sims2ViewController *ss = weakSelf;

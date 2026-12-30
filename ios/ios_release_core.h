@@ -252,8 +252,8 @@ typedef enum {
 /* Return 1 if view x belongs to the Cursor side (0 = Camera side). */
 int s2_touchpad_point_is_cursor(double x, double view_w, int cursor_on_right, double cursor_fraction);
 
-/* Compute deterministic relative cursor gain (Fixed 1.80x when accel_enabled == 0,
- * or smooth clamped curve 0.92x..2.65x with zero inertia when accel_enabled != 0). */
+/* Compute deterministic relative cursor gain (Fixed 1.25x when accel_enabled == 0,
+ * or smooth clamped curve 0.75x..2.20x with zero inertia when accel_enabled != 0). */
 double s2_touchpad_pointer_gain(double speed_pt_per_sec, int accel_enabled);
 
 /* Convert a relative view-point delta (dx_pt, dy_pt) into symmetric game-pixel deltas
@@ -264,11 +264,15 @@ void s2_touchpad_rel_delta_to_game(double dx_pt, double dy_pt,
                                    double gain,
                                    double *out_gx, double *out_gy);
 
-/* Classify a 2nd finger landing on the Cursor side so 2-finger Right Click never
- * conflicts with 2nd-finger tap object rotation while dragging a held item. */
+/* Classify a 2nd finger landing in Touchpad Mode so 2-finger camera gestures stay
+ * responsive after resting the first finger, while still supporting rotate-tap when holding. */
 s2_tp_second_finger_mode_t s2_touchpad_classify_second_finger(int holding_object,
                                                               uint64_t primary_held_ms,
                                                               double primary_moved_pt);
+
+/* Parse a Sims 2 cheat console command for testingCheatsEnabled state.
+ * Returns 1 (enabled), 0 (disabled), or -1 (unrelated/unrecognized). */
+int s2_cheat_parse_testing_cheats(const char *cmd);
 
 typedef enum {
     S2_TP_CAM2_NONE = 0,
