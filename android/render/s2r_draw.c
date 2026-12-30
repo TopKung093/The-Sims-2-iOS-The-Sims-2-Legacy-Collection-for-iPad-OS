@@ -90,6 +90,28 @@ static int pretransformed(const d3d_state *st)
     return 0;
 }
 
+#if ENABLE_BACKDROP_FOG
+/* Extract positive far clip distance from a D3D9 row-major perspective projection (LH or RH). */
+static int backdrop_extract_far(const float *p, float *far_out)
+{
+    if (!p || !isfinite(p[10]) || !isfinite(p[11]) || !isfinite(p[14]) || !isfinite(p[15])) return 0;
+    if (fabsf(p[11]) < 0.5f || fabsf(p[15]) >= 0.05f || fabsf(p[10]) < 1e-4f) return 0;
+    float zn = 0.0f, zf = 0.0f;
+    if (p[11] > 0.5f && fabsf(p[10] - 1.0f) > 1e-5f) {
+        zn = -p[14] / p[10];
+        zf = (p[10] * zn) / (p[10] - 1.0f);
+    } else if (p[11] < -0.5f && fabsf(p[10] + 1.0f) > 1e-5f) {
+        zn = p[14] / p[10];
+        zf = (p[10] * zn) / (p[10] + 1.0f);
+    } else {
+        return 0;
+    }
+    if (!isfinite(zf) || !isfinite(zn) || zn <= 0.0f || zf < 60.0f || zf > 20000.0f || zf <= zn + 10.0f) return 0;
+    *far_out = zf;
+    return 1;
+}
+#endif
+
 /* The pixel formula (S2R_FOG_*), the fixed-function vertex half's coordinate
  * (S2R_FOGC_*) or, for a game vertex shader, whether table fog takes its
  * clip-space z; params (end, scale, density, 0), colour. */
@@ -103,20 +125,34 @@ static int fog_state(s2r_device *d, int vs_major, int ps_major, uint32_t *coord,
     const float *proj = st->transforms[3];
     int ortho = proj[3] == 0.0f && proj[7] == 0.0f && proj[11] == 0.0f && proj[15] == 1.0f;
 #if ENABLE_BACKDROP_FOG
-    int is_world_bb = !d->dev->ui_draw && d->dev->rt[0] == d->dev->backbuffer && !pretransformed(st) && !ortho;
+    /* Opaque/alpha-tested depth-writing 3D backbuffer geometry only:
+     * skip UI, offscreen targets, no-depth-test (rs[7]), no-depth-write (rs[14] — decals/halos/clouds/sky),
+     * and alpha-blended/additive quads (rs[27] — eliminates glowing rectangular billboard artifacts). */
+    int is_opaque_world_bb = !d->dev->ui_draw && d->dev->rt[0] == d->dev->backbuffer &&
+                             !pretransformed(st) && !ortho &&
+                             rs[7] != 0 && rs[14] != 0 && rs[27] == 0;
     if (!rs[28] || !fog_enabled()) {
-        if (!is_world_bb) return S2R_FOG_OFF;
-        float fstart = BACKDROP_FOG_START;
-        float fend = BACKDROP_FOG_END;
+        if (!is_opaque_world_bb) return S2R_FOG_OFF;
+        float zf = 0.0f;
+        if (!backdrop_extract_far(proj, &zf)) return S2R_FOG_OFF;
+        float fstart = zf * BACKDROP_FOG_START_RATIO;
+        float fend = zf * BACKDROP_FOG_END_RATIO;
+        if (rs[28]) {
+            float gs = rs_float(rs[36]), ge = rs_float(rs[37]);
+            if (isfinite(gs) && isfinite(ge) && ge > gs + 20.0f && ge <= 20000.0f) {
+                if (gs > fstart) fstart = gs;
+                if (ge > fstart + 20.0f) fend = ge;
+            }
+        }
         float fspan = fend - fstart;
-        if (fspan <= 1e-3f) return S2R_FOG_OFF;
+        if (fspan <= 10.0f) return S2R_FOG_OFF;
         if (vs_major) *depth = 1;
         else *coord = S2R_FOGC_RANGE;
         params[0] = fend;
         params[1] = 1.0f / fspan;
         params[2] = fstart; /* reused by ff.vert to gate Half-Lambert & drop specular beyond fogStart */
         params[3] = BACKDROP_FOG_MAX_ALPHA; /* > 0 enables backdrop fog and caps maximum haze */
-        if (rs[28] && rs[34]) {
+        if ((rs[34] & 0x00FFFFFFu) != 0) {
             uint32_t c = rs[34];
             color[0] = ((c >> 16) & 255) / 255.0f;
             color[1] = ((c >> 8) & 255) / 255.0f;

@@ -338,23 +338,23 @@ void s2r_ff_uniforms_fill(s2r_device *d, const s2r_draw *draw, s2r_ff_uniforms *
 #ifndef ENABLE_BACKDROP_FOG
 #define ENABLE_BACKDROP_FOG 1
 #endif
-#ifndef BACKDROP_FOG_START
-#define BACKDROP_FOG_START 650.0f
+#ifndef BACKDROP_FOG_START_RATIO
+#define BACKDROP_FOG_START_RATIO 0.50f
 #endif
-#ifndef BACKDROP_FOG_END
-#define BACKDROP_FOG_END 1800.0f
+#ifndef BACKDROP_FOG_END_RATIO
+#define BACKDROP_FOG_END_RATIO 0.98f
 #endif
 #ifndef BACKDROP_FOG_MAX_ALPHA
-#define BACKDROP_FOG_MAX_ALPHA 0.42f
+#define BACKDROP_FOG_MAX_ALPHA 0.30f
 #endif
 #ifndef BACKDROP_FOG_COLOR_R
-#define BACKDROP_FOG_COLOR_R 0.72f
+#define BACKDROP_FOG_COLOR_R 0.76f
 #endif
 #ifndef BACKDROP_FOG_COLOR_G
-#define BACKDROP_FOG_COLOR_G 0.81f
+#define BACKDROP_FOG_COLOR_G 0.80f
 #endif
 #ifndef BACKDROP_FOG_COLOR_B
-#define BACKDROP_FOG_COLOR_B 0.92f
+#define BACKDROP_FOG_COLOR_B 0.84f
 #endif
 #ifndef BACKDROP_ANISO_LEVEL
 #define BACKDROP_ANISO_LEVEL 4u
