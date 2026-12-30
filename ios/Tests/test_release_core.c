@@ -616,6 +616,34 @@ static void test_split_touchpad_helpers(void) {
     CHECK(s2_touchpad_is_bottom_hud_passthrough(272.0, 393.0, 372.0, 1) == 1);
     CHECK(s2_touchpad_is_bottom_hud_passthrough(260.0, 393.0, 372.0, 1) == 0);
     CHECK(s2_touchpad_is_bottom_hud_passthrough(400.0, 393.0, 372.0, 0) == 0); /* out of bounds */
+
+    /* 7. Exact game-UI anchored rect snapshot (no fake full-width bottom bar!) */
+    s2_ui_rect_snapshot_t snap;
+    s2_ui_rect_reset(&snap, 1280, 720, 0, 0);
+    CHECK(s2_ui_rect_hit_test(&snap, 100, 680) == 0); /* invalid snapshot stays Touchpad */
+
+    s2_ui_rect_reset(&snap, 1280, 720, 1, 0);
+    /* Two adjacent buttons in bottom-left Live HUD row merge cleanly */
+    s2_ui_rect_add_merged(&snap, 20, 650, 70, 700, 6);
+    s2_ui_rect_add_merged(&snap, 72, 650, 122, 700, 6);
+    CHECK(snap.count == 1);
+    CHECK(s2_ui_rect_hit_test(&snap, 71, 675) == 1);  /* tiny gap between buttons hits HUD */
+    CHECK(s2_ui_rect_hit_test(&snap, 900, 675) == 0); /* un-stretched bottom-right stays Touchpad! */
+
+    /* Vertical panel on top-left does NOT L-merge with bottom-left HUD row */
+    s2_ui_rect_add_merged(&snap, 20, 20, 70, 90, 6);
+    CHECK(snap.count == 2);
+    CHECK(s2_ui_rect_hit_test(&snap, 45, 50) == 1);
+    CHECK(s2_ui_rect_hit_test(&snap, 45, 350) == 0);  /* empty middle stays Touchpad! */
+
+    /* Full-screen chooser menu passes everywhere */
+    s2_ui_rect_reset(&snap, 1280, 720, 1, 1);
+    CHECK(s2_ui_rect_hit_test(&snap, 640, 360) == 1);
+    /* Out-of-bounds clamped away when not full_ui */
+    s2_ui_rect_reset(&snap, 1280, 720, 1, 0);
+    s2_ui_rect_add_merged(&snap, 0, 700, 50, 740, 4);
+    CHECK(snap.rects[0].x0 == 0 && snap.rects[0].y1 == 720);
+    CHECK(s2_ui_rect_hit_test(&snap, 1300, 710) == 0);
 }
 
 int main(void) {

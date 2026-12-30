@@ -836,13 +836,14 @@ static const double kSims2TpCursorFraction = 0.60;
             return hit ? hit : self.rotatePill;
         }
     }
-    /* Let direct finger touches on the bottom Sims 2 HUD (and Buy/Build/Inventory catalog)
-     * pass straight through to Sims2MetalView underneath. */
-    CGRect safe = self.safeAreaLayoutGuide.layoutFrame;
-    CGFloat safeMaxY = (safe.size.height > 0.0) ? CGRectGetMaxY(safe) : self.bounds.size.height;
-    int catalogMode = (self.gameView && [self.gameView isObjectPlacementModeActive]) ? 1 : 0;
-    if (s2_touchpad_is_bottom_hud_passthrough(point.y, self.bounds.size.height, safeMaxY, catalogMode)) {
-        return nil;
+    /* Let direct finger touches pass through strictly where the live game UI
+     * actually exists (never stretching across empty 3D world or letterbox bars). */
+    if (self.gameView && [self.gameView isPointInsideGameViewport:point]) {
+        int gx = 0, gy = 0;
+        [self.gameView mapPoint:point toX:&gx y:&gy];
+        if (s2_ios_point_hits_game_ui(gx, gy)) {
+            return nil;
+        }
     }
     return [super hitTest:point withEvent:event];
 }
