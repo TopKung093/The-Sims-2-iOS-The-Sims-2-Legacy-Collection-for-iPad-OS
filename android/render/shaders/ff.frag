@@ -280,7 +280,16 @@ void main()
         float c = io_11_0.x;
         float f = FF_FOG == 2 ? exp(-port_fog.z * c) : FF_FOG == 3 ? exp(-(port_fog.z * c) * (port_fog.z * c)) :
                   (port_fog.x - c) * port_fog.y;
+#if defined(ENABLE_BACKDROP_FOG) && (ENABLE_BACKDROP_FOG != 0)
+        if (port_fog.w > 0.001) {
+            float haze = (1.0 - clamp(f, 0.0, 1.0)) * port_fog.w;
+            current.rgb = mix(current.rgb, port_fog_color.rgb, haze);
+        } else {
+            current.rgb = mix(port_fog_color.rgb, current.rgb, clamp(f, 0.0, 1.0));
+        }
+#else
         current.rgb = mix(port_fog_color.rgb, current.rgb, clamp(f, 0.0, 1.0));
+#endif
     }
     if (FF_ALPHA_FUNC != 0) {
         float a = floor(clamp(current.a, 0.0, 1.0) * 255.0 + 0.5), r = port_alpha.x;

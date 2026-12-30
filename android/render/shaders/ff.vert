@@ -168,7 +168,7 @@ void main()
 
     float eye_dist = length(ec);
 #if defined(ENABLE_BACKDROP_FOG) && (ENABLE_BACKDROP_FOG != 0)
-    bool is_backdrop = (FF_POST == 0) && (port_fog.w > 0.5) && (eye_dist >= port_fog.z);
+    bool is_backdrop = (FF_POST == 0) && (port_fog.w > 0.001) && (eye_dist >= port_fog.z);
 #else
     bool is_backdrop = false;
 #endif

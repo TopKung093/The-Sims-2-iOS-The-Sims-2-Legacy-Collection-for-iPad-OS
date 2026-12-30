@@ -115,7 +115,7 @@ static int fog_state(s2r_device *d, int vs_major, int ps_major, uint32_t *coord,
         params[0] = fend;
         params[1] = 1.0f / fspan;
         params[2] = fstart; /* reused by ff.vert to gate Half-Lambert & drop specular beyond fogStart */
-        params[3] = 1.0f;   /* backdrop fog / Half-Lambert active */
+        params[3] = BACKDROP_FOG_MAX_ALPHA; /* > 0 enables backdrop fog and caps maximum haze */
         if (rs[28] && rs[34]) {
             uint32_t c = rs[34];
             color[0] = ((c >> 16) & 255) / 255.0f;
