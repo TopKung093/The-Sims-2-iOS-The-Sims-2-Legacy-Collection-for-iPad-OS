@@ -286,7 +286,12 @@ static CAShapeLayer *s2_make_facet(CGPoint a, CGPoint b, CGPoint c) {
     void_input_screen_size(&gw, &gh);
     if (gw <= 0 || gh <= 0) return;
     uint32_t ux = 0, uy = 0;
-    void_input_cursor(&ux, &uy);
+    if (mv.hasSavedDirectUiCursor) {
+        ux = (uint32_t)mv.savedDirectCursorX;
+        uy = (uint32_t)mv.savedDirectCursorY;
+    } else {
+        void_input_cursor(&ux, &uy);
+    }
     double vx = 0.0, vy = 0.0;
     s2_ios_map_game_to_touch((int)ux, (int)uy, gw, gh, mv.bounds.size.width, mv.bounds.size.height, &vx, &vy);
     CGPoint pt = CGPointMake((CGFloat)vx, (CGFloat)vy);
@@ -323,7 +328,6 @@ static void s2_vc_move_cursor_rel(double *accumX, double *accumY, double dxRaw, 
 typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
     Sims2TpCam2ModeNone = 0,
     Sims2TpCam2ModePan = 1,
-    Sims2TpCam2ModePinch = 2,
     Sims2TpCam2ModeRotate = 3,
     Sims2TpCam2ModePitch = 4
 };
@@ -540,21 +544,22 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
 @property (nonatomic, assign) BOOL pendingTapDown;
 @property (nonatomic, assign) int pendingTapBtn;
 
-@property (nonatomic, strong) NSMutableArray<UITouch *> *cameraTouches;
 @property (nonatomic, assign) BOOL camContactActive;
-@property (nonatomic, assign) BOOL camPan1Engaged;
-@property (nonatomic, assign) CGPoint camPan1StartPt;
-@property (nonatomic, assign) CGPoint camPan1LastNorm;
 @property (nonatomic, assign) Sims2TpCam2Mode cam2Mode;
 @property (nonatomic, assign) CGPoint cam2Start0;
 @property (nonatomic, assign) CGPoint cam2Start1;
 @property (nonatomic, assign) CGPoint cam2StartCenter;
 @property (nonatomic, assign) CGPoint cam2LastNorm;
 @property (nonatomic, assign) CGFloat cam2InitialDist;
-@property (nonatomic, assign) CGFloat cam2LastDist;
 @property (nonatomic, assign) double cam2LastAngle;
 @property (nonatomic, assign) double cam2AngleAccum;
 @property (nonatomic, assign) CGFloat cam2LastY;
+
+@property (nonatomic, strong) UIVisualEffectView *zoomPill;
+@property (nonatomic, strong) UIButton *zoomInBtn;
+@property (nonatomic, strong) UIButton *zoomOutBtn;
+@property (nonatomic, strong) NSTimer *zoomRepeatTimer;
+@property (nonatomic, assign) int zoomRepeatDir;
 
 @property (nonatomic, copy) void (^onCloseRequested)(void);
 @property (nonatomic, copy) void (^onCursorMoved)(void);
@@ -568,8 +573,6 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
 @end
 
 @implementation Sims2TouchpadOverlayView
-
-static const double kSims2TpCursorFraction = 0.60;
 
 - (UIButton *)makePillIconBtn:(NSString *)symbol size:(CGFloat)ptSize accessibility:(NSString *)label action:(SEL)sel {
     UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
@@ -613,9 +616,8 @@ static const double kSims2TpCursorFraction = 0.60;
         _cursorOnRight = [ud objectForKey:kSims2PrefTouchpadCursorRight] ? [ud boolForKey:kSims2PrefTouchpadCursorRight] : YES;
         _accelEnabled = [ud objectForKey:kSims2PrefTouchpadAccel] ? [ud boolForKey:kSims2PrefTouchpadAccel] : NO;
         _cursorTouches = [NSMutableArray array];
-        _cameraTouches = [NSMutableArray array];
 
-        /* Subtle outer-edge sky-blue tint marking the Cursor side (no opaque box). */
+        /* Legacy split-zone layers kept hidden (one-handed mode uses the full 3D world uniformly). */
         CAGradientLayer *glow = [CAGradientLayer layer];
         glow.colors = @[
             (id)[[UIColor colorWithRed:0.35 green:0.76 blue:1.0 alpha:0.20] CGColor],
@@ -625,7 +627,6 @@ static const double kSims2TpCursorFraction = 0.60;
         [self.layer addSublayer:glow];
         self.cursorEdgeGlow = glow;
 
-        /* Thin gradient hairline along the 40/60 split boundary. */
         CAGradientLayer *div = [CAGradientLayer layer];
         div.colors = @[
             (id)[[UIColor clearColor] CGColor],
@@ -648,7 +649,7 @@ static const double kSims2TpCursorFraction = 0.60;
         self.cursorCueView.alpha = 0.0;
         [self addSubview:self.cursorCueView];
 
-        /* Compact icon-only floating pill anchored near the top of the split line (Swap | Fixed/Accel | Close). */
+        /* Compact icon-only floating pill (Swap sides | Fixed/Accel | Close). */
         UIVisualEffectView *pill = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
         pill.layer.cornerRadius = 17.0;
         pill.layer.masksToBounds = YES;
@@ -656,7 +657,7 @@ static const double kSims2TpCursorFraction = 0.60;
         pill.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.24].CGColor;
         pill.alpha = 0.84;
 
-        UIButton *swapBtn = [self makePillIconBtn:@"arrow.left.arrow.right" size:12.5 accessibility:@"Swap Cursor Side" action:@selector(onSwapSideTapped)];
+        UIButton *swapBtn = [self makePillIconBtn:@"arrow.left.arrow.right" size:12.5 accessibility:@"Swap Side Controls" action:@selector(onSwapSideTapped)];
         UIButton *speedBtn = [self makePillIconBtn:@"scope" size:13.0 accessibility:@"Toggle Cursor Speed Mode" action:@selector(onSpeedModeTapped)];
         UIButton *closeBtn = [self makePillIconBtn:@"xmark" size:12.5 accessibility:@"Close Touchpad Mode" action:@selector(onCloseTapped)];
         self.speedBtn = speedBtn;
@@ -712,8 +713,7 @@ static const double kSims2TpCursorFraction = 0.60;
         [self addSubview:rpill];
         self.rotatePill = rpill;
 
-        /* Ultra-slim translucent edge pitch strip (vertical) and yaw rotate strip (horizontal)
-         * on the camera side — zero bulky buttons; open area keeps full 1/2-finger touch gestures. */
+        /* Ultra-slim translucent edge pitch strip on the side opposite Zoom (+ / -). */
         __weak typeof(self) weakSelf = self;
         void (^stripBegan)(void) = ^{
             Sims2TouchpadOverlayView *ss = weakSelf;
@@ -725,7 +725,7 @@ static const double kSims2TpCursorFraction = 0.60;
         void (^stripEnded)(void) = ^{
             Sims2TouchpadOverlayView *ss = weakSelf;
             if (!ss) return;
-            if (!ss.camPan1Engaged && ss.cam2Mode == Sims2TpCam2ModeNone && !ss.pitchStrip.activeTouch) {
+            if (ss.cam2Mode == Sims2TpCam2ModeNone && !ss.pitchStrip.activeTouch) {
                 [ss releaseCamContactIfNeeded];
             }
         };
@@ -744,6 +744,50 @@ static const double kSims2TpCursorFraction = 0.60;
         ps.onTouchEnded = stripEnded;
         [self addSubview:ps];
         self.pitchStrip = ps;
+
+        /* Compact Liquid Glass Zoom (+ / -) pill (replaces 2-finger pinch zoom). */
+        UIVisualEffectView *zpill = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+        zpill.layer.cornerRadius = 16.0;
+        zpill.layer.masksToBounds = YES;
+        zpill.layer.borderWidth = 0.75;
+        zpill.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
+        zpill.alpha = 0.90;
+
+        UIButton *zIn = [self makePillIconBtn:@"plus" size:15.0 accessibility:@"Zoom In" action:@selector(onZoomInDown)];
+        UIButton *zOut = [self makePillIconBtn:@"minus" size:15.0 accessibility:@"Zoom Out" action:@selector(onZoomOutDown)];
+        [zIn removeTarget:self action:@selector(onZoomInDown) forControlEvents:UIControlEventTouchUpInside];
+        [zOut removeTarget:self action:@selector(onZoomOutDown) forControlEvents:UIControlEventTouchUpInside];
+        [zIn addTarget:self action:@selector(onZoomInDown) forControlEvents:UIControlEventTouchDown];
+        [zIn addTarget:self action:@selector(stopZoomRepeat) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit)];
+        [zOut addTarget:self action:@selector(onZoomOutDown) forControlEvents:UIControlEventTouchDown];
+        [zOut addTarget:self action:@selector(stopZoomRepeat) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit)];
+        self.zoomInBtn = zIn;
+        self.zoomOutBtn = zOut;
+
+        UIView *zSep = [[UIView alloc] initWithFrame:CGRectZero];
+        zSep.translatesAutoresizingMaskIntoConstraints = NO;
+        zSep.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.16];
+
+        UIStackView *zStack = [[UIStackView alloc] initWithArrangedSubviews:@[zIn, zSep, zOut]];
+        zStack.translatesAutoresizingMaskIntoConstraints = NO;
+        zStack.axis = UILayoutConstraintAxisVertical;
+        zStack.alignment = UIStackViewAlignmentCenter;
+        zStack.spacing = 2.0;
+        [zpill.contentView addSubview:zStack];
+        [NSLayoutConstraint activateConstraints:@[
+            [zIn.widthAnchor constraintEqualToConstant:40.0],
+            [zIn.heightAnchor constraintEqualToConstant:40.0],
+            [zSep.widthAnchor constraintEqualToConstant:20.0],
+            [zSep.heightAnchor constraintEqualToConstant:0.75],
+            [zOut.widthAnchor constraintEqualToConstant:40.0],
+            [zOut.heightAnchor constraintEqualToConstant:40.0],
+            [zStack.topAnchor constraintEqualToAnchor:zpill.contentView.topAnchor constant:4.0],
+            [zStack.bottomAnchor constraintEqualToAnchor:zpill.contentView.bottomAnchor constant:-4.0],
+            [zStack.leadingAnchor constraintEqualToAnchor:zpill.contentView.leadingAnchor constant:2.0],
+            [zStack.trailingAnchor constraintEqualToAnchor:zpill.contentView.trailingAnchor constant:-2.0],
+        ]];
+        [self addSubview:zpill];
+        self.zoomPill = zpill;
 
         [self updateSpeedButtonAppearance];
     }
@@ -772,26 +816,16 @@ static const double kSims2TpCursorFraction = 0.60;
     CGRect safe = self.safeAreaLayoutGuide.layoutFrame;
     if (safe.size.width <= 0 || safe.size.height <= 0) safe = self.bounds;
 
-    CGFloat divX = self.cursorOnRight ? (b.width * (1.0 - kSims2TpCursorFraction)) : (b.width * kSims2TpCursorFraction);
+    CGFloat divX = b.width * 0.5;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     self.dividerLayer.frame = CGRectMake(divX - 0.6, b.height * 0.12, 1.2, b.height * 0.76);
-    CGFloat glowW = MIN(110.0, b.width * 0.14);
-    if (self.cursorOnRight) {
-        self.cursorEdgeGlow.frame = CGRectMake(b.width - glowW, 0, glowW, b.height);
-        self.cursorEdgeGlow.startPoint = CGPointMake(1.0, 0.5);
-        self.cursorEdgeGlow.endPoint = CGPointMake(0.0, 0.5);
-    } else {
-        self.cursorEdgeGlow.frame = CGRectMake(0, 0, glowW, b.height);
-        self.cursorEdgeGlow.startPoint = CGPointMake(0.0, 0.5);
-        self.cursorEdgeGlow.endPoint = CGPointMake(1.0, 0.5);
-    }
+    self.dividerLayer.opacity = 0.0f;
+    self.cursorEdgeGlow.opacity = 0.0f;
     [CATransaction commit];
 
-    CGFloat camCenterX = self.cursorOnRight ? (divX * 0.5) : (divX + (b.width - divX) * 0.5);
-    CGFloat curCenterX = self.cursorOnRight ? (divX + (b.width - divX) * 0.5) : (divX * 0.5);
-    self.cameraCueView.center = CGPointMake(camCenterX, b.height * 0.5);
-    self.cursorCueView.center = CGPointMake(curCenterX, b.height * 0.5);
+    self.cameraCueView.alpha = 0.0;
+    self.cursorCueView.alpha = 0.0;
 
     CGFloat pillW = 114.0, pillH = 34.0;
     CGFloat pillX = MAX(safe.origin.x + 12.0, CGRectGetMaxX(safe) - pillW - 12.0);
@@ -805,8 +839,8 @@ static const double kSims2TpCursorFraction = 0.60;
     CGFloat rpY = MAX(safe.origin.y + 56.0, CGRectGetMaxY(safe) - rpH - hudClear - 8.0);
     self.rotatePill.frame = CGRectMake(rpX, rpY, rpW, rpH);
 
-    /* Minimal outer-edge pitchStrip locked to the camera-side vertical center;
-     * open camera area stays completely clear for 1/2-finger pan, pinch, twist, and pitch. */
+    /* Minimal outer-edge pitchStrip opposite the Liquid Glass + / - Zoom pill;
+     * open area stays completely clear for 1-finger cursor and 2-finger pan, twist, and pitch. */
     CGFloat usableTop = safe.origin.y + 56.0;
     CGFloat usableBot = MAX(usableTop + 104.0, CGRectGetMaxY(safe) - hudClear - 12.0);
     CGFloat camMidY = (usableTop + usableBot) * 0.5;
@@ -816,6 +850,11 @@ static const double kSims2TpCursorFraction = 0.60;
     CGFloat psY = camMidY - psH * 0.5;
     CGFloat psX = self.cursorOnRight ? (safe.origin.x + 12.0) : (CGRectGetMaxX(safe) - psW - 12.0);
     self.pitchStrip.frame = CGRectMake(psX, psY, psW, psH);
+
+    CGFloat zpW = 44.0, zpH = 93.0;
+    CGFloat zpX = self.cursorOnRight ? (CGRectGetMaxX(safe) - zpW - 12.0) : (safe.origin.x + 12.0);
+    CGFloat zpY = camMidY - zpH * 0.5;
+    self.zoomPill.frame = CGRectMake(zpX, zpY, zpW, zpH);
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
@@ -824,6 +863,13 @@ static const double kSims2TpCursorFraction = 0.60;
     if (CGRectContainsPoint(self.topPill.bounds, pTop)) {
         UIView *hit = [self.topPill hitTest:pTop withEvent:event];
         return hit ? hit : self.topPill;
+    }
+    if (!self.zoomPill.hidden && self.zoomPill.alpha > 0.05) {
+        CGPoint pZp = [self.zoomPill convertPoint:point fromView:self];
+        if (CGRectContainsPoint(self.zoomPill.bounds, pZp)) {
+            UIView *hit = [self.zoomPill hitTest:pZp withEvent:event];
+            return hit ? hit : self.zoomPill;
+        }
     }
     CGPoint pPs = [self.pitchStrip convertPoint:point fromView:self];
     if (!self.pitchStrip.hidden && CGRectContainsPoint(CGRectInset(self.pitchStrip.bounds, -4.0, -4.0), pPs)) {
@@ -861,37 +907,30 @@ static const double kSims2TpCursorFraction = 0.60;
         [CATransaction begin];
         [CATransaction setAnimationDuration:0.42];
         self.dividerLayer.opacity = 0.0f;
-        self.cursorEdgeGlow.opacity = 0.25f;
+        self.cursorEdgeGlow.opacity = 0.0f;
         [CATransaction commit];
     } else {
         apply();
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         self.dividerLayer.opacity = 0.0f;
-        self.cursorEdgeGlow.opacity = 0.25f;
+        self.cursorEdgeGlow.opacity = 0.0f;
         [CATransaction commit];
     }
 }
 
 - (void)flashZoneGuides {
-    self.guidesAmbient = NO;
-    uint32_t seq = ++self.guideFadeSeq;
+    self.guidesAmbient = YES;
+    self.guideFadeSeq++;
     [self setNeedsLayout];
     [self layoutIfNeeded];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     self.dividerLayer.opacity = 0.0f;
-    self.cursorEdgeGlow.opacity = 1.0f;
+    self.cursorEdgeGlow.opacity = 0.0f;
     [CATransaction commit];
-    self.cameraCueView.alpha = 0.92;
-    self.cursorCueView.alpha = 0.92;
-
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        Sims2TouchpadOverlayView *ss = weakSelf;
-        if (!ss || ss.guideFadeSeq != seq || ss.hidden) return;
-        [ss fadeGuidesToAmbientAnimated:YES];
-    });
+    self.cameraCueView.alpha = 0.0;
+    self.cursorCueView.alpha = 0.0;
 }
 
 - (void)updateHoldingObjectState:(BOOL)holding {
@@ -990,9 +1029,11 @@ static const double kSims2TpCursorFraction = 0.60;
     }
 }
 
+- (void)dealloc {
+    [self stopZoomRepeat];
+}
+
 - (void)resetCameraSideState {
-    [self.cameraTouches removeAllObjects];
-    self.camPan1Engaged = NO;
     self.cam2Mode = Sims2TpCam2ModeNone;
     self.cam2AngleAccum = 0.0;
     [self releaseCamContactIfNeeded];
@@ -1024,8 +1065,42 @@ static const double kSims2TpCursorFraction = 0.60;
     }
 }
 
+- (void)fireZoomStep:(int)dir {
+    if (!is_world_camera_context()) return;
+    void_input_mouse_wheel(dir > 0 ? 120 : -120);
+}
+
+- (void)startZoomRepeatWithDir:(int)dir {
+    [self stopZoomRepeat];
+    self.zoomRepeatDir = dir;
+    [self fireZoomStep:dir];
+    if (self.onOverlayTouchBegan) self.onOverlayTouchBegan();
+    __weak typeof(self) weakSelf = self;
+    self.zoomRepeatTimer = [NSTimer scheduledTimerWithTimeInterval:0.09 repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        Sims2TouchpadOverlayView *ss = weakSelf;
+        if (!ss || ss.hidden || ss.zoomRepeatDir == 0) {
+            [ss stopZoomRepeat];
+            return;
+        }
+        [ss fireZoomStep:ss.zoomRepeatDir];
+    }];
+}
+
+- (void)onZoomInDown { [self startZoomRepeatWithDir:1]; }
+- (void)onZoomOutDown { [self startZoomRepeatWithDir:-1]; }
+
+- (void)stopZoomRepeat {
+    self.zoomRepeatDir = 0;
+    if (self.zoomRepeatTimer) {
+        [self.zoomRepeatTimer invalidate];
+        self.zoomRepeatTimer = nil;
+    }
+}
+
 - (void)cancelPendingClicksAndTouches {
     self.clickSeq++;
+    [self stopZoomRepeat];
     [self.pitchStrip resetAnimated:NO];
     [self flushPendingTapDownIfNeeded];
     [self resetCursorSideState];
@@ -1041,10 +1116,21 @@ static const double kSims2TpCursorFraction = 0.60;
     }
     /* Always flush an earlier pending down before starting a new click so rapid double-clicks never stick. */
     [self flushPendingTapDownIfNeeded];
+    if (gv.hasSavedDirectUiCursor) {
+        [gv flushPendingAutoButtonUps];
+    }
 
-    uint32_t ux = 0, uy = 0;
-    void_input_cursor(&ux, &uy);
-    int gx = (int)ux, gy = (int)uy;
+    int gx = 0, gy = 0;
+    if (gv.hasSavedDirectUiCursor) {
+        gx = gv.savedDirectCursorX;
+        gy = gv.savedDirectCursorY;
+        void_input_set_cursor(gx, gy);
+    } else {
+        uint32_t ux = 0, uy = 0;
+        void_input_cursor(&ux, &uy);
+        gx = (int)ux;
+        gy = (int)uy;
+    }
     /* Keep cursor stationary at exact (gx, gy) and post hover ~18ms before click so pie menus / UI buttons never dismiss. */
     void_input_mouse_move_to(gx, gy, gx, gy);
     if (self.onCursorMoved) self.onCursorMoved();
@@ -1079,23 +1165,6 @@ static const double kSims2TpCursorFraction = 0.60;
     });
 }
 
-- (void)beginCameraTwoFinger {
-    if (self.cameraTouches.count < 2 || !self.gameView) return;
-    CGPoint p0 = [self.cameraTouches[0] locationInView:self];
-    CGPoint p1 = [self.cameraTouches[1] locationInView:self];
-    self.camPan1Engaged = NO;
-    self.cam2Mode = Sims2TpCam2ModeNone;
-    self.cam2Start0 = p0;
-    self.cam2Start1 = p1;
-    self.cam2StartCenter = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
-    self.cam2LastNorm = [self.gameView normPoint:self.cam2StartCenter];
-    self.cam2InitialDist = hypot(p1.x - p0.x, p1.y - p0.y);
-    self.cam2LastDist = self.cam2InitialDist;
-    self.cam2LastAngle = atan2(p1.y - p0.y, p1.x - p0.x);
-    self.cam2AngleAccum = 0.0;
-    self.cam2LastY = self.cam2StartCenter.y;
-}
-
 - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     (void)e;
     uint64_t now = void_monotonic_ns();
@@ -1104,7 +1173,6 @@ static const double kSims2TpCursorFraction = 0.60;
 
     Sims2MetalView *gv = self.gameView;
     if (!gv) return;
-    CGFloat vw = self.bounds.size.width;
     CGFloat vh = self.bounds.size.height;
     CGFloat safeTop = self.safeAreaInsets.top;
 
@@ -1114,65 +1182,64 @@ static const double kSims2TpCursorFraction = 0.60;
         }
         CGPoint pt = [t locationInView:self];
         if (s2_ios_is_top_system_edge(pt.y, vh, safeTop)) continue;
-        BOOL isCursor = (s2_touchpad_point_is_cursor(pt.x, vw, self.cursorOnRight ? 1 : 0, kSims2TpCursorFraction) != 0);
-        if (isCursor) {
-            if (![self.cursorTouches containsObject:t]) [self.cursorTouches addObject:t];
-            if (self.cursorTouches.count == 1) {
-                self.cursorPrimaryTouch = t;
-                self.cursorRotateTapTouch = nil;
-                self.cursorTwoFinger = NO;
-                self.cursorTwoFingerScrolled = NO;
-                self.cursorDidDrag = NO;
-                self.cursorMovedTotal = 0.0;
-                self.cursorAccumX = 0.0;
-                self.cursorAccumY = 0.0;
-                self.cursorStartPt = pt;
-                self.cursorLastPt = pt;
-                self.cursorStartNs = now;
-                self.cursorLastMoveNs = now;
+        /* One-handed full-screen Touchpad: entire 3D world acts as a unified trackpad. */
+        if (![self.cursorTouches containsObject:t]) [self.cursorTouches addObject:t];
+        if (self.cursorTouches.count == 1) {
+            self.cursorPrimaryTouch = t;
+            self.cursorRotateTapTouch = nil;
+            self.cursorTwoFinger = NO;
+            self.cursorTwoFingerScrolled = NO;
+            self.cursorDidDrag = NO;
+            self.cursorMovedTotal = 0.0;
+            self.cursorAccumX = 0.0;
+            self.cursorAccumY = 0.0;
+            self.cursorStartPt = pt;
+            self.cursorLastPt = pt;
+            self.cursorStartNs = now;
+            self.cursorLastMoveNs = now;
 
-                /* Double-tap & Drag engages Left Hold cleanly at the current cursor tip (never warps!). */
-                uint64_t sinceTapMs = (self.lastCursorTapNs > 0 && now >= self.lastCursorTapNs)
-                    ? ((now - self.lastCursorTapNs) / 1000000ull) : UINT64_MAX;
-                if (sinceTapMs < 280ull &&
-                    hypot(pt.x - self.lastCursorTapPt.x, pt.y - self.lastCursorTapPt.y) < 28.0 &&
-                    !gv.virtualHoldLeftDown) {
-                    self.cursorDoubleTapHold = YES;
-                    self.lastCursorTapNs = 0;
-                    [self flushPendingTapDownIfNeeded];
-                    [gv setVirtualHoldLeftDownState:YES];
-                }
-            } else if (self.cursorTouches.count == 2 && self.cursorPrimaryTouch) {
-                uint64_t heldMs = (now >= self.cursorStartNs) ? ((now - self.cursorStartNs) / 1000000ull) : 0;
-                s2_tp_second_finger_mode_t mode = s2_touchpad_classify_second_finger(
-                    [gv isHoldingAnyObject] ? 1 : 0, heldMs, (double)self.cursorMovedTotal);
-                if (mode == S2_TP_SECOND_TWO_FINGER) {
-                    if (self.cursorDoubleTapHold) {
-                        self.cursorDoubleTapHold = NO;
-                        [gv setVirtualHoldLeftDownState:NO];
-                    }
-                    self.cursorTwoFinger = YES;
-                    self.cursorTwoFingerScrolled = NO;
-                    self.cursorScrollAccum = 0.0;
-                    self.cursorTwoFingerStartNs = now;
-                    self.cursorTwoFingerStart0 = [self.cursorTouches[0] locationInView:self];
-                    self.cursorTwoFingerStart1 = [self.cursorTouches[1] locationInView:self];
-                    self.cursorTwoFingerLastY = (self.cursorTwoFingerStart0.y + self.cursorTwoFingerStart1.y) * 0.5;
-                } else if (mode == S2_TP_SECOND_ROTATE_TAP) {
-                    self.cursorRotateTapTouch = t;
-                    self.cursorRotateTapStartNs = now;
-                    self.cursorRotateTapStartPt = pt;
-                }
+            /* Double-tap & Drag engages Left Hold cleanly at the current cursor tip (never warps!). */
+            uint64_t sinceTapMs = (self.lastCursorTapNs > 0 && now >= self.lastCursorTapNs)
+                ? ((now - self.lastCursorTapNs) / 1000000ull) : UINT64_MAX;
+            if (sinceTapMs < 280ull &&
+                hypot(pt.x - self.lastCursorTapPt.x, pt.y - self.lastCursorTapPt.y) < 28.0 &&
+                !gv.virtualHoldLeftDown) {
+                self.cursorDoubleTapHold = YES;
+                self.lastCursorTapNs = 0;
+                [self flushPendingTapDownIfNeeded];
+                [gv setVirtualHoldLeftDownState:YES];
             }
-        } else {
-            if (![self.cameraTouches containsObject:t]) [self.cameraTouches addObject:t];
-            if (self.cameraTouches.count == 1) {
-                self.camPan1Engaged = NO;
+        } else if (self.cursorTouches.count == 2 && self.cursorPrimaryTouch) {
+            uint64_t heldMs = (now >= self.cursorStartNs) ? ((now - self.cursorStartNs) / 1000000ull) : 0;
+            s2_tp_second_finger_mode_t mode = s2_touchpad_classify_second_finger(
+                [gv isHoldingAnyObject] ? 1 : 0, heldMs, (double)self.cursorMovedTotal);
+            if (mode == S2_TP_SECOND_TWO_FINGER) {
+                if (self.cursorDoubleTapHold) {
+                    self.cursorDoubleTapHold = NO;
+                    [gv setVirtualHoldLeftDownState:NO];
+                }
+                self.cursorTwoFinger = YES;
+                self.cursorTwoFingerScrolled = NO;
+                self.cursorScrollAccum = 0.0;
+                self.cursorTwoFingerStartNs = now;
+                CGPoint p0 = [self.cursorTouches[0] locationInView:self];
+                CGPoint p1 = [self.cursorTouches[1] locationInView:self];
+                self.cursorTwoFingerStart0 = p0;
+                self.cursorTwoFingerStart1 = p1;
+                self.cursorTwoFingerLastY = (p0.y + p1.y) * 0.5;
                 self.cam2Mode = Sims2TpCam2ModeNone;
-                self.camPan1StartPt = pt;
-                self.camPan1LastNorm = [gv normPoint:pt];
-            } else if (self.cameraTouches.count == 2) {
-                [self beginCameraTwoFinger];
+                self.cam2Start0 = p0;
+                self.cam2Start1 = p1;
+                self.cam2StartCenter = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+                self.cam2LastNorm = [gv normPoint:self.cam2StartCenter];
+                self.cam2InitialDist = hypot(p1.x - p0.x, p1.y - p0.y);
+                self.cam2LastAngle = atan2(p1.y - p0.y, p1.x - p0.x);
+                self.cam2AngleAccum = 0.0;
+                self.cam2LastY = self.cam2StartCenter.y;
+            } else if (mode == S2_TP_SECOND_ROTATE_TAP) {
+                self.cursorRotateTapTouch = t;
+                self.cursorRotateTapStartNs = now;
+                self.cursorRotateTapStartPt = pt;
             }
         }
     }
@@ -1184,25 +1251,87 @@ static const double kSims2TpCursorFraction = 0.60;
     if (!gv) return;
     uint64_t now = void_monotonic_ns();
 
-    /* 1. Cursor side (pure relative delta, zero warp, cross-divider drag lock) */
+    /* One-handed Touchpad: 1-finger moves cursor (pure relative delta, zero warp),
+     * 2-finger controls camera pan / twist / pitch (pinch-to-zoom completely disabled; use + / - buttons). */
     if (self.cursorTwoFinger && self.cursorTouches.count >= 2) {
-        if ([ts containsObject:self.cursorTouches[0]] || [ts containsObject:self.cursorTouches[1]]) {
-            CGPoint p0 = [self.cursorTouches[0] locationInView:self];
-            CGPoint p1 = [self.cursorTouches[1] locationInView:self];
-            CGFloat avgY = (p0.y + p1.y) * 0.5;
-            CGFloat dy = avgY - self.cursorTwoFingerLastY;
-            self.cursorTwoFingerLastY = avgY;
-            if (!self.cursorTwoFingerScrolled) {
-                CGFloat m0 = hypot(p0.x - self.cursorTwoFingerStart0.x, p0.y - self.cursorTwoFingerStart0.y);
-                CGFloat m1 = hypot(p1.x - self.cursorTwoFingerStart1.x, p1.y - self.cursorTwoFingerStart1.y);
-                if (m0 >= 8.0 || m1 >= 8.0) self.cursorTwoFingerScrolled = YES;
+        UITouch *c0 = self.cursorTouches[0], *c1 = self.cursorTouches[1];
+        if ([ts containsObject:c0] || [ts containsObject:c1]) {
+            if (!is_world_camera_context()) return;
+            CGPoint p0 = [c0 locationInView:self];
+            CGPoint p1 = [c1 locationInView:self];
+            CGPoint center = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+            CGFloat dist = hypot(p1.x - p0.x, p1.y - p0.y);
+            CGFloat vx = center.x - self.cam2StartCenter.x;
+            CGFloat vy = center.y - self.cam2StartCenter.y;
+
+            double angle = atan2(p1.y - p0.y, p1.x - p0.x);
+            double dAng = angle - self.cam2LastAngle;
+            while (dAng > M_PI) dAng -= 2.0 * M_PI;
+            while (dAng < -M_PI) dAng += 2.0 * M_PI;
+            self.cam2LastAngle = angle;
+            /* Ignore atan2 singularities when fingers are nearly touching (<38pt). */
+            if (self.cam2InitialDist >= 42.0 && dist >= 38.0) {
+                self.cam2AngleAccum += dAng;
             }
-            if (self.cursorTwoFingerScrolled) {
-                self.cursorScrollAccum += dy * 3.2;
-                int step = (int)trunc(self.cursorScrollAccum);
-                if (abs(step) >= 8) {
-                    self.cursorScrollAccum -= (CGFloat)step;
-                    void_input_mouse_wheel(-step);
+
+            if (self.cam2Mode == Sims2TpCam2ModeNone) {
+                CGFloat d0y = p0.y - self.cam2Start0.y;
+                CGFloat d1y = p1.y - self.cam2Start1.y;
+                BOOL sameVertDir = (d0y * d1y > 0.0) && (fabs(d0y) > 8.0) && (fabs(d1y) > 8.0);
+                double absAng = fabs(self.cam2AngleAccum);
+                double moveDelta = hypot(vx, vy);
+                double distDelta = fabs(dist - self.cam2InitialDist);
+                /* Pinch/spread zoom is intentionally removed in Touchpad Mode (use Liquid Glass + / - buttons).
+                 * Ignore pure pinch/spread so it neither zooms nor accidentally engages pan. */
+                if (distDelta > 18.0 && distDelta > moveDelta * 1.15 && absAng < 0.20) {
+                    return;
+                }
+                if (self.cam2InitialDist >= 42.0 && dist >= 38.0 && absAng > 0.12 && (absAng * MAX(dist, 40.0)) > 16.0) {
+                    self.cam2Mode = Sims2TpCam2ModeRotate;
+                    self.cursorTwoFingerScrolled = YES;
+                    [self ensureCamContact];
+                    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
+                } else if (sameVertDir && fabs(vy) > 14.0 && fabs(vy) > fabs(vx) * 1.2 && absAng < 0.18) {
+                    self.cam2Mode = Sims2TpCam2ModePitch;
+                    self.cursorTwoFingerScrolled = YES;
+                    self.cam2LastY = center.y;
+                    [self ensureCamContact];
+                    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
+                } else if (moveDelta > 16.0 && absAng < 0.22) {
+                    self.cam2Mode = Sims2TpCam2ModePan;
+                    self.cursorTwoFingerScrolled = YES;
+                    self.cam2LastNorm = [gv normPoint:center];
+                    [self ensureCamContact];
+                    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
+                }
+                return;
+            }
+
+            if (self.cam2Mode == Sims2TpCam2ModeRotate) {
+                if (dist >= 32.0 && fabs(dAng) >= 0.0015) {
+                    float yaw = (float)(dAng * 1.55);
+                    if (yaw > 1.5f) yaw = 1.5f;
+                    if (yaw < -1.5f) yaw = -1.5f;
+                    s2_touch_camera(0.0f, 0.0f, yaw, 0.0f, 0.0f);
+                }
+            } else if (self.cam2Mode == Sims2TpCam2ModePitch) {
+                CGFloat dy = center.y - self.cam2LastY;
+                self.cam2LastY = center.y;
+                CGFloat h = gv.bounds.size.height;
+                if (h > 0 && fabs(dy) >= 0.5) {
+                    float pitch = (float)(-dy / h) * 2.2f;
+                    if (pitch > 1.0f) pitch = 1.0f;
+                    if (pitch < -1.0f) pitch = -1.0f;
+                    s2_touch_camera(0.0f, 0.0f, 0.0f, 0.0f, pitch);
+                }
+            } else if (self.cam2Mode == Sims2TpCam2ModePan) {
+                CGPoint curNorm = [gv normPoint:center];
+                float dx = (float)(curNorm.x - self.cam2LastNorm.x);
+                float dy = (float)(curNorm.y - self.cam2LastNorm.y);
+                if (fabsf(dx) > 0.0015f || fabsf(dy) > 0.0015f) {
+                    if (s2_touch_camera(dx, dy, 0.0f, 0.0f, 0.0f)) {
+                        self.cam2LastNorm = curNorm;
+                    }
                 }
             }
         }
@@ -1234,130 +1363,23 @@ static const double kSims2TpCursorFraction = 0.60;
         s2_touchpad_rel_delta_to_game((double)dx, (double)dy,
                                       (double)gv.bounds.size.width, (double)gv.bounds.size.height,
                                       gw, gh, gain, &gdx, &gdy);
-        s2_vc_move_cursor_rel(&self->_cursorAccumX, &self->_cursorAccumY, gdx, gdy);
+        if (gv.hasSavedDirectUiCursor) {
+            self->_cursorAccumX += gdx;
+            self->_cursorAccumY += gdy;
+            int idx = (int)trunc(self->_cursorAccumX);
+            int idy = (int)trunc(self->_cursorAccumY);
+            if (idx != 0 || idy != 0) {
+                self->_cursorAccumX -= (double)idx;
+                self->_cursorAccumY -= (double)idy;
+                int nextX = gv.savedDirectCursorX, nextY = gv.savedDirectCursorY;
+                s2_ios_clamp_move(gv.savedDirectCursorX, gv.savedDirectCursorY, idx, idy, gw, gh, &nextX, &nextY);
+                gv.savedDirectCursorX = nextX;
+                gv.savedDirectCursorY = nextY;
+            }
+        } else {
+            s2_vc_move_cursor_rel(&self->_cursorAccumX, &self->_cursorAccumY, gdx, gdy);
+        }
         if (self.onCursorMoved) self.onCursorMoved();
-    }
-
-    /* 2. Camera side (pure s2_touch_camera + mouse_wheel — NEVER warps or moves the virtual cursor!) */
-    if (!is_world_camera_context()) return;
-    if (self.cameraTouches.count == 1) {
-        UITouch *ct = self.cameraTouches[0];
-        if ([ts containsObject:ct]) {
-            CGPoint pt = [ct locationInView:self];
-            if (!self.camPan1Engaged) {
-                if (hypot(pt.x - self.camPan1StartPt.x, pt.y - self.camPan1StartPt.y) >= 10.0) {
-                    self.camPan1Engaged = YES;
-                    self.camPan1LastNorm = [gv normPoint:pt];
-                    [self ensureCamContact];
-                    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
-                }
-            }
-            if (self.camPan1Engaged) {
-                CGPoint curNorm = [gv normPoint:pt];
-                float dx = (float)(curNorm.x - self.camPan1LastNorm.x);
-                float dy = (float)(curNorm.y - self.camPan1LastNorm.y);
-                if (fabsf(dx) > 0.0012f || fabsf(dy) > 0.0012f) {
-                    if (s2_touch_camera(dx, dy, 0.0f, 0.0f, 0.0f)) {
-                        self.camPan1LastNorm = curNorm;
-                    }
-                }
-            }
-        }
-    } else if (self.cameraTouches.count >= 2) {
-        UITouch *c0 = self.cameraTouches[0], *c1 = self.cameraTouches[1];
-        if ([ts containsObject:c0] || [ts containsObject:c1]) {
-            CGPoint p0 = [c0 locationInView:self];
-            CGPoint p1 = [c1 locationInView:self];
-            CGPoint center = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
-            CGFloat dist = hypot(p1.x - p0.x, p1.y - p0.y);
-            CGFloat vx = center.x - self.cam2StartCenter.x;
-            CGFloat vy = center.y - self.cam2StartCenter.y;
-
-            double angle = atan2(p1.y - p0.y, p1.x - p0.x);
-            double dAng = angle - self.cam2LastAngle;
-            while (dAng > M_PI) dAng -= 2.0 * M_PI;
-            while (dAng < -M_PI) dAng += 2.0 * M_PI;
-            self.cam2LastAngle = angle;
-            /* Ignore atan2 singularities when fingers are nearly touching (<38pt). */
-            if (self.cam2InitialDist >= 42.0 && dist >= 38.0) {
-                self.cam2AngleAccum += dAng;
-            }
-
-            if (self.cam2Mode == Sims2TpCam2ModeNone) {
-                CGFloat d0y = p0.y - self.cam2Start0.y;
-                CGFloat d1y = p1.y - self.cam2Start1.y;
-                s2_tp_cam2_mode_t nextMode = s2_touchpad_classify_cam2(
-                    (double)self.cam2InitialDist,
-                    (double)dist,
-                    self.cam2AngleAccum,
-                    (double)vx,
-                    (double)vy,
-                    (double)d0y,
-                    (double)d1y);
-                if (nextMode == S2_TP_CAM2_PINCH) {
-                    self.cam2Mode = Sims2TpCam2ModePinch;
-                    self.cam2LastDist = dist;
-                    [self ensureCamContact];
-                    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
-                } else if (nextMode == S2_TP_CAM2_ROTATE) {
-                    self.cam2Mode = Sims2TpCam2ModeRotate;
-                    [self ensureCamContact];
-                    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
-                    double excess = self.cam2AngleAccum - copysign(0.08, self.cam2AngleAccum);
-                    float initYaw = (float)(excess * 1.55);
-                    if (initYaw > 0.35f) initYaw = 0.35f;
-                    if (initYaw < -0.35f) initYaw = -0.35f;
-                    if (fabsf(initYaw) >= 0.002f) {
-                        s2_touch_camera(0.0f, 0.0f, initYaw, 0.0f, 0.0f);
-                    }
-                } else if (nextMode == S2_TP_CAM2_PITCH) {
-                    self.cam2Mode = Sims2TpCam2ModePitch;
-                    self.cam2LastY = center.y;
-                    [self ensureCamContact];
-                    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
-                } else if (nextMode == S2_TP_CAM2_PAN) {
-                    self.cam2Mode = Sims2TpCam2ModePan;
-                    self.cam2LastNorm = [gv normPoint:center];
-                    [self ensureCamContact];
-                    if (!self.guidesAmbient) [self fadeGuidesToAmbientAnimated:YES];
-                }
-                return;
-            }
-
-            if (self.cam2Mode == Sims2TpCam2ModeRotate) {
-                if (dist >= 32.0 && fabs(dAng) >= 0.0015) {
-                    float yaw = (float)(dAng * 1.55);
-                    if (yaw > 1.5f) yaw = 1.5f;
-                    if (yaw < -1.5f) yaw = -1.5f;
-                    s2_touch_camera(0.0f, 0.0f, yaw, 0.0f, 0.0f);
-                }
-            } else if (self.cam2Mode == Sims2TpCam2ModePinch) {
-                CGFloat d = dist - self.cam2LastDist;
-                if (fabs(d) >= 4.0) {
-                    void_input_mouse_wheel((int)(d * 3.0));
-                    self.cam2LastDist = dist;
-                }
-            } else if (self.cam2Mode == Sims2TpCam2ModePitch) {
-                CGFloat dy = center.y - self.cam2LastY;
-                self.cam2LastY = center.y;
-                CGFloat h = gv.bounds.size.height;
-                if (h > 0 && fabs(dy) >= 0.5) {
-                    float pitch = (float)(-dy / h) * 2.2f;
-                    if (pitch > 1.0f) pitch = 1.0f;
-                    if (pitch < -1.0f) pitch = -1.0f;
-                    s2_touch_camera(0.0f, 0.0f, 0.0f, 0.0f, pitch);
-                }
-            } else if (self.cam2Mode == Sims2TpCam2ModePan) {
-                CGPoint curNorm = [gv normPoint:center];
-                float dx = (float)(curNorm.x - self.cam2LastNorm.x);
-                float dy = (float)(curNorm.y - self.cam2LastNorm.y);
-                if (fabsf(dx) > 0.0015f || fabsf(dy) > 0.0015f) {
-                    if (s2_touch_camera(dx, dy, 0.0f, 0.0f, 0.0f)) {
-                        self.cam2LastNorm = curNorm;
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1389,6 +1411,7 @@ static const double kSims2TpCursorFraction = 0.60;
                         [self sendHoverThenClick:1];
                         [self pulseFingerFeedbackAt:endPt];
                     }
+                    [self resetCameraSideState];
                     [self resetCursorSideState];
                 }
                 continue;
@@ -1411,17 +1434,6 @@ static const double kSims2TpCursorFraction = 0.60;
                 } else {
                     self.cursorPrimaryTouch = nil;
                 }
-            }
-        } else if ([self.cameraTouches containsObject:t]) {
-            [self.cameraTouches removeObject:t];
-            if (self.cameraTouches.count == 0) {
-                [self resetCameraSideState];
-            } else if (self.cameraTouches.count == 1) {
-                self.cam2Mode = Sims2TpCam2ModeNone;
-                self.camPan1Engaged = NO;
-                CGPoint remPt = [self.cameraTouches[0] locationInView:self];
-                self.camPan1StartPt = remPt;
-                self.camPan1LastNorm = [self.gameView normPoint:remPt];
             }
         }
     }
