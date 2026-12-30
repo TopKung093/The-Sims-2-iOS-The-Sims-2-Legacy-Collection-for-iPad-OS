@@ -121,28 +121,47 @@ static NSString * const kS2FrameGenMSL = @
 "    }\n"
 "    half3 diff0 = abs(c.rgb - pr.rgb);\n"
 "    half sad0 = diff0.r + diff0.g + diff0.b;\n"
-"    /* Static pixels or sudden scene cuts / sharp UI popups pass current frame directly. */\n"
-"    if (sad0 < half(0.015) || sad0 > half(0.85)) {\n"
+"    /* Static pixels pass current frame directly without wasting bandwidth. */\n"
+"    if (sad0 < half(0.012)) {\n"
 "        outTex.write(c, gid);\n"
 "        return;\n"
 "    }\n"
-"    /* Lightweight 5-tap motion-compensated midpoint search (3D world camera/Sim motion). */\n"
+"    int2 maxP = int2(int(w) - 1, int(h) - 1);\n"
+"    /* Coarse symmetric midpoint search: covers real 30->60 iPad camera pans (up to +-36 px/frame). */\n"
 "    int2 bestOff = int2(0, 0);\n"
 "    half bestSad = sad0;\n"
-"    const int2 offsets[4] = { int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2) };\n"
-"    int2 maxP = int2(int(w) - 1, int(h) - 1);\n"
-"    for (int i = 0; i < 4; ++i) {\n"
-"        int2 qPrev = clamp(p - offsets[i], int2(0), maxP);\n"
-"        int2 qCurr = clamp(p + offsets[i], int2(0), maxP);\n"
+"    const int2 coarse[12] = {\n"
+"        int2(8, 0), int2(-8, 0), int2(0, 8), int2(0, -8),\n"
+"        int2(6, 6), int2(-6, 6), int2(6, -6), int2(-6, -6),\n"
+"        int2(18, 0), int2(-18, 0), int2(0, 18), int2(0, -18)\n"
+"    };\n"
+"    for (int i = 0; i < 12; ++i) {\n"
+"        int2 qPrev = clamp(p - coarse[i], int2(0), maxP);\n"
+"        int2 qCurr = clamp(p + coarse[i], int2(0), maxP);\n"
 "        half3 d = abs(currTex.read(uint2(qCurr)).rgb - prevTex.read(uint2(qPrev)).rgb);\n"
 "        half s = d.r + d.g + d.b;\n"
-"        if (s < bestSad) { bestSad = s; bestOff = offsets[i]; }\n"
+"        if (s < bestSad) { bestSad = s; bestOff = coarse[i]; }\n"
 "    }\n"
-"    int2 halfOff = bestOff / 2;\n"
-"    half4 sp = prevTex.read(uint2(clamp(p - halfOff, int2(0), maxP)));\n"
-"    half4 sc = currTex.read(uint2(clamp(p + halfOff, int2(0), maxP)));\n"
-"    /* Confidence-weighted blend: strong disocclusions fall back smoothly toward curr. */\n"
-"    half conf = clamp(half(1.0) - bestSad * half(1.1), half(0.15), half(0.5));\n"
+"    /* Local +-3px refinement around best coarse motion vector. */\n"
+"    const int2 fine[4] = { int2(3, 0), int2(-3, 0), int2(0, 3), int2(0, -3) };\n"
+"    int2 baseOff = bestOff;\n"
+"    for (int i = 0; i < 4; ++i) {\n"
+"        int2 off = baseOff + fine[i];\n"
+"        int2 qPrev = clamp(p - off, int2(0), maxP);\n"
+"        int2 qCurr = clamp(p + off, int2(0), maxP);\n"
+"        half3 d = abs(currTex.read(uint2(qCurr)).rgb - prevTex.read(uint2(qPrev)).rgb);\n"
+"        half s = d.r + d.g + d.b;\n"
+"        if (s < bestSad) { bestSad = s; bestOff = off; }\n"
+"    }\n"
+"    /* Scene cuts / extreme disocclusions fall back cleanly to curr after searching. */\n"
+"    if (bestSad > half(1.25)) {\n"
+"        outTex.write(c, gid);\n"
+"        return;\n"
+"    }\n"
+"    half4 sp = prevTex.read(uint2(clamp(p - bestOff, int2(0), maxP)));\n"
+"    half4 sc = currTex.read(uint2(clamp(p + bestOff, int2(0), maxP)));\n"
+"    /* True 0.50 midpoint blend for clean matches, tapering smoothly toward curr on disocclusion. */\n"
+"    half conf = clamp((half(1.25) - bestSad) / half(0.85), half(0.0), half(1.0)) * half(0.5);\n"
 "    half3 midRgb = mix(sc.rgb, sp.rgb, conf);\n"
 "    outTex.write(half4(midRgb, c.a), gid);\n"
 "}\n";
@@ -257,13 +276,12 @@ int s2_ios_framegen_active(void) {
 int s2_ios_framegen_should_emit(uint64_t frame_dt_ns) {
     if (!s2_ios_framegen_active()) return 0;
     int hz = atomic_load_explicit(&g_fg_display_hz, memory_order_acquire);
-    /* On 120Hz ProMotion displays, smoothly interpolate 60 FPS -> 120 FPS. */
-    if (hz >= 100) {
-        return (frame_dt_ns >= 8000000ULL && frame_dt_ns <= 120000000ULL) ? 1 : 0;
-    }
-    /* On 60Hz displays, let native locked 60 FPS pass straight through with zero stall/ghosting;
-     * emit an interpolated frame ONLY during heavy-lot frame dips (> 20ms, i.e. < 50 FPS). */
-    return (frame_dt_ns > 20000000ULL && frame_dt_ns <= 120000000ULL) ? 1 : 0;
+    /* Automatic half-rate FG:
+     * - 120Hz ProMotion (60->120): emit on every real frame (~16.6ms cadence).
+     * - 60Hz display (30->60):     emit on every real frame (~33.3ms cadence).
+     * Upper cap (250ms) skips stale frames after loading screens or app switches. */
+    uint64_t min_dt = (hz >= 100) ? 7000000ULL : 12000000ULL;
+    return (frame_dt_ns >= min_dt && frame_dt_ns <= 250000000ULL) ? 1 : 0;
 }
 
 int s2_ios_framegen_supported(void) {

@@ -48,10 +48,10 @@ s2_perf_resolved_t s2_ios_resolve_perf_mode(s2_perf_mode_t requested,
     }
 
     if (requested == S2_PERF_30_TO_60_FG) {
-        /* Smooth Performance + MetalFX + Frame Gen mode:
-         * Never artificially throttle the simulation down to a sluggish 30 FPS.
-         * Keep 60 FPS base unlocked with MetalFX Spatial Upscaling to cut GPU heat,
-         * and enable GPU Frame Gen for 60->120 ProMotion or adaptive dip smoothing. */
+        /* Automatic half-rate Frame Generation:
+         * 60Hz display  -> locks base game to 30 FPS, interpolates up to 60 FPS
+         * 120Hz display -> locks base game to 60 FPS, interpolates up to 120 FPS
+         * Keeps MetalFX Spatial Upscaling enabled for thermal & battery headroom. */
         r.enforce_metalfx = 1;
         if (thermal_state >= S2_THERMAL_CRITICAL) {
             r.base_sim_fps = 30;
@@ -67,8 +67,8 @@ s2_perf_resolved_t s2_ios_resolve_perf_mode(s2_perf_mode_t requested,
             r.bypassed_for_power = constrained ? 1 : 0;
             return r;
         }
-        r.base_sim_fps = 60;
-        r.display_fps = max_hz; /* 120Hz ProMotion gets 60->120 FG; 60Hz gets locked 60 + adaptive dip smoothing */
+        r.base_sim_fps = max_hz / 2; /* 30 on 60Hz, 60 on 120Hz */
+        r.display_fps = max_hz;      /* 60 on 60Hz, 120 on 120Hz */
         r.frame_gen_active = 1;
         return r;
     }

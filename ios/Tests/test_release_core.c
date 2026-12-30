@@ -190,14 +190,14 @@ static void test_upscaling_coords_and_framegen(void) {
     s2_ios_map_touch_to_game(683.0, 512.0, 1366.0, 1024.0, 2732, 1536, &gx, &gy);
     CHECK(gx == 1366 && gy == 768); /* Exact center */
 
-    /* Frame Gen + Low Power Mode + Thermal bypass resolution (never artificially throttles FG to 30 FPS) */
+    /* Frame Gen + Low Power Mode + Thermal bypass resolution (auto half-rate lock: 30->60 / 60->120) */
     s2_perf_resolved_t r;
 
-    /* 60Hz display: unlocked 60 FPS base + MetalFX enforced + adaptive dip smoothing */
+    /* 60Hz display: locks base to 30 FPS -> 60 FPS interpolated output + MetalFX enforced */
     r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 60, 0, S2_THERMAL_NOMINAL, 1);
-    CHECK(r.base_sim_fps == 60 && r.display_fps == 60 && r.frame_gen_active == 1 && r.enforce_metalfx == 1 && r.bypassed_for_power == 0);
+    CHECK(r.base_sim_fps == 30 && r.display_fps == 60 && r.frame_gen_active == 1 && r.enforce_metalfx == 1 && r.bypassed_for_power == 0);
 
-    /* 120Hz ProMotion display: unlocked 60 FPS base -> 120 FPS interpolated output */
+    /* 120Hz ProMotion display: locks base to 60 FPS -> 120 FPS interpolated output + MetalFX enforced */
     r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 120, 0, S2_THERMAL_NOMINAL, 1);
     CHECK(r.base_sim_fps == 60 && r.display_fps == 120 && r.frame_gen_active == 1 && r.enforce_metalfx == 1 && r.bypassed_for_power == 0);
 

@@ -571,7 +571,9 @@ static UIColor *s2_toolbar_emerald(void) {
             cfg.baseForegroundColor = [UIColor systemCyanColor];
             cfg.background.backgroundColor = [[UIColor systemCyanColor] colorWithAlphaComponent:0.18];
             cfg.background.strokeColor = [[UIColor systemCyanColor] colorWithAlphaComponent:0.42];
-            self.perfBtn.accessibilityLabel = @"Smooth Performance and Frame Generation Active";
+            self.perfBtn.accessibilityLabel = (res.display_fps >= 100)
+                ? @"Frame Generation Active: 60 to 120 FPS"
+                : @"Frame Generation Active: 30 to 60 FPS";
         } else {
             cfg.image = [UIImage systemImageNamed:@"flame"];
             cfg.baseForegroundColor = [UIColor systemOrangeColor];
@@ -837,7 +839,7 @@ static UIColor *s2_toolbar_emerald(void) {
     __weak typeof(self) weakSelf = self;
     BOOL mfxActive = (self.currentUpscalingMode > 0);
     BOOL isPad = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad);
-    NSString *fgTitle = ([self displayMaxHz] >= 120) ? @"Smooth 60->120 (MetalFX + FG)" : @"Smooth 60 (MetalFX + FG)";
+    NSString *fgTitle = ([self displayMaxHz] >= 120) ? @"FG 60→120 (MetalFX)" : @"FG 30→60 (MetalFX)";
 
     NSArray<NSDictionary *> *perfPresets = @[
         @{ @"title": @"Native FPS", @"val": @(S2_PERF_60_NATIVE) },

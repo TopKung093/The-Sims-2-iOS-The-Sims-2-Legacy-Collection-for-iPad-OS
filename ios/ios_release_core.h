@@ -25,7 +25,7 @@ typedef enum {
 } s2_thermal_state_t;
 
 typedef struct {
-    int base_sim_fps;       /* Internal simulation / render FPS (60/120 unlocked, or 30 in Eco/Critical) */
+    int base_sim_fps;       /* Internal simulation / render FPS (half refresh in FG, 30 Eco/Critical, or native target) */
     int display_fps;        /* DisplayLink / output FPS (30, 60, or 120) */
     int frame_gen_active;   /* 1 when GPU motion-compensated Frame Gen pass is enabled */
     int bypassed_for_power; /* 1 when FG was requested but bypassed due to LPM or thermal */
@@ -36,8 +36,8 @@ typedef struct {
  * Quality (2) = 70%, Balanced (3) = 65%, Ultra Quality (1) = 75% (0.65x-0.75x sweet spot). */
 int s2_ios_metalfx_mode_pct(int upscaling_mode);
 
-/* Resolve active simulation FPS, display output FPS, and Frame Gen enablement
- * without artificially throttling Performance/FG mode down to 30 FPS. */
+/* Resolve active simulation FPS, display output FPS, and Frame Gen enablement.
+ * When FG is active, base_sim_fps locks to half the display refresh rate (30->60 / 60->120). */
 s2_perf_resolved_t s2_ios_resolve_perf_mode(s2_perf_mode_t requested,
                                             int manual_target_fps,
                                             int display_max_hz,

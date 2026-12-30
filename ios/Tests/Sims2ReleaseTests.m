@@ -66,7 +66,13 @@
     XCTAssertEqual(gx, 1366);
     XCTAssertEqual(gy, 1024);
 
-    /* Frame Gen active with unlocked 60 FPS base (120Hz ProMotion -> 120 FPS output), bypassed under LPM or Serious thermal */
+    /* Frame Gen active with auto half-rate base (30->60 on 60Hz, 60->120 on 120Hz ProMotion) */
+    s2_perf_resolved_t ok60 = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 60, 0, S2_THERMAL_NOMINAL, 1);
+    XCTAssertEqual(ok60.base_sim_fps, 30);
+    XCTAssertEqual(ok60.display_fps, 60);
+    XCTAssertEqual(ok60.frame_gen_active, 1);
+    XCTAssertEqual(ok60.enforce_metalfx, 1);
+
     s2_perf_resolved_t ok = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 120, 0, S2_THERMAL_NOMINAL, 1);
     XCTAssertEqual(ok.base_sim_fps, 60);
     XCTAssertEqual(ok.display_fps, 120);
