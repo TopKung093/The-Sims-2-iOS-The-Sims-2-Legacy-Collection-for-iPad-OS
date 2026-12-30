@@ -687,11 +687,11 @@ int s2_touchpad_point_is_cursor(double x, double view_w, int cursor_on_right, do
 }
 
 double s2_touchpad_pointer_gain(double speed_pt_per_sec, int accel_enabled) {
-    if (!accel_enabled) return 1.80;
-    if (!isfinite(speed_pt_per_sec) || speed_pt_per_sec <= 140.0) return 0.92;
-    if (speed_pt_per_sec >= 760.0) return 2.65;
+    if (!accel_enabled) return 1.25;
+    if (!isfinite(speed_pt_per_sec) || speed_pt_per_sec <= 140.0) return 0.75;
+    if (speed_pt_per_sec >= 760.0) return 2.20;
     double t = (speed_pt_per_sec - 140.0) / (760.0 - 140.0);
-    return 0.92 + pow(t, 1.35) * (2.65 - 0.92);
+    return 0.75 + pow(t, 1.35) * (2.20 - 0.75);
 }
 
 void s2_touchpad_rel_delta_to_game(double dx_pt, double dy_pt,
@@ -726,11 +726,65 @@ void s2_touchpad_rel_delta_to_game(double dx_pt, double dy_pt,
 s2_tp_second_finger_mode_t s2_touchpad_classify_second_finger(int holding_object,
                                                               uint64_t primary_held_ms,
                                                               double primary_moved_pt) {
-    int already_dragging = (primary_held_ms >= 150ull) || (primary_moved_pt >= 10.0);
-    if (!already_dragging) {
-        return S2_TP_SECOND_TWO_FINGER;
+    if (holding_object) {
+        int already_dragging_obj = (primary_held_ms >= 180ull) || (primary_moved_pt >= 12.0);
+        return already_dragging_obj ? S2_TP_SECOND_ROTATE_TAP : S2_TP_SECOND_TWO_FINGER;
     }
-    return holding_object ? S2_TP_SECOND_ROTATE_TAP : S2_TP_SECOND_IGNORE;
+    /* When not holding an object, ignore a 2nd finger only after an active cursor drag;
+     * resting the 1st finger briefly (>150ms) should still allow 2-finger camera pan/twist. */
+    if (primary_moved_pt >= 22.0) {
+        return S2_TP_SECOND_IGNORE;
+    }
+    return S2_TP_SECOND_TWO_FINGER;
+}
+
+static int s2_ascii_tolower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (int)(c - 'A' + 'a') : (int)c;
+}
+
+static int s2_is_ws(unsigned char c) {
+    return (c == ' ' || c == '\t' || c == '\r' || c == '\n');
+}
+
+static int s2_token_ieq(const char *start, size_t len, const char *lit) {
+    for (size_t i = 0; i < len; ++i) {
+        if (lit[i] == '\0' || s2_ascii_tolower((unsigned char)start[i]) != s2_ascii_tolower((unsigned char)lit[i])) {
+            return 0;
+        }
+    }
+    return lit[len] == '\0';
+}
+
+int s2_cheat_parse_testing_cheats(const char *cmd) {
+    if (!cmd) return -1;
+    const char *p = cmd;
+    const char *toks[4];
+    size_t lens[4];
+    int n = 0;
+    while (*p && n < 4) {
+        while (*p && s2_is_ws((unsigned char)*p)) ++p;
+        if (!*p) break;
+        const char *s = p;
+        while (*p && !s2_is_ws((unsigned char)*p)) ++p;
+        toks[n] = s;
+        lens[n] = (size_t)(p - s);
+        ++n;
+    }
+    int idx = 0;
+    if (n >= 3 && s2_token_ieq(toks[0], lens[0], "boolprop")) {
+        idx = 1;
+    }
+    if (n - idx < 2) return -1;
+    if (!s2_token_ieq(toks[idx], lens[idx], "testingcheatsenabled")) return -1;
+    const char *val = toks[idx + 1];
+    size_t vlen = lens[idx + 1];
+    if (s2_token_ieq(val, vlen, "true") || s2_token_ieq(val, vlen, "1") || s2_token_ieq(val, vlen, "on")) {
+        return 1;
+    }
+    if (s2_token_ieq(val, vlen, "false") || s2_token_ieq(val, vlen, "0") || s2_token_ieq(val, vlen, "off")) {
+        return 0;
+    }
+    return -1;
 }
 
 s2_tp_cam2_mode_t s2_touchpad_classify_cam2(double initial_dist,

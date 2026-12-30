@@ -3,7 +3,8 @@
  * Reuses void_input_mouse_move_to (single-lock atomic move) and Sims2DisplayLinkProxy (weak CADisplayLink proxy). */
 
 static NSString * const kSims2PrefTouchpadCursorRight = @"s2_ios_touchpad_cursor_right_v1";
-static NSString * const kSims2PrefTouchpadAccel       = @"s2_ios_touchpad_accel_v1";
+static NSString * const kSims2PrefTouchpadAccel       = @"s2_ios_touchpad_accel_v2";
+static NSString * const kSims2PrefTouchpadTapClick    = @"s2_ios_touchpad_tap_click_v1";
 
 typedef NS_ENUM(NSInteger, Sims2CursorVisualState) {
     Sims2CursorVisualStateNormal = 0,
@@ -503,6 +504,11 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
 @property (nonatomic, weak) Sims2MetalView *gameView;
 @property (nonatomic, assign) BOOL cursorOnRight;
 @property (nonatomic, assign) BOOL accelEnabled;
+@property (nonatomic, assign) BOOL tapToClickEnabled;
+@property (nonatomic, assign) BOOL testingCheatsVisible;
+@property (nonatomic, assign) NSInteger shiftMode; /* 0=OFF, 1=1x One-Shot, 2=LOCK */
+@property (nonatomic, assign) BOOL shiftKeyHeld;
+@property (nonatomic, assign) uint32_t shiftSeq;
 @property (nonatomic, assign) BOOL guidesAmbient;
 @property (nonatomic, assign) BOOL holdingPillVisible;
 @property (nonatomic, assign) uint32_t guideFadeSeq;
@@ -512,8 +518,15 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
 @property (nonatomic, strong) UIView *cameraCueView;
 @property (nonatomic, strong) UIView *cursorCueView;
 @property (nonatomic, strong) UIVisualEffectView *topPill;
+@property (nonatomic, strong) UIButton *tapModeBtn;
 @property (nonatomic, strong) UIButton *speedBtn;
 @property (nonatomic, strong) UIVisualEffectView *rotatePill;
+@property (nonatomic, strong) UIVisualEffectView *clickCapsule;
+@property (nonatomic, strong) UIButton *leftClickBtn;
+@property (nonatomic, strong) UIButton *rightClickBtn;
+@property (nonatomic, strong) UIVisualEffectView *shiftPill;
+@property (nonatomic, strong) UIButton *shiftBtn;
+@property (nonatomic, strong) UILabel *shiftStateLabel;
 @property (nonatomic, strong) Sims2EdgeAxisStripView *pitchStrip;
 
 @property (nonatomic, strong) NSMutableArray<UITouch *> *cursorTouches;
@@ -569,6 +582,7 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
 - (instancetype)initWithGameView:(Sims2MetalView *)gv;
 - (void)flashZoneGuides;
 - (void)updateHoldingObjectState:(BOOL)holding;
+- (void)updateTestingCheatsVisible:(BOOL)visible;
 - (void)cancelPendingClicksAndTouches;
 @end
 
@@ -584,6 +598,23 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
     UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
     btn.translatesAutoresizingMaskIntoConstraints = NO;
     btn.accessibilityLabel = label;
+    [btn addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+}
+
+- (UIButton *)makePillTextBtn:(NSString *)title size:(CGFloat)ptSize action:(SEL)sel {
+    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+    cfg.title = title;
+    cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *inAttr) {
+        NSMutableDictionary *m = [inAttr mutableCopy];
+        m[NSFontAttributeName] = [UIFont systemFontOfSize:ptSize weight:UIFontWeightSemibold];
+        return m;
+    };
+    cfg.baseForegroundColor = [UIColor whiteColor];
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 10, 4, 10);
+    cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
+    btn.translatesAutoresizingMaskIntoConstraints = NO;
     [btn addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
     return btn;
 }
@@ -614,7 +645,8 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
 
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
         _cursorOnRight = [ud objectForKey:kSims2PrefTouchpadCursorRight] ? [ud boolForKey:kSims2PrefTouchpadCursorRight] : YES;
-        _accelEnabled = [ud objectForKey:kSims2PrefTouchpadAccel] ? [ud boolForKey:kSims2PrefTouchpadAccel] : NO;
+        _accelEnabled = [ud objectForKey:kSims2PrefTouchpadAccel] ? [ud boolForKey:kSims2PrefTouchpadAccel] : YES;
+        _tapToClickEnabled = [ud objectForKey:kSims2PrefTouchpadTapClick] ? [ud boolForKey:kSims2PrefTouchpadTapClick] : NO;
         _cursorTouches = [NSMutableArray array];
 
         /* Legacy split-zone layers kept hidden (one-handed mode uses the full 3D world uniformly). */
@@ -649,39 +681,90 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
         self.cursorCueView.alpha = 0.0;
         [self addSubview:self.cursorCueView];
 
-        /* Compact icon-only floating pill (Swap sides | Fixed/Accel | Close). */
+        /* Top-center compact floating pill (Tap mode | Speed mode | Swap sides | Close).
+         * Anchored at top-center so it NEVER overlaps the main top-right toolbar. */
         UIVisualEffectView *pill = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
         pill.layer.cornerRadius = 17.0;
         pill.layer.masksToBounds = YES;
         pill.layer.borderWidth = 0.75;
-        pill.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.24].CGColor;
-        pill.alpha = 0.84;
+        pill.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.22].CGColor;
+        pill.alpha = 0.90;
 
-        UIButton *swapBtn = [self makePillIconBtn:@"arrow.left.arrow.right" size:12.5 accessibility:@"Swap Side Controls" action:@selector(onSwapSideTapped)];
-        UIButton *speedBtn = [self makePillIconBtn:@"scope" size:13.0 accessibility:@"Toggle Cursor Speed Mode" action:@selector(onSpeedModeTapped)];
-        UIButton *closeBtn = [self makePillIconBtn:@"xmark" size:12.5 accessibility:@"Close Touchpad Mode" action:@selector(onCloseTapped)];
+        UIButton *tapBtn = [self makePillTextBtn:@"Tap: ปุ่มแยก" size:11.0 action:@selector(onTapModeTapped)];
+        UIButton *speedBtn = [self makePillTextBtn:@"Smooth" size:11.0 action:@selector(onSpeedModeTapped)];
+        UIButton *swapBtn = [self makePillIconBtn:@"arrow.left.arrow.right" size:12.0 accessibility:@"Swap Side Controls" action:@selector(onSwapSideTapped)];
+        UIButton *closeBtn = [self makePillIconBtn:@"xmark" size:12.0 accessibility:@"Close Touchpad Mode" action:@selector(onCloseTapped)];
+        self.tapModeBtn = tapBtn;
         self.speedBtn = speedBtn;
 
-        UIStackView *pStack = [[UIStackView alloc] initWithArrangedSubviews:@[swapBtn, speedBtn, closeBtn]];
+        UIStackView *pStack = [[UIStackView alloc] initWithArrangedSubviews:@[tapBtn, speedBtn, swapBtn, closeBtn]];
         pStack.translatesAutoresizingMaskIntoConstraints = NO;
         pStack.axis = UILayoutConstraintAxisHorizontal;
         pStack.alignment = UIStackViewAlignmentCenter;
         pStack.spacing = 2.0;
         [pill.contentView addSubview:pStack];
         [NSLayoutConstraint activateConstraints:@[
-            [swapBtn.widthAnchor constraintEqualToConstant:34.0],
-            [swapBtn.heightAnchor constraintEqualToConstant:34.0],
-            [speedBtn.widthAnchor constraintEqualToConstant:34.0],
-            [speedBtn.heightAnchor constraintEqualToConstant:34.0],
-            [closeBtn.widthAnchor constraintEqualToConstant:34.0],
-            [closeBtn.heightAnchor constraintEqualToConstant:34.0],
-            [pStack.topAnchor constraintEqualToAnchor:pill.contentView.topAnchor],
-            [pStack.bottomAnchor constraintEqualToAnchor:pill.contentView.bottomAnchor],
-            [pStack.leadingAnchor constraintEqualToAnchor:pill.contentView.leadingAnchor constant:4.0],
-            [pStack.trailingAnchor constraintEqualToAnchor:pill.contentView.trailingAnchor constant:-4.0],
+            [tapBtn.heightAnchor constraintEqualToConstant:28.0],
+            [speedBtn.heightAnchor constraintEqualToConstant:28.0],
+            [swapBtn.widthAnchor constraintEqualToConstant:30.0],
+            [swapBtn.heightAnchor constraintEqualToConstant:30.0],
+            [closeBtn.widthAnchor constraintEqualToConstant:30.0],
+            [closeBtn.heightAnchor constraintEqualToConstant:30.0],
+            [pStack.topAnchor constraintEqualToAnchor:pill.contentView.topAnchor constant:2.0],
+            [pStack.bottomAnchor constraintEqualToAnchor:pill.contentView.bottomAnchor constant:-2.0],
+            [pStack.leadingAnchor constraintEqualToAnchor:pill.contentView.leadingAnchor constant:5.0],
+            [pStack.trailingAnchor constraintEqualToAnchor:pill.contentView.trailingAnchor constant:-5.0],
         ]];
         [self addSubview:pill];
         self.topPill = pill;
+
+        /* Dedicated Left / Right click capsule (eliminates accidental tap-to-click!). */
+        UIVisualEffectView *cpill = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+        cpill.layer.cornerRadius = 21.0;
+        cpill.layer.masksToBounds = YES;
+        cpill.layer.borderWidth = 0.75;
+        cpill.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.20].CGColor;
+        cpill.alpha = 0.94;
+
+        UIButton *lBtn = [self makePillTextBtn:@"คลิกซ้าย" size:12.0 action:@selector(onLeftClickBtnTapped)];
+        lBtn.backgroundColor = [UIColor colorWithRed:0.18 green:0.90 blue:0.42 alpha:0.22];
+        lBtn.layer.cornerRadius = 17.0;
+        lBtn.layer.borderWidth = 0.75;
+        lBtn.layer.borderColor = [UIColor colorWithRed:0.18 green:0.90 blue:0.42 alpha:0.50].CGColor;
+        lBtn.accessibilityLabel = @"Left Click";
+        UIButtonConfiguration *lCfg = [lBtn.configuration copy];
+        lCfg.baseForegroundColor = [UIColor colorWithRed:0.86 green:1.0 blue:0.90 alpha:1.0];
+        lCfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 14, 0, 14);
+        lBtn.configuration = lCfg;
+
+        UIButton *rBtn = [self makePillTextBtn:@"คลิกขวา" size:12.0 action:@selector(onRightClickBtnTapped)];
+        rBtn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.08];
+        rBtn.layer.cornerRadius = 17.0;
+        rBtn.accessibilityLabel = @"Right Click";
+        UIButtonConfiguration *rCfg = [rBtn.configuration copy];
+        rCfg.baseForegroundColor = [UIColor whiteColor];
+        rCfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 14, 0, 14);
+        rBtn.configuration = rCfg;
+
+        self.leftClickBtn = lBtn;
+        self.rightClickBtn = rBtn;
+
+        UIStackView *cStack = [[UIStackView alloc] initWithArrangedSubviews:@[lBtn, rBtn]];
+        cStack.translatesAutoresizingMaskIntoConstraints = NO;
+        cStack.axis = UILayoutConstraintAxisHorizontal;
+        cStack.alignment = UIStackViewAlignmentCenter;
+        cStack.spacing = 6.0;
+        [cpill.contentView addSubview:cStack];
+        [NSLayoutConstraint activateConstraints:@[
+            [lBtn.heightAnchor constraintEqualToConstant:34.0],
+            [rBtn.heightAnchor constraintEqualToConstant:34.0],
+            [cStack.topAnchor constraintEqualToAnchor:cpill.contentView.topAnchor constant:4.0],
+            [cStack.bottomAnchor constraintEqualToAnchor:cpill.contentView.bottomAnchor constant:-4.0],
+            [cStack.leadingAnchor constraintEqualToAnchor:cpill.contentView.leadingAnchor constant:4.0],
+            [cStack.trailingAnchor constraintEqualToAnchor:cpill.contentView.trailingAnchor constant:-4.0],
+        ]];
+        [self addSubview:cpill];
+        self.clickCapsule = cpill;
 
         /* Contextual floating Rotate Pill (appears ONLY while holding an object in Buy/Build/Inventory). */
         UIVisualEffectView *rpill = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
@@ -789,24 +872,131 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
         [self addSubview:zpill];
         self.zoomPill = zpill;
 
+        /* Contextual Liquid Glass Shift pill (shown ONLY when testingCheatsEnabled is active). */
+        UIVisualEffectView *spill = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+        spill.layer.cornerRadius = 15.0;
+        spill.layer.masksToBounds = YES;
+        spill.layer.borderWidth = 1.0;
+        spill.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.22].CGColor;
+        spill.alpha = 0.0;
+        spill.hidden = YES;
+
+        UIButtonConfiguration *sCfg = [UIButtonConfiguration plainButtonConfiguration];
+        sCfg.image = [UIImage systemImageNamed:@"shift"];
+        sCfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:14.0 weight:UIImageSymbolWeightSemibold];
+        sCfg.contentInsets = NSDirectionalEdgeInsetsMake(5, 0, 0, 0);
+        UIButton *sBtn = [UIButton buttonWithConfiguration:sCfg primaryAction:nil];
+        sBtn.frame = CGRectMake(0, 0, 44, 44);
+        sBtn.contentVerticalAlignment = UIControlContentVerticalAlignmentTop;
+        sBtn.accessibilityLabel = @"Shift Modifier (Off, One-Shot, Lock)";
+        sBtn.tintColor = [UIColor whiteColor];
+        [sBtn addTarget:self action:@selector(onShiftPillTapped) forControlEvents:UIControlEventTouchUpInside];
+
+        UILabel *sLbl = [[UILabel alloc] initWithFrame:CGRectMake(0, 27, 44, 12)];
+        sLbl.textAlignment = NSTextAlignmentCenter;
+        sLbl.font = [UIFont systemFontOfSize:8.5 weight:UIFontWeightBold];
+        sLbl.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.82];
+        sLbl.text = @"OFF";
+        sLbl.userInteractionEnabled = NO;
+        [spill.contentView addSubview:sBtn];
+        [spill.contentView addSubview:sLbl];
+        self.shiftBtn = sBtn;
+        self.shiftStateLabel = sLbl;
+        [self addSubview:spill];
+        self.shiftPill = spill;
+
+        [self updateTapModeButtonAppearance];
         [self updateSpeedButtonAppearance];
+        [self updateShiftButtonAppearance];
     }
     return self;
+}
+
+- (void)updateTapModeButtonAppearance {
+    UIButtonConfiguration *cfg = [self.tapModeBtn.configuration copy];
+    if (!cfg) return;
+    if (self.tapToClickEnabled) {
+        cfg.title = @"Tap: แตะได้";
+        cfg.baseForegroundColor = [UIColor whiteColor];
+        self.tapModeBtn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10];
+        self.tapModeBtn.accessibilityLabel = @"Tap to Click: Enabled";
+        self.clickCapsule.alpha = 0.72;
+    } else {
+        cfg.title = @"Tap: ปุ่มแยก";
+        cfg.baseForegroundColor = [UIColor colorWithRed:0.18 green:0.90 blue:0.42 alpha:1.0];
+        self.tapModeBtn.backgroundColor = [UIColor colorWithRed:0.18 green:0.90 blue:0.42 alpha:0.18];
+        self.tapModeBtn.accessibilityLabel = @"Tap to Click: Disabled (Dedicated Buttons)";
+        self.clickCapsule.alpha = 0.94;
+    }
+    self.tapModeBtn.layer.cornerRadius = 14.0;
+    self.tapModeBtn.layer.masksToBounds = YES;
+    self.tapModeBtn.configuration = cfg;
+    [self setNeedsLayout];
 }
 
 - (void)updateSpeedButtonAppearance {
     UIButtonConfiguration *cfg = [self.speedBtn.configuration copy];
     if (!cfg) return;
     if (self.accelEnabled) {
-        cfg.image = [UIImage systemImageNamed:@"hare.fill"];
-        cfg.baseForegroundColor = [UIColor systemMintColor];
-        self.speedBtn.accessibilityLabel = @"Cursor Speed: Smooth Acceleration";
+        cfg.title = @"Smooth";
+        cfg.baseForegroundColor = [UIColor colorWithRed:0.18 green:0.90 blue:0.42 alpha:1.0];
+        self.speedBtn.backgroundColor = [UIColor colorWithRed:0.18 green:0.90 blue:0.42 alpha:0.16];
+        self.speedBtn.accessibilityLabel = @"Cursor Speed: Smooth 0.75x to 2.20x";
     } else {
-        cfg.image = [UIImage systemImageNamed:@"scope"];
-        cfg.baseForegroundColor = [UIColor systemTealColor];
-        self.speedBtn.accessibilityLabel = @"Cursor Speed: Fixed Exact 1.8x";
+        cfg.title = @"1.25×";
+        cfg.baseForegroundColor = [UIColor whiteColor];
+        self.speedBtn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10];
+        self.speedBtn.accessibilityLabel = @"Cursor Speed: Fixed 1.25x";
     }
+    self.speedBtn.layer.cornerRadius = 14.0;
+    self.speedBtn.layer.masksToBounds = YES;
     self.speedBtn.configuration = cfg;
+    [self setNeedsLayout];
+}
+
+- (void)updateShiftButtonAppearance {
+    if (!self.shiftPill || !self.shiftBtn || !self.shiftStateLabel) return;
+    UIColor *fg = [UIColor whiteColor];
+    if (self.shiftMode == 1) {
+        fg = [UIColor colorWithRed:0.18 green:0.90 blue:0.42 alpha:1.0];
+        self.shiftPill.layer.borderColor = [fg colorWithAlphaComponent:0.85].CGColor;
+        self.shiftPill.contentView.backgroundColor = [fg colorWithAlphaComponent:0.22];
+        self.shiftStateLabel.text = @"1×";
+        self.shiftStateLabel.textColor = fg;
+    } else if (self.shiftMode == 2) {
+        fg = [UIColor colorWithRed:1.00 green:0.69 blue:0.18 alpha:1.0];
+        self.shiftPill.layer.borderColor = [fg colorWithAlphaComponent:0.88].CGColor;
+        self.shiftPill.contentView.backgroundColor = [fg colorWithAlphaComponent:0.24];
+        self.shiftStateLabel.text = @"LOCK";
+        self.shiftStateLabel.textColor = fg;
+    } else {
+        self.shiftPill.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.22].CGColor;
+        self.shiftPill.contentView.backgroundColor = [UIColor clearColor];
+        self.shiftStateLabel.text = @"OFF";
+        self.shiftStateLabel.textColor = [[UIColor whiteColor] colorWithAlphaComponent:0.82];
+    }
+    self.shiftBtn.tintColor = fg;
+    UIButtonConfiguration *sc = [self.shiftBtn.configuration copy];
+    if (sc) {
+        sc.baseForegroundColor = fg;
+        self.shiftBtn.configuration = sc;
+    }
+}
+
+- (void)updateTestingCheatsVisible:(BOOL)visible {
+    self.testingCheatsVisible = visible;
+    if (!visible) {
+        self.shiftMode = 0;
+        [self releaseShiftKeyIfHeld];
+        [self updateShiftButtonAppearance];
+        self.shiftPill.hidden = YES;
+        self.shiftPill.alpha = 0.0;
+    } else {
+        self.shiftPill.hidden = NO;
+        self.shiftPill.alpha = 0.94;
+        [self updateShiftButtonAppearance];
+    }
+    [self setNeedsLayout];
 }
 
 - (void)layoutSubviews {
@@ -827,34 +1017,49 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
     self.cameraCueView.alpha = 0.0;
     self.cursorCueView.alpha = 0.0;
 
-    CGFloat pillW = 114.0, pillH = 34.0;
-    CGFloat pillX = MAX(safe.origin.x + 12.0, CGRectGetMaxX(safe) - pillW - 12.0);
+    /* Anchor topPill at top-center so it NEVER collides with the main toolbar at top-right. */
+    CGSize pillFit = [self.topPill systemLayoutSizeFittingSize:UILayoutFittingCompressedSize];
+    CGFloat pillW = MAX(212.0, MIN(pillFit.width, safe.size.width - 120.0));
+    CGFloat pillH = 34.0;
+    CGFloat pillX = CGRectGetMidX(safe) - pillW * 0.5;
+    CGFloat maxPillRight = CGRectGetMaxX(safe) - 66.0;
+    if (pillX + pillW > maxPillRight) pillX = MAX(safe.origin.x + 8.0, maxPillRight - pillW);
+    if (pillX < safe.origin.x + 8.0) pillX = safe.origin.x + 8.0;
     self.topPill.frame = CGRectMake(pillX, safe.origin.y + 10.0, pillW, pillH);
 
     /* Keep floating mini controls cleanly above the bottom Sims 2 HUD on both iPad and iPhone. */
     CGFloat hudClear = (CGFloat)s2_touchpad_bottom_hud_clear(b.height, 0);
 
+    /* Dedicated Left / Right click capsule (opposite side from zoomPill / rotatePill). */
+    CGSize capFit = [self.clickCapsule systemLayoutSizeFittingSize:UILayoutFittingCompressedSize];
+    CGFloat cpW = MAX(146.0, capFit.width), cpH = 42.0;
+    CGFloat cpX = self.cursorOnRight ? (safe.origin.x + 14.0) : (CGRectGetMaxX(safe) - cpW - 14.0);
+    CGFloat cpY = MAX(safe.origin.y + 56.0, CGRectGetMaxY(safe) - cpH - hudClear - 8.0);
+    self.clickCapsule.frame = CGRectMake(cpX, cpY, cpW, cpH);
+
     CGFloat rpW = 92.0, rpH = 44.0;
-    CGFloat rpX = self.cursorOnRight ? (CGRectGetMaxX(safe) - rpW - 16.0) : (safe.origin.x + 16.0);
+    CGFloat rpX = self.cursorOnRight ? (CGRectGetMaxX(safe) - rpW - 14.0) : (safe.origin.x + 14.0);
     CGFloat rpY = MAX(safe.origin.y + 56.0, CGRectGetMaxY(safe) - rpH - hudClear - 8.0);
     self.rotatePill.frame = CGRectMake(rpX, rpY, rpW, rpH);
 
-    /* Minimal outer-edge pitchStrip opposite the Liquid Glass + / - Zoom pill;
-     * open area stays completely clear for 1-finger cursor and 2-finger pan, twist, and pitch. */
+    /* Minimal outer-edge pitchStrip opposite the Liquid Glass + / - Zoom pill (+ Shift pill). */
     CGFloat usableTop = safe.origin.y + 56.0;
     CGFloat usableBot = MAX(usableTop + 104.0, CGRectGetMaxY(safe) - hudClear - 12.0);
     CGFloat camMidY = (usableTop + usableBot) * 0.5;
 
     CGFloat psW = 28.0;
-    CGFloat psH = MIN(152.0, MAX(96.0, (usableBot - usableTop) * 0.52));
+    CGFloat psH = MIN(144.0, MAX(92.0, (usableBot - usableTop) * 0.50));
     CGFloat psY = camMidY - psH * 0.5;
     CGFloat psX = self.cursorOnRight ? (safe.origin.x + 12.0) : (CGRectGetMaxX(safe) - psW - 12.0);
     self.pitchStrip.frame = CGRectMake(psX, psY, psW, psH);
 
     CGFloat zpW = 44.0, zpH = 93.0;
+    CGFloat spW = 44.0, spH = 44.0;
+    CGFloat stackH = self.testingCheatsVisible ? (zpH + 8.0 + spH) : zpH;
+    CGFloat stackY = MAX(usableTop, MIN(camMidY - stackH * 0.5, usableBot - stackH));
     CGFloat zpX = self.cursorOnRight ? (CGRectGetMaxX(safe) - zpW - 12.0) : (safe.origin.x + 12.0);
-    CGFloat zpY = camMidY - zpH * 0.5;
-    self.zoomPill.frame = CGRectMake(zpX, zpY, zpW, zpH);
+    self.zoomPill.frame = CGRectMake(zpX, stackY, zpW, zpH);
+    self.shiftPill.frame = CGRectMake(zpX, stackY + zpH + 8.0, spW, spH);
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
@@ -864,11 +1069,25 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
         UIView *hit = [self.topPill hitTest:pTop withEvent:event];
         return hit ? hit : self.topPill;
     }
+    if (!self.clickCapsule.hidden && self.clickCapsule.alpha > 0.05) {
+        CGPoint pCap = [self.clickCapsule convertPoint:point fromView:self];
+        if (CGRectContainsPoint(self.clickCapsule.bounds, pCap)) {
+            UIView *hit = [self.clickCapsule hitTest:pCap withEvent:event];
+            return hit ? hit : self.clickCapsule;
+        }
+    }
     if (!self.zoomPill.hidden && self.zoomPill.alpha > 0.05) {
         CGPoint pZp = [self.zoomPill convertPoint:point fromView:self];
         if (CGRectContainsPoint(self.zoomPill.bounds, pZp)) {
             UIView *hit = [self.zoomPill hitTest:pZp withEvent:event];
             return hit ? hit : self.zoomPill;
+        }
+    }
+    if (!self.shiftPill.hidden && self.shiftPill.alpha > 0.05) {
+        CGPoint pSp = [self.shiftPill convertPoint:point fromView:self];
+        if (CGRectContainsPoint(self.shiftPill.bounds, pSp)) {
+            UIView *hit = [self.shiftPill hitTest:pSp withEvent:event];
+            return hit ? hit : self.shiftPill;
         }
     }
     CGPoint pPs = [self.pitchStrip convertPoint:point fromView:self];
@@ -983,6 +1202,29 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
     });
 }
 
+- (void)onTapModeTapped {
+    self.tapToClickEnabled = !self.tapToClickEnabled;
+    [[NSUserDefaults standardUserDefaults] setBool:self.tapToClickEnabled forKey:kSims2PrefTouchpadTapClick];
+    [self updateTapModeButtonAppearance];
+    ilog("[touchpad] tapToClickEnabled=%d", self.tapToClickEnabled ? 1 : 0);
+}
+
+- (void)onShiftPillTapped {
+    self.shiftMode = (self.shiftMode + 1) % 3;
+    [self updateShiftButtonAppearance];
+    ilog("[touchpad] shiftMode=%ld", (long)self.shiftMode);
+}
+
+- (void)onLeftClickBtnTapped {
+    if (self.onOverlayTouchBegan) self.onOverlayTouchBegan();
+    [self sendHoverThenClick:0];
+}
+
+- (void)onRightClickBtnTapped {
+    if (self.onOverlayTouchBegan) self.onOverlayTouchBegan();
+    [self sendHoverThenClick:1];
+}
+
 - (void)onSwapSideTapped {
     [self cancelPendingClicksAndTouches];
     self.cursorOnRight = !self.cursorOnRight;
@@ -1029,8 +1271,17 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
     }
 }
 
+- (void)releaseShiftKeyIfHeld {
+    self.shiftSeq++;
+    if (self.shiftKeyHeld) {
+        self.shiftKeyHeld = NO;
+        void_input_key(0x10, 0); /* VK_SHIFT up */
+    }
+}
+
 - (void)dealloc {
     [self stopZoomRepeat];
+    [self releaseShiftKeyIfHeld];
 }
 
 - (void)resetCameraSideState {
@@ -1063,6 +1314,7 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
             void_input_mouse_button(self.pendingTapBtn, 0);
         }
     }
+    [self releaseShiftKeyIfHeld];
 }
 
 - (void)fireZoomStep:(int)dir {
@@ -1131,13 +1383,22 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
         gx = (int)ux;
         gy = (int)uy;
     }
+
+    BOOL useShift = (button == 0 && self.shiftMode > 0 && !gv.virtualHoldLeftDown);
+    if (useShift && self.shiftMode == 1) {
+        self.shiftMode = 0;
+        [self updateShiftButtonAppearance];
+    }
+
     /* Keep cursor stationary at exact (gx, gy) and post hover ~18ms before click so pie menus / UI buttons never dismiss. */
     void_input_mouse_move_to(gx, gy, gx, gy);
     if (self.onCursorMoved) self.onCursorMoved();
     if (self.onCursorRipple) {
-        UIColor *rc = (button == 1)
-            ? [UIColor colorWithRed:1.00 green:0.64 blue:0.12 alpha:1.0]
-            : [UIColor colorWithRed:0.22 green:0.92 blue:0.36 alpha:1.0];
+        UIColor *rc = useShift
+            ? [UIColor colorWithRed:1.00 green:0.70 blue:0.18 alpha:1.0]
+            : ((button == 1)
+                ? [UIColor colorWithRed:1.00 green:0.64 blue:0.12 alpha:1.0]
+                : [UIColor colorWithRed:0.22 green:0.92 blue:0.36 alpha:1.0]);
         self.onCursorRipple(rc);
     }
     if (button == 0) {
@@ -1145,6 +1406,12 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
     }
 
     uint32_t seq = ++self.clickSeq;
+    uint32_t shSeq = self.shiftSeq;
+    if (useShift) {
+        shSeq = ++self.shiftSeq;
+        self.shiftKeyHeld = YES;
+        void_input_key(0x10, 1); /* VK_SHIFT down */
+    }
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         Sims2TouchpadOverlayView *ss = weakSelf;
@@ -1160,6 +1427,16 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
             ss2.pendingTapDown = NO;
             if (button == 1 || !ss2.gameView.virtualHoldLeftDown) {
                 void_input_mouse_button(button, 0);
+            }
+            if (useShift) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(24 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    Sims2TouchpadOverlayView *ss3 = weakSelf;
+                    if (!ss3 || ss3.shiftSeq != shSeq) return;
+                    if (ss3.shiftKeyHeld) {
+                        ss3.shiftKeyHeld = NO;
+                        void_input_key(0x10, 0); /* VK_SHIFT up */
+                    }
+                });
             }
         });
     });
@@ -1198,16 +1475,18 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
             self.cursorStartNs = now;
             self.cursorLastMoveNs = now;
 
-            /* Double-tap & Drag engages Left Hold cleanly at the current cursor tip (never warps!). */
-            uint64_t sinceTapMs = (self.lastCursorTapNs > 0 && now >= self.lastCursorTapNs)
-                ? ((now - self.lastCursorTapNs) / 1000000ull) : UINT64_MAX;
-            if (sinceTapMs < 280ull &&
-                hypot(pt.x - self.lastCursorTapPt.x, pt.y - self.lastCursorTapPt.y) < 28.0 &&
-                !gv.virtualHoldLeftDown) {
-                self.cursorDoubleTapHold = YES;
-                self.lastCursorTapNs = 0;
-                [self flushPendingTapDownIfNeeded];
-                [gv setVirtualHoldLeftDownState:YES];
+            /* Double-tap & Drag engages Left Hold only when Tap-to-Click is enabled (never warps!). */
+            if (self.tapToClickEnabled) {
+                uint64_t sinceTapMs = (self.lastCursorTapNs > 0 && now >= self.lastCursorTapNs)
+                    ? ((now - self.lastCursorTapNs) / 1000000ull) : UINT64_MAX;
+                if (sinceTapMs < 280ull &&
+                    hypot(pt.x - self.lastCursorTapPt.x, pt.y - self.lastCursorTapPt.y) < 28.0 &&
+                    !gv.virtualHoldLeftDown) {
+                    self.cursorDoubleTapHold = YES;
+                    self.lastCursorTapNs = 0;
+                    [self flushPendingTapDownIfNeeded];
+                    [gv setVirtualHoldLeftDownState:YES];
+                }
             }
         } else if (self.cursorTouches.count == 2 && self.cursorPrimaryTouch) {
             uint64_t heldMs = (now >= self.cursorStartNs) ? ((now - self.cursorStartNs) / 1000000ull) : 0;
@@ -1337,14 +1616,21 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
         }
     } else if (self.cursorPrimaryTouch && [ts containsObject:self.cursorPrimaryTouch]) {
         CGPoint cur = [self.cursorPrimaryTouch locationInView:self];
+        if (!self.cursorDidDrag) {
+            if (hypot(cur.x - self.cursorStartPt.x, cur.y - self.cursorStartPt.y) < 5.0) {
+                self.cursorLastPt = cur;
+                return;
+            }
+            self.cursorDidDrag = YES;
+            self.cursorLastPt = cur;
+            self.cursorLastMoveNs = now;
+            return;
+        }
         CGFloat dx = cur.x - self.cursorLastPt.x;
         CGFloat dy = cur.y - self.cursorLastPt.y;
         self.cursorLastPt = cur;
         CGFloat stepDist = hypot(dx, dy);
         self.cursorMovedTotal += stepDist;
-        if (!self.cursorDidDrag && hypot(cur.x - self.cursorStartPt.x, cur.y - self.cursorStartPt.y) >= 4.0) {
-            self.cursorDidDrag = YES;
-        }
         if (!self.guidesAmbient && self.cursorMovedTotal >= 16.0) {
             [self fadeGuidesToAmbientAnimated:YES];
         }
@@ -1407,7 +1693,7 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
             if (self.cursorTwoFinger) {
                 if (self.cursorTouches.count == 0) {
                     uint64_t elapsedMs = (now >= self.cursorTwoFingerStartNs) ? ((now - self.cursorTwoFingerStartNs) / 1000000ull) : 999;
-                    if (!self.cursorTwoFingerScrolled && elapsedMs < 280ull) {
+                    if (self.tapToClickEnabled && !self.cursorTwoFingerScrolled && elapsedMs >= 25ull && elapsedMs < 240ull) {
                         [self sendHoverThenClick:1];
                         [self pulseFingerFeedbackAt:endPt];
                     }
@@ -1423,7 +1709,8 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
                 if (self.cursorDoubleTapHold) {
                     self.cursorDoubleTapHold = NO;
                     [self.gameView setVirtualHoldLeftDownState:NO];
-                } else if (!self.cursorDidDrag && moved < 8.0 && elapsedMs < 260ull) {
+                } else if (self.tapToClickEnabled && !self.cursorDidDrag && moved < 12.0 && self.cursorMovedTotal < 12.0 &&
+                           elapsedMs >= 25ull && elapsedMs < 220ull) {
                     self.lastCursorTapNs = now;
                     self.lastCursorTapPt = endPt;
                     [self sendHoverThenClick:0];

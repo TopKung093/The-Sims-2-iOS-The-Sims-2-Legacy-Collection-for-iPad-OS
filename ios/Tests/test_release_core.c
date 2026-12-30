@@ -555,13 +555,13 @@ static void test_split_touchpad_helpers(void) {
     CHECK(s2_touchpad_point_is_cursor(600.0, 1000.0, 0, 0.60) == 0); /* swapped: right 40% = Camera */
     CHECK(s2_touchpad_point_is_cursor(10.0, 0.0, 1, 0.60) == 1);     /* zero width fallback */
 
-    /* 2. Zero-drift fixed gain (1.80x) vs smooth clamped acceleration */
-    CHECK(fabs(s2_touchpad_pointer_gain(50.0, 0) - 1.80) < 1e-6);
-    CHECK(fabs(s2_touchpad_pointer_gain(1000.0, 0) - 1.80) < 1e-6);
-    CHECK(fabs(s2_touchpad_pointer_gain(80.0, 1) - 0.92) < 1e-6);
-    CHECK(fabs(s2_touchpad_pointer_gain(900.0, 1) - 2.65) < 1e-6);
+    /* 2. Zero-drift fixed gain (1.25x) vs smooth clamped acceleration (0.75x..2.20x) */
+    CHECK(fabs(s2_touchpad_pointer_gain(50.0, 0) - 1.25) < 1e-6);
+    CHECK(fabs(s2_touchpad_pointer_gain(1000.0, 0) - 1.25) < 1e-6);
+    CHECK(fabs(s2_touchpad_pointer_gain(80.0, 1) - 0.75) < 1e-6);
+    CHECK(fabs(s2_touchpad_pointer_gain(900.0, 1) - 2.20) < 1e-6);
     double midGain = s2_touchpad_pointer_gain(450.0, 1);
-    CHECK(midGain > 0.92 && midGain < 2.65);
+    CHECK(midGain > 0.75 && midGain < 2.20);
 
     /* 3. Symmetric relative delta-to-game-pixel mapping (zero diagonal skew across aspect modes) */
     double gx = 0.0, gy = 0.0;
@@ -578,12 +578,26 @@ static void test_split_touchpad_helpers(void) {
     s2_touchpad_rel_delta_to_game(10.0, 10.0, 0.0, 1024.0, 2732, 2048, 1.80, &gx, &gy);
     CHECK(gx == 0.0 && gy == 0.0);
 
-    /* 4. 2nd-finger classification on Cursor side (Right Click vs Rotate Tap vs Ignore) */
-    CHECK(s2_touchpad_classify_second_finger(0, 40, 2.0) == S2_TP_SECOND_TWO_FINGER);  /* simultaneous -> R-click/scroll */
-    CHECK(s2_touchpad_classify_second_finger(1, 50, 3.0) == S2_TP_SECOND_TWO_FINGER);  /* simultaneous even when holding -> R-click */
-    CHECK(s2_touchpad_classify_second_finger(1, 200, 3.0) == S2_TP_SECOND_ROTATE_TAP); /* held >=150ms + holding -> rotate */
-    CHECK(s2_touchpad_classify_second_finger(1, 80, 15.0) == S2_TP_SECOND_ROTATE_TAP); /* dragged >=10pt + holding -> rotate */
-    CHECK(s2_touchpad_classify_second_finger(0, 220, 18.0) == S2_TP_SECOND_IGNORE);    /* mid-drag not holding -> ignore */
+    /* 4. 2nd-finger classification (relaxed camera gesture vs object rotate tap vs active drag ignore) */
+    CHECK(s2_touchpad_classify_second_finger(0, 40, 2.0) == S2_TP_SECOND_TWO_FINGER);   /* simultaneous -> cam2/R-click */
+    CHECK(s2_touchpad_classify_second_finger(0, 320, 6.0) == S2_TP_SECOND_TWO_FINGER);  /* rested 1st finger -> still cam2! */
+    CHECK(s2_touchpad_classify_second_finger(1, 50, 3.0) == S2_TP_SECOND_TWO_FINGER);   /* simultaneous holding -> cam2 */
+    CHECK(s2_touchpad_classify_second_finger(1, 200, 3.0) == S2_TP_SECOND_ROTATE_TAP);  /* held >=180ms + holding -> rotate */
+    CHECK(s2_touchpad_classify_second_finger(1, 80, 15.0) == S2_TP_SECOND_ROTATE_TAP);  /* dragged >=12pt + holding -> rotate */
+    CHECK(s2_touchpad_classify_second_finger(0, 220, 26.0) == S2_TP_SECOND_IGNORE);     /* active cursor drag -> ignore */
+
+    /* 4b. testingCheatsEnabled cheat console command parser */
+    CHECK(s2_cheat_parse_testing_cheats("boolProp testingCheatsEnabled true") == 1);
+    CHECK(s2_cheat_parse_testing_cheats("  BOOLPROP   TESTINGCHEATSENABLED   TRUE ") == 1);
+    CHECK(s2_cheat_parse_testing_cheats("testingcheatsenabled 1") == 1);
+    CHECK(s2_cheat_parse_testing_cheats("boolprop testingcheatsenabled on") == 1);
+    CHECK(s2_cheat_parse_testing_cheats("boolProp testingCheatsEnabled false") == 0);
+    CHECK(s2_cheat_parse_testing_cheats("testingcheatsenabled 0") == 0);
+    CHECK(s2_cheat_parse_testing_cheats("boolProp testingCheatsEnabled off") == 0);
+    CHECK(s2_cheat_parse_testing_cheats("motherlode") == -1);
+    CHECK(s2_cheat_parse_testing_cheats("boolProp snapObjectsToGrid false") == -1);
+    CHECK(s2_cheat_parse_testing_cheats("testingcheatsenabled") == -1);
+    CHECK(s2_cheat_parse_testing_cheats(NULL) == -1);
 
     /* 5. 2-finger camera pinch vs twist separation (close span, wide iPad span, heavy thumb arc) */
     CHECK(s2_touchpad_classify_cam2(220.0, 200.0, 0.105, 0.0, 0.0, 8.0, -8.0) == S2_TP_CAM2_PINCH);  /* wide pinch + 6° tilt */

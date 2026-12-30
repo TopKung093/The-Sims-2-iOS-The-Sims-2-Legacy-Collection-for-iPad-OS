@@ -168,6 +168,12 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @property (nonatomic, assign) uint32_t pendingAutoRightUpSeq;
 @property (nonatomic, assign) BOOL virtualHoldLeftDown;
 @property (nonatomic, assign) BOOL touchpadModeActive;
+@property (nonatomic, assign) BOOL testingCheatsEnabled;
+@property (nonatomic, copy) void (^onTestingCheatsChanged)(BOOL enabled);
+@property (nonatomic, assign) uint32_t longPressShiftSeq;
+@property (nonatomic, assign) BOOL longPressShiftFired;
+@property (nonatomic, assign) uint32_t shiftClickSeq;
+@property (nonatomic, assign) BOOL shiftKeyHeldByDirect;
 @property (nonatomic, assign) BOOL hasSavedDirectUiCursor;
 @property (nonatomic, assign) int savedDirectCursorX;
 @property (nonatomic, assign) int savedDirectCursorY;
@@ -327,8 +333,21 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     [self updateCheatPreviewLabel];
 }
 
+- (void)evaluateCheatCommand:(NSString *)raw {
+    if (!raw || raw.length == 0) return;
+    int parsed = s2_cheat_parse_testing_cheats(raw.UTF8String);
+    if (parsed == 0 || parsed == 1) {
+        BOOL enabled = (parsed == 1);
+        self.testingCheatsEnabled = enabled;
+        [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:@"s2_ios_testing_cheats_v1"];
+        ilog("[cheat] testingCheatsEnabled=%d", enabled ? 1 : 0);
+        if (self.onTestingCheatsChanged) self.onTestingCheatsChanged(enabled);
+    }
+}
+
 - (void)onAccessorySend {
     self.cheatReturnPressed = YES;
+    [self evaluateCheatCommand:self.cheatBuffer];
     pulse_key(0x0D);
     [self clearCheatPreview];
 }
@@ -346,6 +365,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         unichar ch = [text characterAtIndex:i];
         if (ch == '\n' || ch == '\r') {
             self.cheatReturnPressed = YES;
+            [self evaluateCheatCommand:self.cheatBuffer];
             pulse_key(0x0D);
             [self clearCheatPreview];
         } else {
@@ -613,6 +633,73 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
 }
 
+- (void)releaseDirectShiftIfHeld {
+    self.shiftClickSeq++;
+    if (self.shiftKeyHeldByDirect) {
+        self.shiftKeyHeldByDirect = NO;
+        void_input_key(0x10, 0); /* VK_SHIFT up */
+    }
+}
+
+- (void)pulseLongPressShiftRingAt:(CGPoint)pt {
+    UIColor *gold = [UIColor colorWithRed:1.00 green:0.70 blue:0.18 alpha:1.0];
+    CAShapeLayer *ring = [CAShapeLayer layer];
+    ring.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(-24, -24, 48, 48)].CGPath;
+    ring.position = pt;
+    ring.fillColor = [gold colorWithAlphaComponent:0.18].CGColor;
+    ring.strokeColor = [gold colorWithAlphaComponent:0.95].CGColor;
+    ring.lineWidth = 2.4;
+    [self.layer addSublayer:ring];
+
+    CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    scale.fromValue = @(0.55);
+    scale.toValue = @(1.55);
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @(1.0);
+    fade.toValue = @(0.0);
+    CAAnimationGroup *grp = [CAAnimationGroup animation];
+    grp.animations = @[scale, fade];
+    grp.duration = 0.36;
+    grp.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    grp.fillMode = kCAFillModeForwards;
+    grp.removedOnCompletion = NO;
+    [ring addAnimation:grp forKey:@"longPressShiftRing"];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        [ring removeFromSuperlayer];
+    });
+}
+
+- (void)sendShiftLeftClickAt:(CGPoint)pt {
+    [self flushPendingAutoButtonUps];
+    [self releaseDirectShiftIfHeld];
+    [self warpCursorTo:pt];
+    uint32_t seq = ++self.shiftClickSeq;
+    self.shiftKeyHeldByDirect = YES;
+    void_input_key(0x10, 1); /* VK_SHIFT down */
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        Sims2MetalView *ss = weakSelf;
+        if (!ss || ss.shiftClickSeq != seq) return;
+        void_input_mouse_button(0, 1);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            Sims2MetalView *ss2 = weakSelf;
+            if (!ss2 || ss2.shiftClickSeq != seq) return;
+            if (!ss2.virtualHoldLeftDown) {
+                void_input_mouse_button(0, 0);
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(24 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                Sims2MetalView *ss3 = weakSelf;
+                if (!ss3 || ss3.shiftClickSeq != seq) return;
+                if (ss3.shiftKeyHeldByDirect) {
+                    ss3.shiftKeyHeldByDirect = NO;
+                    void_input_key(0x10, 0); /* VK_SHIFT up */
+                }
+            });
+        });
+    });
+}
+
 - (void)sendTrackedLeftClickAt:(CGPoint)pt releaseAfterMs:(int64_t)ms {
     [self flushPendingAutoButtonUps];
     [self warpCursorTo:pt];
@@ -668,6 +755,9 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 
 - (void)resetTouchState {
     self.touchSeq++;
+    self.longPressShiftSeq++;
+    self.longPressShiftFired = NO;
+    [self releaseDirectShiftIfHeld];
     [self releasePendingPickupClickIfNeeded];
     [self flushPendingAutoButtonUps];
     if (self.pointerButtonDown) {
@@ -898,7 +988,10 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             if (!pr.key) continue;
             uint32_t vk = hid_to_vk(pr.key.keyCode);
             if (vk) {
-                if (vk == 0x0D) self.cheatReturnPressed = YES;
+                if (vk == 0x0D) {
+                    self.cheatReturnPressed = YES;
+                    [self evaluateCheatCommand:self.cheatBuffer];
+                }
                 void_input_key(vk, 1);
                 handled = YES;
             }
@@ -931,6 +1024,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     if (self.onCanvasTouchBegan) self.onCanvasTouchBegan();
     [self syncInventoryBuyLikeMode];
     self.touchSeq++;
+    self.longPressShiftSeq++;
+    self.longPressShiftFired = NO;
     if (@available(iOS 13.4, *)) {
         UITouch *ptTouch = [ts anyObject];
         if (ptTouch && ptTouch.type == UITouchTypeIndirectPointer) {
@@ -1122,18 +1217,45 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         });
     }
     int curTool = s2_touch_tool();
-    BOOL allowAutoDrag = !placementMode || (curTool == 3 || curTool == 4 || curTool == 5 || curTool == 7);
-    if (allowAutoDrag) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            int laterTool = s2_touch_tool();
-            BOOL laterAllow = !is_object_placement_mode() || (laterTool == 3 || laterTool == 4 || laterTool == 5 || laterTool == 7);
-            if (self.touchSeq == seq && laterAllow && !self.multiTouchActive && !self.draggingLeft && !self.pan1Engaged &&
-                !self.rot2Engaged && !self.tilt2Engaged) {
-                [self warpCursorTo:self.startPt];
-                void_input_mouse_button(0, 1);
-                self.draggingLeft = YES;
+    BOOL canLongPressShift = !self.touchpadModeActive && self.testingCheatsEnabled && is_live_mode() &&
+                             !placementMode && curTool != 8 && !is_holding_object() &&
+                             !is_inventory_buy_like_mode() && !self.catalogRegionTouch;
+    if (canLongPressShift) {
+        uint32_t lpSeq = self.longPressShiftSeq;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(450 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            Sims2MetalView *ss = weakSelf;
+            if (!ss || ss.longPressShiftSeq != lpSeq || ss.touchSeq != seq || ss.primaryDragTouch != t) return;
+            if (ss.touchpadModeActive || !ss.testingCheatsEnabled || !is_live_mode() ||
+                ss.multiTouchActive || ss.pan1Engaged || ss.rot2Engaged || ss.tilt2Engaged ||
+                ss.draggingLeft || is_holding_object() || is_object_placement_mode() ||
+                is_inventory_buy_like_mode() || s2_touch_tool() == 8) {
+                return;
             }
+            if (hypot(ss.lastTouchPt.x - ss.startPt.x, ss.lastTouchPt.y - ss.startPt.y) >= 10.0) {
+                return;
+            }
+            ss.longPressShiftFired = YES;
+            UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+            [h impactOccurred];
+            [ss pulseLongPressShiftRingAt:ss.startPt];
+            [ss sendShiftLeftClickAt:ss.startPt];
+            ilog("[cheat] direct long-press Shift+click fired");
         });
+    } else {
+        BOOL allowAutoDrag = !placementMode || (curTool == 3 || curTool == 4 || curTool == 5 || curTool == 7);
+        if (allowAutoDrag) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                int laterTool = s2_touch_tool();
+                BOOL laterAllow = !is_object_placement_mode() || (laterTool == 3 || laterTool == 4 || laterTool == 5 || laterTool == 7);
+                if (self.touchSeq == seq && laterAllow && !self.multiTouchActive && !self.draggingLeft && !self.pan1Engaged &&
+                    !self.rot2Engaged && !self.tilt2Engaged) {
+                    [self warpCursorTo:self.startPt];
+                    void_input_mouse_button(0, 1);
+                    self.draggingLeft = YES;
+                }
+            });
+        }
     }
 }
 
@@ -1395,6 +1517,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     atomic_store(&g_preview_touch_state, void_monotonic_ns() & ~UINT64_C(1));
     self.touchSeq++;
+    self.longPressShiftSeq++;
     if (self.pointerButtonDown) {
         UITouch *ptTouch = [ts anyObject];
         if (ptTouch) [self warpCursorTo:[ptTouch locationInView:self]];
@@ -1529,6 +1652,11 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     self.rot2Used = NO;
     UITouch *t = self.primaryDragTouch ? self.primaryDragTouch : [ts anyObject];
     self.primaryDragTouch = nil;
+    if (self.longPressShiftFired) {
+        self.longPressShiftFired = NO;
+        self.pendingInvTapSeq = 0;
+        return;
+    }
     CGPoint pt = t ? [t locationInView:self] : self.startPt;
     CGFloat moved = hypot(pt.x - self.startPt.x, pt.y - self.startPt.y);
     if (self.topEdgeGuardTouch) {
