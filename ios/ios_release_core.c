@@ -817,3 +817,95 @@ int s2_touchpad_is_bottom_hud_passthrough(double y,
     if (top_y < view_h * 0.50) top_y = view_h * 0.50;
     return (y >= top_y && y <= view_h) ? 1 : 0;
 }
+
+void s2_ui_rect_reset(s2_ui_rect_snapshot_t *snap, int game_w, int game_h, int valid, int full_ui) {
+    if (!snap) return;
+    snap->count = 0;
+    snap->valid = valid ? 1 : 0;
+    snap->full_ui = full_ui ? 1 : 0;
+    snap->game_w = game_w > 0 ? game_w : 0;
+    snap->game_h = game_h > 0 ? game_h : 0;
+}
+
+static int64_t s2_rect_area(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+    if (x1 <= x0 || y1 <= y0) return 0;
+    return (int64_t)(x1 - x0) * (int64_t)(y1 - y0);
+}
+
+void s2_ui_rect_add_merged(s2_ui_rect_snapshot_t *snap,
+                           int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                           int32_t pad) {
+    if (!snap || x1 <= x0 || y1 <= y0) return;
+    if (pad < 0) pad = 0;
+    int64_t nx0 = (int64_t)x0 - pad;
+    int64_t ny0 = (int64_t)y0 - pad;
+    int64_t nx1 = (int64_t)x1 + pad;
+    int64_t ny1 = (int64_t)y1 + pad;
+    if (snap->game_w > 0) {
+        if (nx0 < 0) nx0 = 0;
+        if (nx1 > snap->game_w) nx1 = snap->game_w;
+    }
+    if (snap->game_h > 0) {
+        if (ny0 < 0) ny0 = 0;
+        if (ny1 > snap->game_h) ny1 = snap->game_h;
+    }
+    if (nx1 <= nx0 || ny1 <= ny0) return;
+    int32_t rx0 = (int32_t)nx0, ry0 = (int32_t)ny0, rx1 = (int32_t)nx1, ry1 = (int32_t)ny1;
+
+    for (int i = 0; i < snap->count; ++i) {
+        s2_ui_rect_t *e = &snap->rects[i];
+        /* Already fully covered by an existing UI rect. */
+        if (rx0 >= e->x0 && ry0 >= e->y0 && rx1 <= e->x1 && ry1 <= e->y1) return;
+        /* Merge only same-row or same-column touching strips to avoid L-shape world bloat. */
+        int same_row = (abs(e->y0 - ry0) <= 6) && (abs(e->y1 - ry1) <= 6) &&
+                       (rx0 <= e->x1 + 2) && (rx1 >= e->x0 - 2);
+        int same_col = (abs(e->x0 - rx0) <= 6) && (abs(e->x1 - rx1) <= 6) &&
+                       (ry0 <= e->y1 + 2) && (ry1 >= e->y0 - 2);
+        if (same_row || same_col) {
+            if (rx0 < e->x0) e->x0 = rx0;
+            if (ry0 < e->y0) e->y0 = ry0;
+            if (rx1 > e->x1) e->x1 = rx1;
+            if (ry1 > e->y1) e->y1 = ry1;
+            return;
+        }
+    }
+    if (snap->count < S2_UI_RECT_MAX) {
+        snap->rects[snap->count].x0 = rx0;
+        snap->rects[snap->count].y0 = ry0;
+        snap->rects[snap->count].x1 = rx1;
+        snap->rects[snap->count].y1 = ry1;
+        snap->count++;
+        return;
+    }
+    /* Capacity fallback: merge into existing rect with smallest added bounding area. */
+    int best = -1;
+    int64_t best_add = INT64_MAX;
+    for (int i = 0; i < snap->count; ++i) {
+        const s2_ui_rect_t *e = &snap->rects[i];
+        int32_t ux0 = e->x0 < rx0 ? e->x0 : rx0;
+        int32_t uy0 = e->y0 < ry0 ? e->y0 : ry0;
+        int32_t ux1 = e->x1 > rx1 ? e->x1 : rx1;
+        int32_t uy1 = e->y1 > ry1 ? e->y1 : ry1;
+        int64_t add = s2_rect_area(ux0, uy0, ux1, uy1) - s2_rect_area(e->x0, e->y0, e->x1, e->y1);
+        if (add < best_add) { best_add = add; best = i; }
+    }
+    if (best >= 0) {
+        s2_ui_rect_t *e = &snap->rects[best];
+        if (rx0 < e->x0) e->x0 = rx0;
+        if (ry0 < e->y0) e->y0 = ry0;
+        if (rx1 > e->x1) e->x1 = rx1;
+        if (ry1 > e->y1) e->y1 = ry1;
+    }
+}
+
+int s2_ui_rect_hit_test(const s2_ui_rect_snapshot_t *snap, int gx, int gy) {
+    if (!snap || !snap->valid) return 0;
+    if (snap->full_ui) return 1;
+    if (snap->game_w > 0 && (gx < 0 || gx >= snap->game_w)) return 0;
+    if (snap->game_h > 0 && (gy < 0 || gy >= snap->game_h)) return 0;
+    for (int i = 0; i < snap->count; ++i) {
+        const s2_ui_rect_t *r = &snap->rects[i];
+        if (gx >= r->x0 && gx < r->x1 && gy >= r->y0 && gy < r->y1) return 1;
+    }
+    return 0;
+}

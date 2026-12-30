@@ -10,6 +10,9 @@
 #include <time.h>
 #include <stdatomic.h>
 #include <math.h>
+#ifdef __APPLE__
+#include "../../ios/ios_release_core.h"
+#endif
 
 /* Production Castaway builds ship the camera adapter. Host review fixtures
  * define S2_CS_CAMERA_REVIEW themselves and keep the closed grant. */
@@ -2772,6 +2775,193 @@ static int touch_inventory_holding(uint32_t tool)
     }
     return saw_empty ? 0 : -1;
 }
+
+static pthread_mutex_t ios_ui_rects_lock = PTHREAD_MUTEX_INITIALIZER;
+static s2_ui_rect_snapshot_t ios_ui_rects_pub;
+static uint64_t ios_ui_rects_last_ns = 0;
+static unsigned ios_ui_rects_last_ctx = ~0u, ios_ui_rects_last_epoch = ~0u;
+static double ios_ui_rects_last_factor = -1.0;
+
+static void s2_ios_ui_rects_clear(void)
+{
+    pthread_mutex_lock(&ios_ui_rects_lock);
+    s2_ui_rect_reset(&ios_ui_rects_pub, 0, 0, 0, 0);
+    pthread_mutex_unlock(&ios_ui_rects_lock);
+    ios_ui_rects_last_ctx = ~0u;
+}
+
+static int s2_ios_has_interactive_proc(uint32_t w)
+{
+    uint32_t head = MEM32(w + 0xA0);
+    if (!head || !void_vm_readable(head, 4)) return 0;
+    uint32_t node = MEM32(head);
+    for (unsigned n = 0; node && node != head && n < 16 && void_vm_readable(node, 12); ++n) {
+        const char *proc = touch_type(MEM32(node + 8));
+        if (proc[0]) {
+            if (touch_drag_proc(proc)) return 1;
+            if (strstr(proc, "cTSWinProc") && strstr(proc, "Catalog")) return 1;
+            if (strstr(proc, "cTSWinProc") && strstr(proc, "Inventory") &&
+                (strstr(proc, "Thumb") || strstr(proc, "Item") || strstr(proc, "Slot") || strstr(proc, "Object")))
+                return 1;
+        }
+        node = MEM32(node);
+    }
+    return 0;
+}
+
+static void s2_ios_ui_rects_add_win(s2_ui_rect_snapshot_t *snap, uint32_t w, double factor,
+                                    int32_t root_w, int32_t root_h, int32_t pad)
+{
+    int32_t l = (int32_t)MEM32(w + 0x24), t = (int32_t)MEM32(w + 0x28);
+    int32_t r = (int32_t)MEM32(w + 0x2C), b = (int32_t)MEM32(w + 0x30);
+    if (r <= l || b <= t || r - l > root_w || b - t > root_h) return;
+    int32_t x0 = (int32_t)floor((double)l * factor);
+    int32_t y0 = (int32_t)floor((double)t * factor);
+    int32_t x1 = (int32_t)ceil((double)r * factor);
+    int32_t y1 = (int32_t)ceil((double)b * factor);
+    s2_ui_rect_add_merged(snap, x0, y0, x1, y1, pad);
+}
+
+static void s2_ios_ui_rects_pump(unsigned cur_ctx)
+{
+    uint32_t manager = win_manager;
+    if (!manager || win_manager_thread != void_thread_id() || !void_vm_readable(manager, 0x48)) {
+        s2_ios_ui_rects_clear();
+        return;
+    }
+    uint32_t root = MEM32(manager + 0x44);
+    if (!root || !void_vm_readable(root, 0xEC)) {
+        s2_ios_ui_rects_clear();
+        return;
+    }
+    unsigned epoch = s2_touch_layout_epoch();
+    double factor = s2_ui_factor();
+    if (factor < 1.0) factor = 1.0;
+    uint64_t now_ns = void_monotonic_ns();
+    int state_changed = (cur_ctx != ios_ui_rects_last_ctx) ||
+                        (epoch != ios_ui_rects_last_epoch) ||
+                        (fabs(factor - ios_ui_rects_last_factor) > 1e-4);
+    if (!state_changed && ios_ui_rects_last_ns != 0 &&
+        (now_ns >= ios_ui_rects_last_ns) && (now_ns - ios_ui_rects_last_ns) < 60000000ull) {
+        return;
+    }
+    ios_ui_rects_last_ns = now_ns;
+    ios_ui_rects_last_ctx = cur_ctx;
+    ios_ui_rects_last_epoch = epoch;
+    ios_ui_rects_last_factor = factor;
+
+    int gw = 0, gh = 0;
+    void_input_screen_size(&gw, &gh);
+    int32_t root_w = (int32_t)MEM32(root + 0x2C), root_h = (int32_t)MEM32(root + 0x30);
+    s2_ui_rect_snapshot_t tmp;
+    if (gw <= 0 || gh <= 0 || root_w <= 0 || root_h <= 0) {
+        s2_ui_rect_reset(&tmp, 0, 0, 0, 0);
+        pthread_mutex_lock(&ios_ui_rects_lock);
+        ios_ui_rects_pub = tmp;
+        pthread_mutex_unlock(&ios_ui_rects_lock);
+        return;
+    }
+    if (cur_ctx & S2_TOUCH_LOADING) {
+        s2_ui_rect_reset(&tmp, gw, gh, 1, 0);
+        pthread_mutex_lock(&ios_ui_rects_lock);
+        ios_ui_rects_pub = tmp;
+        pthread_mutex_unlock(&ios_ui_rects_lock);
+        return;
+    }
+    unsigned mode = cur_ctx & ~S2_TOUCH_FOCUSED_TEXT;
+    if (mode == S2_TOUCH_CHOOSER) {
+        s2_ui_rect_reset(&tmp, gw, gh, 1, 1);
+        pthread_mutex_lock(&ios_ui_rects_lock);
+        ios_ui_rects_pub = tmp;
+        pthread_mutex_unlock(&ios_ui_rects_lock);
+        return;
+    }
+
+    s2_ui_rect_reset(&tmp, gw, gh, 1, 0);
+    int32_t btn_pad = (int32_t)(5.0 * factor + 0.5);
+    int32_t proc_pad = (int32_t)(2.0 * factor + 0.5);
+    int32_t pie_pad = (int32_t)(8.0 * factor + 0.5);
+
+    uint32_t modal = s2_touch_modal_window();
+    if (modal && modal != root && modal != scene_window && void_vm_readable(modal, 0xEC) &&
+        MEM32(modal + 4) == manager && (MEM32(modal + 0xE8) & 1u)) {
+        int32_t mw = (int32_t)MEM32(modal + 0x2C) - (int32_t)MEM32(modal + 0x24);
+        int32_t mh = (int32_t)MEM32(modal + 0x30) - (int32_t)MEM32(modal + 0x28);
+        if (mw > 0 && mh > 0 && ((int64_t)mw * 100 < (int64_t)root_w * 96 || (int64_t)mh * 100 < (int64_t)root_h * 96)) {
+            s2_ios_ui_rects_add_win(&tmp, modal, factor, root_w, root_h, 0);
+        }
+    }
+
+    uint32_t stack[512] = { root };
+    unsigned pending = 1, visited = 0;
+    while (pending && ++visited <= 2048) {
+        uint32_t w = stack[--pending];
+        if (!void_vm_readable(w, 0xEC) || MEM32(w + 4) != manager) continue;
+        uint32_t fl = MEM32(w + 0xE8);
+        if (!(fl & 1u)) continue;
+        uint32_t vt = MEM32(w);
+
+        /* Always recurse into visible children (even for root, scene_window, and transparent HUD wrappers). */
+        uint32_t list = MEM32(w + 0x54);
+        if (list && void_vm_readable(list, 12)) {
+            uint32_t head = MEM32(list);
+            uint32_t node = (head && void_vm_readable(head, 12)) ? MEM32(head) : 0;
+            for (unsigned n = 0; node && node != head && n < 512 && void_vm_readable(node, 12); ++n) {
+                uint32_t child = MEM32(node + 8);
+                if (child && void_vm_readable(child, 0xEC) && MEM32(child + 0x58) == w && pending < 512) {
+                    stack[pending++] = child;
+                }
+                node = MEM32(node);
+            }
+        }
+
+        if (w == root || w == scene_window) continue;
+        if (vt == 0xA0DDA24Cu && (fl & 3u) == 3u) {
+            s2_ios_ui_rects_add_win(&tmp, w, factor, root_w, root_h, pie_pad);
+            continue;
+        }
+        if ((fl & 0x200000u) || vt == 0xA0DE3704u || touch_live_hud_background(w)) continue;
+        int32_t wl = (int32_t)MEM32(w + 0x24), wt = (int32_t)MEM32(w + 0x28);
+        int32_t wr = (int32_t)MEM32(w + 0x2C), wb = (int32_t)MEM32(w + 0x30);
+        int32_t ww = wr - wl, wh = wb - wt;
+        if (ww <= 0 || wh <= 0 || ww > root_w || wh > root_h) continue;
+        if ((int64_t)ww * 100 >= (int64_t)root_w * 65 && (int64_t)wh * 100 >= (int64_t)root_h * 50) continue;
+
+        if (vt == 0xA0E53EECu && (fl & 3u) == 3u) {
+            s2_ios_ui_rects_add_win(&tmp, w, factor, root_w, root_h, btn_pad);
+            continue;
+        }
+        const char *type = touch_type(w);
+        if (!type[0] || !strcmp(type, ".?AVcTSWinSceneGraph@@") ||
+            !strcmp(type, ".?AVcTSWinGenTransp@@") ||
+            !strcmp(type, ".?AVcTSWinMultiIconCalloutBox@@")) continue;
+
+        if ((!strcmp(type, ".?AVcGZWinBtn@@") && (fl & 2u)) ||
+            strstr(type, "cGZWinSlider@@") || strstr(type, "cGZWinScrollbar") ||
+            strstr(type, "cGZWinSpinner@@") ||
+            !strcmp(type, ".?AVcGZWinTextEdit@@") || !strcmp(type, ".?AVcGZWinLineInput@@")) {
+            s2_ios_ui_rects_add_win(&tmp, w, factor, root_w, root_h, btn_pad);
+        } else if (strstr(type, "cGZWinGrid@@") || strstr(type, "cGZWinListBox@@") ||
+                   strstr(type, "cGZWinTreeView") || !strcmp(type, ".?AVcTSWinListBox@@") ||
+                   touch_bound_catalog_proc(w) || touch_town_catalog_proc(w)) {
+            s2_ios_ui_rects_add_win(&tmp, w, factor, root_w, root_h, 0);
+        } else if (s2_ios_has_interactive_proc(w)) {
+            s2_ios_ui_rects_add_win(&tmp, w, factor, root_w, root_h, proc_pad);
+        }
+    }
+
+    pthread_mutex_lock(&ios_ui_rects_lock);
+    ios_ui_rects_pub = tmp;
+    pthread_mutex_unlock(&ios_ui_rects_lock);
+}
+
+int s2_ios_point_hits_game_ui(int gx, int gy)
+{
+    pthread_mutex_lock(&ios_ui_rects_lock);
+    int hit = s2_ui_rect_hit_test(&ios_ui_rects_pub, gx, gy);
+    pthread_mutex_unlock(&ios_ui_rects_lock);
+    return hit;
+}
 #endif
 
 /* Scene hit is tool slot 29 (0xA078D789) on these vtables. Buy/Build scan only the empty Hand and the sledgehammer. */
@@ -3600,7 +3790,12 @@ void s2_touch_pump(void)
         return;
     }
 #endif
-    if (!win_manager) { atomic_store(&shown_height_tool, 0); atomic_store(&shown_cost, -1); atomic_store(&shown_tool, 0); atomic_store(&shown_fill_kind, 0); s2_touch_input_context(0); return; }
+    if (!win_manager) {
+#ifdef __APPLE__
+        s2_ios_ui_rects_clear();
+#endif
+        atomic_store(&shown_height_tool, 0); atomic_store(&shown_cost, -1); atomic_store(&shown_tool, 0); atomic_store(&shown_fill_kind, 0); s2_touch_input_context(0); return;
+    }
     if (win_manager_thread != void_thread_id()) return;
 #ifdef VOID_ANDROID_APP
     s2_world_label_install();
@@ -3623,6 +3818,9 @@ void s2_touch_pump(void)
 #endif
     else if(touch_town_navigation()) input |= S2_TOUCH_TOWN;
     s2_touch_input_context(input);
+#ifdef __APPLE__
+    s2_ios_ui_rects_pump(s2_touch_context());
+#endif
 #ifdef __ANDROID__
     if (s2_touch_context() & (S2_TOUCH_TOWN | S2_TOUCH_LIVE | S2_TOUCH_BUY | S2_TOUCH_BUILD))
         s2_cheats_sample_testing();

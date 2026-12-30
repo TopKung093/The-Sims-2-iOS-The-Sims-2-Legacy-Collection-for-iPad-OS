@@ -36,6 +36,7 @@ void s2_ios_framegen_set_display_hz(int hz);
 void s2_ios_framegen_set_active(int active);
 int s2_ios_framegen_supported(void);
 int s2_ios_inv_tool_holding(void);
+int s2_ios_point_hits_game_ui(int gx, int gy);
 extern const char *void_command_line;
 
 static CAMetalLayer *g_metal_layer = nil;

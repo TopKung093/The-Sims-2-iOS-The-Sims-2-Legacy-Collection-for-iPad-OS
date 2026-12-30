@@ -208,6 +208,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 - (void)resetTouchState;
 - (void)syncInventoryBuyLikeMode;
 - (CGPoint)normPoint:(CGPoint)pt;
+- (void)mapPoint:(CGPoint)pt toX:(int *)gx y:(int *)gy;
+- (BOOL)isPointInsideGameViewport:(CGPoint)pt;
 - (BOOL)isEffectivelyHoldingInventoryObject;
 - (BOOL)isHoldingAnyObject;
 - (BOOL)isObjectPlacementModeActive;
@@ -481,6 +483,14 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     int sw = 0, sh = 0; void_input_screen_size(&sw, &sh);
     if (sw <= 0) sw = g_native_w; if (sh <= 0) sh = g_native_h;
     s2_ios_map_touch_to_game(pt.x, pt.y, self.bounds.size.width, self.bounds.size.height, sw, sh, gx, gy);
+}
+
+- (BOOL)isPointInsideGameViewport:(CGPoint)pt {
+    int sw = 0, sh = 0; void_input_screen_size(&sw, &sh);
+    if (sw <= 0) sw = g_native_w; if (sh <= 0) sh = g_native_h;
+    if (sw <= 0 || sh <= 0) return NO;
+    CGRect vp = [self fittedViewportRectForGameW:sw h:sh];
+    return CGRectContainsPoint(vp, pt);
 }
 
 - (void)warpCursorTo:(CGPoint)pt {

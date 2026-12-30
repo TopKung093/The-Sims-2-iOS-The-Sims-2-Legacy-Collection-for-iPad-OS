@@ -299,6 +299,28 @@ int s2_touchpad_is_bottom_hud_passthrough(double y,
                                           double safe_max_y,
                                           int placement_catalog_mode);
 
+/* Compact snapshot of real interactive Sims 2 UI rectangles in game pixels. */
+#define S2_UI_RECT_MAX 128
+
+typedef struct {
+    int32_t x0, y0, x1, y1; /* half-open [x0, x1) x [y0, y1) */
+} s2_ui_rect_t;
+
+typedef struct {
+    s2_ui_rect_t rects[S2_UI_RECT_MAX];
+    int count;
+    int valid;    /* 1 once populated from the live game UI tree */
+    int full_ui;  /* 1 for full-screen non-world menus (e.g., chooser) */
+    int game_w;
+    int game_h;
+} s2_ui_rect_snapshot_t;
+
+void s2_ui_rect_reset(s2_ui_rect_snapshot_t *snap, int game_w, int game_h, int valid, int full_ui);
+void s2_ui_rect_add_merged(s2_ui_rect_snapshot_t *snap,
+                           int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                           int32_t pad);
+int s2_ui_rect_hit_test(const s2_ui_rect_snapshot_t *snap, int gx, int gy);
+
 #ifdef __cplusplus
 }
 #endif
