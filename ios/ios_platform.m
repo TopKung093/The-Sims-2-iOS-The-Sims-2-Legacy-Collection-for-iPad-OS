@@ -510,18 +510,22 @@ static void start_game_once(void) {
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeTop | UIRectEdgeBottom; }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b { (void)a; (void)b; return YES; }
 
+static UIColor *s2_toolbar_emerald(void) {
+    return [UIColor colorWithRed:74.0/255.0 green:222.0/255.0 blue:128.0/255.0 alpha:1.0];
+}
+
 - (UIButton *)makeToolbarIconBtn:(NSString *)symbolName accessibilityLabel:(NSString *)label tag:(NSInteger)tag {
     UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
     cfg.title = nil;
     cfg.image = [UIImage systemImageNamed:symbolName];
-    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
-    cfg.baseForegroundColor = [UIColor whiteColor];
+    cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightMedium];
+    cfg.baseForegroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.80];
     cfg.contentInsets = NSDirectionalEdgeInsetsZero;
     cfg.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    cfg.background.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10];
+    cfg.background.backgroundColor = [UIColor clearColor];
     cfg.background.cornerRadius = 11.0;
     cfg.background.strokeWidth = 0.75;
-    cfg.background.strokeColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18];
+    cfg.background.strokeColor = [UIColor clearColor];
 
     UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
     b.accessibilityLabel = label;
@@ -536,54 +540,55 @@ static void start_game_once(void) {
     UIButtonConfiguration *cfg = [btn.configuration copy];
     if (!cfg) return;
     cfg.title = nil;
-    cfg.baseForegroundColor = active ? [UIColor whiteColor] : [[UIColor whiteColor] colorWithAlphaComponent:0.92];
+    cfg.baseForegroundColor = active ? tint : [[UIColor whiteColor] colorWithAlphaComponent:0.80];
     cfg.background.backgroundColor = active
-        ? [tint colorWithAlphaComponent:0.78]
-        : [[UIColor whiteColor] colorWithAlphaComponent:0.10];
+        ? [tint colorWithAlphaComponent:0.18]
+        : [UIColor clearColor];
     cfg.background.strokeColor = active
-        ? [[UIColor whiteColor] colorWithAlphaComponent:0.65]
-        : [[UIColor whiteColor] colorWithAlphaComponent:0.18];
+        ? [tint colorWithAlphaComponent:0.42]
+        : [UIColor clearColor];
     btn.configuration = cfg;
 }
 
 - (void)updateCheatsBtnAppearance {
-    [self setBtnHighlighted:self.cheatsBtn active:self.cheatConsoleOpen tint:[UIColor systemBlueColor]];
+    [self setBtnHighlighted:self.cheatsBtn active:self.cheatConsoleOpen tint:s2_toolbar_emerald()];
 }
 
 - (void)updateOrbitBtnAppearance {
     Sims2MetalView *v = (Sims2MetalView *)self.view;
-    [self setBtnHighlighted:self.orbitBtn active:v.cameraOrbitMode tint:[UIColor systemBlueColor]];
+    [self setBtnHighlighted:self.orbitBtn active:v.cameraOrbitMode tint:s2_toolbar_emerald()];
 }
 
 - (void)updatePerfBtnAppearanceWithResolved:(s2_perf_resolved_t)res {
     UIButtonConfiguration *cfg = [self.perfBtn.configuration copy];
     if (!cfg) return;
     cfg.title = nil; /* Strictly icon-only: zero text labels or numbers */
+    UIColor *emerald = s2_toolbar_emerald();
     if (self.currentPerfMode == S2_PERF_30_TO_60_FG) {
         if (res.frame_gen_active) {
             cfg.image = [UIImage systemImageNamed:@"sparkles"];
             cfg.baseForegroundColor = [UIColor systemCyanColor];
-            cfg.background.backgroundColor = [[UIColor systemIndigoColor] colorWithAlphaComponent:0.78];
-            cfg.background.strokeColor = [[UIColor systemCyanColor] colorWithAlphaComponent:0.70];
+            cfg.background.backgroundColor = [[UIColor systemCyanColor] colorWithAlphaComponent:0.18];
+            cfg.background.strokeColor = [[UIColor systemCyanColor] colorWithAlphaComponent:0.42];
             self.perfBtn.accessibilityLabel = @"Smooth Performance and Frame Generation Active";
         } else {
-            cfg.image = [UIImage systemImageNamed:@"flame.fill"];
-            cfg.baseForegroundColor = [UIColor whiteColor];
-            cfg.background.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.78];
-            cfg.background.strokeColor = [[UIColor whiteColor] colorWithAlphaComponent:0.60];
+            cfg.image = [UIImage systemImageNamed:@"flame"];
+            cfg.baseForegroundColor = [UIColor systemOrangeColor];
+            cfg.background.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.20];
+            cfg.background.strokeColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.45];
             self.perfBtn.accessibilityLabel = @"Frame Generation Bypassed for Power or Thermal";
         }
     } else if (self.currentPerfMode == S2_PERF_30_ECO) {
         cfg.image = [UIImage systemImageNamed:@"leaf.fill"];
-        cfg.baseForegroundColor = [UIColor whiteColor];
-        cfg.background.backgroundColor = [[UIColor systemGreenColor] colorWithAlphaComponent:0.75];
-        cfg.background.strokeColor = [[UIColor whiteColor] colorWithAlphaComponent:0.55];
+        cfg.baseForegroundColor = emerald;
+        cfg.background.backgroundColor = [emerald colorWithAlphaComponent:0.18];
+        cfg.background.strokeColor = [emerald colorWithAlphaComponent:0.42];
         self.perfBtn.accessibilityLabel = @"Eco Battery Saver Mode";
     } else {
-        cfg.image = [UIImage systemImageNamed:@"bolt.fill"];
-        cfg.baseForegroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.92];
-        cfg.background.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.10];
-        cfg.background.strokeColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18];
+        cfg.image = [UIImage systemImageNamed:@"bolt"];
+        cfg.baseForegroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.80];
+        cfg.background.backgroundColor = [UIColor clearColor];
+        cfg.background.strokeColor = [UIColor clearColor];
         self.perfBtn.accessibilityLabel = @"Native Performance Mode";
     }
     self.perfBtn.configuration = cfg;
@@ -629,7 +634,7 @@ static void start_game_once(void) {
 }
 
 - (void)updatePadStickBtnAppearances {
-    [self setBtnHighlighted:self.padBtn active:self.padVisible tint:[UIColor systemBlueColor]];
+    [self setBtnHighlighted:self.padBtn active:self.padVisible tint:s2_toolbar_emerald()];
 }
 
 - (void)syncCursorOverlay {
@@ -848,10 +853,10 @@ static void start_game_once(void) {
         act.state = (self.currentPerfMode == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
         [perfActions addObject:act];
     }
-    UIMenu *perfMenu = [UIMenu menuWithTitle:@"Performance & Frame Gen"
-                                       image:nil
+    UIMenu *perfMenu = [UIMenu menuWithTitle:(self.currentPerfMode == S2_PERF_60_NATIVE ? @"Native" : (self.currentPerfMode == S2_PERF_30_TO_60_FG ? @"FG" : @"Eco"))
+                                       image:[UIImage systemImageNamed:@"bolt.fill"]
                                   identifier:nil
-                                     options:UIMenuOptionsDisplayInline
+                                     options:0
                                     children:perfActions];
 
     NSArray<NSDictionary *> *aspectPresets = @[
@@ -869,10 +874,11 @@ static void start_game_once(void) {
         act.state = (self.currentAspectMode == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
         [aspectActions addObject:act];
     }
-    UIMenu *aspectMenu = [UIMenu menuWithTitle:@"Aspect Ratio"
-                                         image:nil
+    NSString *aspectLabel = (self.currentAspectMode == 1) ? @"4:3" : ((self.currentAspectMode == 2) ? @"16:9" : (isPad ? @"Full" : @"Full"));
+    UIMenu *aspectMenu = [UIMenu menuWithTitle:aspectLabel
+                                         image:[UIImage systemImageNamed:@"aspectratio.fill"]
                                     identifier:nil
-                                       options:UIMenuOptionsDisplayInline
+                                       options:0
                                       children:aspectActions];
 
     NSArray<NSDictionary *> *upscalePresets = @[
@@ -884,8 +890,12 @@ static void start_game_once(void) {
         @{ @"title": @"Ultra Perf (45%)",       @"val": @5 },
     ];
     NSMutableArray<UIAction *> *upscaleActions = [NSMutableArray array];
+    NSString *upscaleVal = @"Off";
     for (NSDictionary *p in upscalePresets) {
         int val = [p[@"val"] intValue];
+        if (self.currentUpscalingMode == val) {
+            upscaleVal = (val == 0) ? @"Off" : ((val == 1) ? @"75%" : ((val == 2) ? @"70%" : ((val == 3) ? @"65%" : ((val == 4) ? @"55%" : @"45%"))));
+        }
         UIAction *act = [UIAction actionWithTitle:p[@"title"] image:nil identifier:nil handler:^(__kindof UIAction *action) {
             (void)action;
             [weakSelf selectUpscalingMode:val];
@@ -893,13 +903,14 @@ static void start_game_once(void) {
         act.state = (self.currentUpscalingMode == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
         [upscaleActions addObject:act];
     }
-    UIMenu *upscaleMenu = [UIMenu menuWithTitle:@"Upscaling (MetalFX)"
-                                          image:nil
+    UIMenu *upscaleMenu = [UIMenu menuWithTitle:upscaleVal
+                                          image:[UIImage systemImageNamed:@"sparkles"]
                                      identifier:nil
-                                        options:UIMenuOptionsDisplayInline
+                                        options:0
                                        children:upscaleActions];
 
     NSMutableArray<UIAction *> *resActions = [NSMutableArray array];
+    NSString *resVal = mfxActive ? @"Auto" : @"Native";
     if (mfxActive) {
         UIAction *autoAct = [UIAction actionWithTitle:@"Auto (MetalFX)" image:nil identifier:nil handler:^(__kindof UIAction *action) {
             (void)action;
@@ -918,6 +929,7 @@ static void start_game_once(void) {
             double val = [p[@"val"] doubleValue];
             BOOL selected = (val <= 0.0 && self.currentResScale <= 0.0) ||
                             (val > 0.0 && fabs(self.currentResScale - val) < 0.05);
+            if (selected) resVal = p[@"title"];
             UIAction *act = [UIAction actionWithTitle:p[@"title"] image:nil identifier:nil handler:^(__kindof UIAction *action) {
                 (void)action;
                 [weakSelf selectResolutionScale:val];
@@ -926,10 +938,10 @@ static void start_game_once(void) {
             [resActions addObject:act];
         }
     }
-    UIMenu *resMenu = [UIMenu menuWithTitle:@"Render Resolution"
-                                      image:nil
+    UIMenu *resMenu = [UIMenu menuWithTitle:resVal
+                                      image:[UIImage systemImageNamed:@"viewfinder"]
                                  identifier:nil
-                                    options:UIMenuOptionsDisplayInline
+                                    options:0
                                    children:resActions];
 
     NSArray<NSDictionary *> *aaPresets = @[
@@ -939,8 +951,10 @@ static void start_game_once(void) {
         @{ @"title": @"4x MSAA", @"val": @4 },
     ];
     NSMutableArray<UIAction *> *aaActions = [NSMutableArray array];
+    NSString *aaVal = @"Off";
     for (NSDictionary *p in aaPresets) {
         int val = [p[@"val"] intValue];
+        if (!mfxActive && self.currentAaMode == val) aaVal = p[@"title"];
         UIAction *act = [UIAction actionWithTitle:p[@"title"] image:nil identifier:nil handler:^(__kindof UIAction *action) {
             (void)action;
             [weakSelf selectAaMode:val];
@@ -953,10 +967,10 @@ static void start_game_once(void) {
         }
         [aaActions addObject:act];
     }
-    UIMenu *aaMenu = [UIMenu menuWithTitle:@"Anti-Aliasing"
-                                     image:nil
+    UIMenu *aaMenu = [UIMenu menuWithTitle:aaVal
+                                     image:[UIImage systemImageNamed:@"square.split.2x2.fill"]
                                 identifier:nil
-                                   options:UIMenuOptionsDisplayInline
+                                   options:0
                                   children:aaActions];
 
     NSArray<NSDictionary *> *uiScalePresets = @[
@@ -973,10 +987,10 @@ static void start_game_once(void) {
         act.state = (self.currentUiScaleMode == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
         [uiScaleActions addObject:act];
     }
-    UIMenu *uiScaleMenu = [UIMenu menuWithTitle:@"Adaptive UI Scale"
-                                          image:nil
+    UIMenu *uiScaleMenu = [UIMenu menuWithTitle:(self.currentUiScaleMode ? @"Large" : @"Normal")
+                                          image:[UIImage systemImageNamed:@"textformat.size"]
                                      identifier:nil
-                                        options:UIMenuOptionsDisplayInline
+                                        options:0
                                        children:uiScaleActions];
 
     NSInteger maxHz = [UIScreen mainScreen].maximumFramesPerSecond;
@@ -997,22 +1011,29 @@ static void start_game_once(void) {
         }
         [fpsActions addObject:act];
     }
-    UIMenu *fpsMenu = [UIMenu menuWithTitle:@"Target FPS"
-                                      image:nil
+    UIMenu *fpsMenu = [UIMenu menuWithTitle:[NSString stringWithFormat:@"%d", self.currentTargetFps]
+                                      image:[UIImage systemImageNamed:@"gauge.with.dots.needle.67percent"]
                                  identifier:nil
-                                    options:UIMenuOptionsDisplayInline
+                                    options:0
                                    children:fpsActions];
 
-    return [UIMenu menuWithTitle:@"Graphics & Power" children:@[perfMenu, aspectMenu, upscaleMenu, resMenu, aaMenu, uiScaleMenu, fpsMenu]];
+    return [UIMenu menuWithTitle:@"" children:@[perfMenu, upscaleMenu, resMenu, aaMenu, fpsMenu, aspectMenu, uiScaleMenu]];
 }
 
 - (void)updateToggleBtnAppearance {
     UIButtonConfiguration *cfg = [self.toggleBtn.configuration copy];
     if (!cfg) return;
     BOOL collapsed = (self->_toolbarSM.collapsed != 0);
-    NSString *sym = collapsed ? @"gamecontroller.fill" : @"chevron.up.circle.fill";
+    UIColor *emerald = s2_toolbar_emerald();
     cfg.title = nil;
-    cfg.image = [UIImage systemImageNamed:sym];
+    cfg.image = [UIImage systemImageNamed:@"rhombus.fill"];
+    cfg.baseForegroundColor = emerald;
+    cfg.background.backgroundColor = collapsed
+        ? [UIColor clearColor]
+        : [emerald colorWithAlphaComponent:0.18];
+    cfg.background.strokeColor = collapsed
+        ? [UIColor clearColor]
+        : [emerald colorWithAlphaComponent:0.42];
     self.toggleBtn.configuration = cfg;
     self.toggleBtn.accessibilityLabel = collapsed ? @"Show Toolbar" : @"Hide Toolbar";
 }
@@ -1146,23 +1167,24 @@ static void start_game_once(void) {
     self.toolbarInitializedPos = NO;
 
     /* Purely icon-only 44x44pt SF Symbol toolbar buttons (zero text labels or numbers). */
-    self.toggleBtn = [self makeToolbarIconBtn:@"gamecontroller.fill" accessibilityLabel:@"Show Toolbar" tag:8];
+    self.toggleBtn = [self makeToolbarIconBtn:@"rhombus.fill" accessibilityLabel:@"Show Toolbar" tag:8];
     [self.toggleBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
+    [self updateToggleBtnAppearance];
 
-    self.cheatsBtn = [self makeToolbarIconBtn:@"terminal.fill" accessibilityLabel:@"Cheats" tag:10];
+    self.cheatsBtn = [self makeToolbarIconBtn:@"terminal" accessibilityLabel:@"Cheats" tag:10];
     [self.cheatsBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
 
-    self.perfBtn = [self makeToolbarIconBtn:@"bolt.fill" accessibilityLabel:@"Performance Mode" tag:12];
+    self.perfBtn = [self makeToolbarIconBtn:@"bolt" accessibilityLabel:@"Performance Mode" tag:12];
     [self.perfBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
 
     self.gfxBtn = [self makeToolbarIconBtn:@"slider.horizontal.3" accessibilityLabel:@"Graphics Settings" tag:11];
     self.gfxBtn.showsMenuAsPrimaryAction = YES;
     self.gfxBtn.menu = [self buildGfxMenu];
 
-    self.orbitBtn = [self makeToolbarIconBtn:@"video.fill" accessibilityLabel:@"Camera Orbit" tag:9];
+    self.orbitBtn = [self makeToolbarIconBtn:@"video" accessibilityLabel:@"Camera Orbit" tag:9];
     [self.orbitBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
 
-    self.padBtn = [self makeToolbarIconBtn:@"hand.draw.fill" accessibilityLabel:@"Pad" tag:13];
+    self.padBtn = [self makeToolbarIconBtn:@"rectangle.split.2x1" accessibilityLabel:@"Pad" tag:13];
     [self.padBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
 
     UIButton *wallsBtn = [self makeToolbarIconBtn:@"square.stack.3d.up.fill" accessibilityLabel:@"Walls Mode" tag:1];
@@ -1177,23 +1199,17 @@ static void start_game_once(void) {
     [spd2Btn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
     UIButton *spd3Btn = [self makeToolbarIconBtn:@"forward.end.fill" accessibilityLabel:@"Ultra Speed" tag:6];
     [spd3Btn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
-    UIButton *kbBtn = [self makeToolbarIconBtn:@"keyboard.fill" accessibilityLabel:@"Virtual Keyboard" tag:7];
+    UIButton *kbBtn = [self makeToolbarIconBtn:@"keyboard" accessibilityLabel:@"Virtual Keyboard" tag:7];
     [kbBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
 
     NSArray *items = @[
         self.toggleBtn,
+        self.padBtn,
+        self.orbitBtn,
         self.cheatsBtn,
+        kbBtn,
         self.perfBtn,
         self.gfxBtn,
-        self.orbitBtn,
-        self.padBtn,
-        wallsBtn,
-        rotBtn,
-        pauseBtn,
-        spd1Btn,
-        spd2Btn,
-        spd3Btn,
-        kbBtn,
     ];
     for (UIView *sub in items) {
         if (sub != self.toggleBtn) sub.hidden = YES; /* Hidden by default on launch */
@@ -1206,10 +1222,10 @@ static void start_game_once(void) {
 
     self.toolbarContainer = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
     self.toolbarContainer.translatesAutoresizingMaskIntoConstraints = NO;
-    self.toolbarContainer.layer.cornerRadius = 15.0;
+    self.toolbarContainer.layer.cornerRadius = 16.0;
     self.toolbarContainer.layer.masksToBounds = YES;
     self.toolbarContainer.layer.borderWidth = 0.75;
-    self.toolbarContainer.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.24].CGColor;
+    self.toolbarContainer.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.16].CGColor;
     [self.toolbarContainer.contentView addSubview:self.toolbar];
     [self.view addSubview:self.toolbarContainer];
 
@@ -1262,6 +1278,11 @@ static void start_game_once(void) {
 
     mv.onVirtualHoldChanged = ^(BOOL held) {
         (void)held;
+        Sims2ViewController *ss = weakSelf;
+        if (!ss) return;
+        [ss syncCursorOverlay];
+    };
+    mv.onDirectTouchCursorMoved = ^{
         Sims2ViewController *ss = weakSelf;
         if (!ss) return;
         [ss syncCursorOverlay];

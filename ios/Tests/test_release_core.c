@@ -584,6 +584,38 @@ static void test_split_touchpad_helpers(void) {
     CHECK(s2_touchpad_classify_second_finger(1, 200, 3.0) == S2_TP_SECOND_ROTATE_TAP); /* held >=150ms + holding -> rotate */
     CHECK(s2_touchpad_classify_second_finger(1, 80, 15.0) == S2_TP_SECOND_ROTATE_TAP); /* dragged >=10pt + holding -> rotate */
     CHECK(s2_touchpad_classify_second_finger(0, 220, 18.0) == S2_TP_SECOND_IGNORE);    /* mid-drag not holding -> ignore */
+
+    /* 5. 2-finger camera pinch vs twist separation (close span, wide iPad span, heavy thumb arc) */
+    CHECK(s2_touchpad_classify_cam2(220.0, 200.0, 0.105, 0.0, 0.0, 8.0, -8.0) == S2_TP_CAM2_PINCH);  /* wide pinch + 6° tilt */
+    CHECK(s2_touchpad_classify_cam2(220.0, 195.0, 0.140, 0.0, 0.0, 10.0, -10.0) == S2_TP_CAM2_PINCH);/* wide pinch + 8° thumb arc */
+    CHECK(s2_touchpad_classify_cam2(120.0, 124.0, 0.210, 0.0, 0.0, 12.0, -12.0) == S2_TP_CAM2_ROTATE);/* deliberate 12° twist */
+    CHECK(s2_touchpad_classify_cam2(90.0, 100.0, 0.244, 0.0, 0.0, 10.0, -10.0) == S2_TP_CAM2_ROTATE); /* 14° twist + slight spread */
+    CHECK(s2_touchpad_classify_cam2(30.0, 36.0, 0.450, 0.0, 0.0, 2.0, -2.0) == S2_TP_CAM2_NONE);      /* close-finger atan2 noise blocked */
+    CHECK(s2_touchpad_classify_cam2(30.0, 50.0, 0.100, 0.0, 0.0, 10.0, -10.0) == S2_TP_CAM2_PINCH);   /* close fingers spread -> zoom */
+    CHECK(s2_touchpad_classify_cam2(110.0, 112.0, 0.040, 0.0, -18.0, -18.0, -16.0) == S2_TP_CAM2_PITCH); /* parallel vertical pitch */
+    CHECK(s2_touchpad_classify_cam2(110.0, 112.0, 0.030, 26.0, 4.0, 4.0, 4.0) == S2_TP_CAM2_PAN);        /* parallel pan */
+
+    /* 6. Direct-touch bottom game UI passthrough band (Live HUD vs Buy/Build/Inventory catalog) */
+    CHECK(fabs(s2_touchpad_bottom_hud_clear(834.0, 0) - (834.0 * 0.145)) < 1e-4);
+    CHECK(fabs(s2_touchpad_bottom_hud_clear(1024.0, 0) - 148.0) < 1e-4);
+    CHECK(fabs(s2_touchpad_bottom_hud_clear(744.0, 0) - 118.0) < 1e-4);
+    CHECK(fabs(s2_touchpad_bottom_hud_clear(393.0, 0) - (393.0 * 0.21)) < 1e-4);
+    CHECK(fabs(s2_touchpad_bottom_hud_clear(834.0, 1) - (834.0 * 0.32)) < 1e-4);
+    CHECK(fabs(s2_touchpad_bottom_hud_clear(393.0, 1) - (393.0 * 0.32)) < 1e-4);
+    CHECK(s2_touchpad_bottom_hud_clear(0.0, 0) == 0.0);
+
+    /* iPad Pro 11" (834pt, safeMaxY=814): Live passes y >= 693.1; Buy/Inv passes y >= 567.1 */
+    CHECK(s2_touchpad_is_bottom_hud_passthrough(680.0, 834.0, 814.0, 0) == 0);
+    CHECK(s2_touchpad_is_bottom_hud_passthrough(700.0, 834.0, 814.0, 0) == 1);
+    CHECK(s2_touchpad_is_bottom_hud_passthrough(600.0, 834.0, 814.0, 0) == 0);
+    CHECK(s2_touchpad_is_bottom_hud_passthrough(600.0, 834.0, 814.0, 1) == 1);
+    CHECK(s2_touchpad_is_bottom_hud_passthrough(550.0, 834.0, 814.0, 1) == 0);
+    /* iPhone 15 Pro (393pt, safeMaxY=372): Live passes y >= 289.5; Buy/Inv passes y >= 267.2 */
+    CHECK(s2_touchpad_is_bottom_hud_passthrough(280.0, 393.0, 372.0, 0) == 0);
+    CHECK(s2_touchpad_is_bottom_hud_passthrough(295.0, 393.0, 372.0, 0) == 1);
+    CHECK(s2_touchpad_is_bottom_hud_passthrough(272.0, 393.0, 372.0, 1) == 1);
+    CHECK(s2_touchpad_is_bottom_hud_passthrough(260.0, 393.0, 372.0, 1) == 0);
+    CHECK(s2_touchpad_is_bottom_hud_passthrough(400.0, 393.0, 372.0, 0) == 0); /* out of bounds */
 }
 
 int main(void) {

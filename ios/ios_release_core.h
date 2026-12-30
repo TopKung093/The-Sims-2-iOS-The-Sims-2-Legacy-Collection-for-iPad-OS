@@ -270,6 +270,35 @@ s2_tp_second_finger_mode_t s2_touchpad_classify_second_finger(int holding_object
                                                               uint64_t primary_held_ms,
                                                               double primary_moved_pt);
 
+typedef enum {
+    S2_TP_CAM2_NONE = 0,
+    S2_TP_CAM2_PAN = 1,
+    S2_TP_CAM2_PINCH = 2,
+    S2_TP_CAM2_ROTATE = 3,
+    S2_TP_CAM2_PITCH = 4
+} s2_tp_cam2_mode_t;
+
+/* Classify a 2-finger gesture on the Touchpad camera side while separating
+ * radial pinch zoom from tangential twist rotation across close and wide spans. */
+s2_tp_cam2_mode_t s2_touchpad_classify_cam2(double initial_dist,
+                                            double cur_dist,
+                                            double angle_accum_rad,
+                                            double center_dx,
+                                            double center_dy,
+                                            double finger0_dy,
+                                            double finger1_dy);
+
+/* Compute the bottom Sims 2 HUD height in view points (compact Live HUD bar, or
+ * taller catalog/inventory panel height when placement_catalog_mode != 0). */
+double s2_touchpad_bottom_hud_clear(double view_h, int placement_catalog_mode);
+
+/* Return 1 when a touch Y coordinate falls inside the bottom game UI band that
+ * should pass straight through Touchpad Mode to the game canvas underneath. */
+int s2_touchpad_is_bottom_hud_passthrough(double y,
+                                          double view_h,
+                                          double safe_max_y,
+                                          int placement_catalog_mode);
+
 #ifdef __cplusplus
 }
 #endif
