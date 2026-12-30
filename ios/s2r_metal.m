@@ -45,6 +45,9 @@
 extern void *void_android_window_current(uint32_t *serial, int wait);
 extern void void_android_window_ack(uint32_t serial);
 extern void void_android_gpu_strings(const char *renderer, const char *vendor);
+extern void void_android_frame_presented(void);
+extern int s2_ios_framegen_active(void);
+extern int s2_ios_framegen_should_emit(uint64_t frame_dt_ns);
 extern void s2r_fail_note(const char *format, ...);
 
 #define S2_MTL_RING 3
@@ -262,6 +265,14 @@ static struct {
     uint32_t scaler_in_w, scaler_in_h, scaler_out_w, scaler_out_h;
     MTLPixelFormat scaler_fmt;
 #endif
+
+    id<MTLComputePipelineState> fg_pso;
+    id<MTLTexture> fg_prev_tex;
+    id<MTLTexture> fg_mid_tex;
+    uint32_t fg_w, fg_h;
+    MTLPixelFormat fg_fmt;
+    int fg_has_prev;
+    uint64_t fg_last_ns;
 
     uint32_t win_serial;
     uint64_t frame_seq;
@@ -651,6 +662,16 @@ static int s2_mtl_init_libraries(void) {
         s2r_fail_note("Metal: present PSO failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
         return 0;
     }
+    id<MTLFunction> fg_fn = [M.util_lib newFunctionWithName:@"s2r_fg_interp"];
+    if (fg_fn) {
+        NSError *fgErr = nil;
+        M.fg_pso = [M.device newComputePipelineStateWithFunction:fg_fn error:&fgErr];
+        if (!M.fg_pso) {
+            S2R_LOG("[metal-fg] compute PSO failed: %s", fgErr ? fgErr.localizedDescription.UTF8String : "unknown");
+        } else {
+            S2R_LOG("[metal-fg] same-queue async Frame Gen ready");
+        }
+    }
     for (int i = 0; i < 4; ++i) {
         MTLDepthStencilDescriptor *dd = [[MTLDepthStencilDescriptor alloc] init];
         dd.depthCompareFunction = MTLCompareFunctionAlways;
@@ -841,6 +862,13 @@ static void mtl_shutdown(s2r_device *d) {
         M.mfx_out = nil;
         M.scaler_in_w = M.scaler_in_h = M.scaler_out_w = M.scaler_out_h = 0;
 #endif
+        M.fg_pso = nil;
+        M.fg_prev_tex = nil;
+        M.fg_mid_tex = nil;
+        M.fg_w = M.fg_h = 0;
+        M.fg_fmt = MTLPixelFormatInvalid;
+        M.fg_has_prev = 0;
+        M.fg_last_ns = 0;
         M.feedback_tex = nil;
         M.feedback_img = NULL;
         M.vis_buf = nil;
@@ -2426,6 +2454,72 @@ static void s2_mtl_update_gamma(s2r_device *d) {
     M.gamma_serial = d->gamma_serial;
 }
 
+static int s2_mtl_ensure_fg_targets(id<MTLTexture> src) {
+    if (!src || !M.device || !M.fg_pso) return 0;
+    uint32_t w = (uint32_t)src.width;
+    uint32_t h = (uint32_t)src.height;
+    MTLPixelFormat fmt = src.pixelFormat;
+    if (!w || !h) return 0;
+    if (M.fg_prev_tex && M.fg_mid_tex && M.fg_w == w && M.fg_h == h && M.fg_fmt == fmt) {
+        return 1;
+    }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    td.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> prevT = [M.device newTextureWithDescriptor:td];
+    id<MTLTexture> midT = [M.device newTextureWithDescriptor:td];
+    if (!prevT || !midT) {
+        M.fg_prev_tex = nil;
+        M.fg_mid_tex = nil;
+        M.fg_w = M.fg_h = 0;
+        M.fg_has_prev = 0;
+        return 0;
+    }
+    M.fg_prev_tex = prevT;
+    M.fg_mid_tex = midT;
+    M.fg_w = w;
+    M.fg_h = h;
+    M.fg_fmt = fmt;
+    M.fg_has_prev = 0;
+    return 1;
+}
+
+static void s2_mtl_encode_present(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst,
+                                  uint32_t out_w, uint32_t out_h, int gamma_on, int want_fxaa) {
+    if (!cb || !src || !dst || !M.present_pso) return;
+    float src_aspect = (float)src.width / (float)(src.height ? src.height : 1u);
+    float dst_aspect = (float)out_w / (float)(out_h ? out_h : 1u);
+    float x0 = 0.0f, y0 = 0.0f, x1 = 1.0f, y1 = 1.0f;
+    if (dst_aspect > src_aspect) {
+        float w = src_aspect / dst_aspect;
+        x0 = 0.5f * (1.0f - w); x1 = x0 + w;
+    } else if (src_aspect > dst_aspect) {
+        float h = dst_aspect / src_aspect;
+        y0 = 0.5f * (1.0f - h); y1 = y0 + h;
+    }
+    BOOL full_cover = (x0 <= 0.0f && y0 <= 0.0f && x1 >= 1.0f && y1 >= 1.0f);
+    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = dst;
+    rpd.colorAttachments[0].loadAction = full_cover ? MTLLoadActionDontCare : MTLLoadActionClear;
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (enc) {
+        struct { float dst_rect[4]; float flags[4]; } pp = {
+            { x0, y0, x1, y1 },
+            { gamma_on ? 1.0f : 0.0f, want_fxaa ? 1.0f : 0.0f, 0.0f, 0.0f }
+        };
+        [enc setRenderPipelineState:M.present_pso];
+        [enc setVertexBytes:&pp length:sizeof pp atIndex:0];
+        [enc setFragmentBytes:&pp length:sizeof pp atIndex:0];
+        [enc setFragmentTexture:src atIndex:0];
+        [enc setFragmentTexture:M.gamma_lut_tex atIndex:1];
+        [enc setFragmentSamplerState:M.linear_smp atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [enc endEncoding];
+    }
+}
+
 static void mtl_present(s2r_device *d) {
     if (!M.initialized || !M.queue) return;
     @autoreleasepool {
@@ -2504,39 +2598,98 @@ static void mtl_present(s2r_device *d) {
         }
 #endif
 
-        if (present_src && M.present_pso) {
-            s2_mtl_update_gamma(d);
-            float src_aspect = (float)present_src.width / (float)(present_src.height ? present_src.height : 1u);
-            float dst_aspect = (float)out_w / (float)(out_h ? out_h : 1u);
-            float x0 = 0.0f, y0 = 0.0f, x1 = 1.0f, y1 = 1.0f;
-            if (dst_aspect > src_aspect) {
-                float w = src_aspect / dst_aspect;
-                x0 = 0.5f * (1.0f - w); x1 = x0 + w;
-            } else if (src_aspect > dst_aspect) {
-                float h = dst_aspect / src_aspect;
-                y0 = 0.5f * (1.0f - h); y1 = y0 + h;
+        int gamma_on = !d->gamma_identity;
+        if (present_src && M.present_pso) s2_mtl_update_gamma(d);
+
+        int fg_on = s2_ios_framegen_active();
+        int fg_ready = 0;
+        uint64_t fg_dt = 0;
+        if (fg_on && present_src && M.present_pso && s2_mtl_ensure_fg_targets(present_src)) {
+            uint64_t fg_now = s2r_now_ns();
+            fg_dt = M.fg_last_ns ? (fg_now - M.fg_last_ns) : 0;
+            M.fg_last_ns = fg_now;
+            fg_ready = 1;
+        } else if (!fg_on) {
+            M.fg_has_prev = 0;
+            M.fg_last_ns = 0;
+        }
+
+        if (fg_ready && M.fg_has_prev && s2_ios_framegen_should_emit(fg_dt)) {
+            id<CAMetalDrawable> mid_drawable = [M.layer nextDrawable];
+            if (mid_drawable && mid_drawable.texture) {
+                /* 1. Compute interpolated midpoint directly on the SAME Metal queue (zero stall). */
+                id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                if (ce) {
+                    [ce setComputePipelineState:M.fg_pso];
+                    [ce setTexture:M.fg_prev_tex atIndex:0];
+                    [ce setTexture:present_src atIndex:1];
+                    [ce setTexture:M.fg_mid_tex atIndex:2];
+                    MTLSize tg = MTLSizeMake(16, 16, 1);
+                    MTLSize groups = MTLSizeMake((M.fg_w + 15u) / 16u, (M.fg_h + 15u) / 16u, 1);
+                    [ce dispatchThreadgroups:groups threadsPerThreadgroup:tg];
+                    [ce endEncoding];
+                }
+                /* 2. Render midpoint frame into mid_drawable. */
+                s2_mtl_encode_present(cb, M.fg_mid_tex, mid_drawable.texture, out_w, out_h, gamma_on, want_fxaa);
+                /* 3. Snapshot current frame into fg_prev_tex for next frame's motion history. */
+                id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+                if (be) {
+                    [be copyFromTexture:present_src sourceSlice:0 sourceLevel:0
+                           sourceOrigin:MTLOriginMake(0, 0, 0)
+                             sourceSize:MTLSizeMake(M.fg_w, M.fg_h, 1)
+                              toTexture:M.fg_prev_tex destinationSlice:0 destinationLevel:0
+                      destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    [be endEncoding];
+                }
+                int base_fps = s2_fps_limit();
+                double half_dur = (base_fps > 0) ? (0.5 / (double)base_fps) : (1.0 / 60.0);
+                s2r_pace();
+                [cb presentDrawable:mid_drawable afterMinimumDuration:half_dur];
+                s2_mtl_commit(0, nil);
+
+                /* 4. Present the real frame right after midpoint on the same queue (FIFO, async). */
+                id<MTLCommandBuffer> cb_real = [M.queue commandBuffer];
+                if (cb_real) {
+                    s2_mtl_encode_present(cb_real, present_src, drawable.texture, out_w, out_h, gamma_on, want_fxaa);
+                    [cb_real presentDrawable:drawable afterMinimumDuration:half_dur];
+                    M.frame_seq++;
+                    M.ring_slot = (M.ring_slot + 1u) % S2_MTL_RING;
+                    M.stream_off = 0;
+                    uint64_t seq = M.frame_seq;
+                    dispatch_semaphore_t sem = M.inflight;
+                    [cb_real addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                        (void)completed;
+                        s2_mtl_record_completed(seq);
+                        if (sem) dispatch_semaphore_signal(sem);
+                    }];
+                    [cb_real commit];
+                    M.cb_serial++;
+                    if (!M.cb_serial) M.cb_serial = 1;
+                    void_android_frame_presented(); /* Count interpolated frame accurately in FPS readout. */
+                    if (M.archive_dirty && (++M.draws_since_archive_save >= 120u)) {
+                        M.draws_since_archive_save = 0;
+                        s2_mtl_archive_save();
+                    }
+                    return;
+                }
+                /* Rare commandBuffer failure fallback: release inflight semaphore cleanly. */
+                if (M.inflight) dispatch_semaphore_signal(M.inflight);
+                return;
             }
-            BOOL full_cover = (x0 <= 0.0f && y0 <= 0.0f && x1 >= 1.0f && y1 >= 1.0f);
-            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-            rpd.colorAttachments[0].texture = drawable.texture;
-            rpd.colorAttachments[0].loadAction = full_cover ? MTLLoadActionDontCare : MTLLoadActionClear;
-            rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
-            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-            if (enc) {
-                struct { float dst_rect[4]; float flags[4]; } pp = {
-                    { x0, y0, x1, y1 },
-                    { d->gamma_identity ? 0.0f : 1.0f, want_fxaa ? 1.0f : 0.0f, 0.0f, 0.0f }
-                };
-                [enc setRenderPipelineState:M.present_pso];
-                [enc setVertexBytes:&pp length:sizeof pp atIndex:0];
-                [enc setFragmentBytes:&pp length:sizeof pp atIndex:0];
-                [enc setFragmentTexture:present_src atIndex:0];
-                [enc setFragmentTexture:M.gamma_lut_tex atIndex:1];
-                [enc setFragmentSamplerState:M.linear_smp atIndex:0];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-                [enc endEncoding];
+        }
+
+        s2_mtl_encode_present(cb, present_src, drawable.texture, out_w, out_h, gamma_on, want_fxaa);
+        if (fg_ready) {
+            id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+            if (be) {
+                [be copyFromTexture:present_src sourceSlice:0 sourceLevel:0
+                       sourceOrigin:MTLOriginMake(0, 0, 0)
+                         sourceSize:MTLSizeMake(M.fg_w, M.fg_h, 1)
+                          toTexture:M.fg_prev_tex destinationSlice:0 destinationLevel:0
+                  destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [be endEncoding];
             }
+            M.fg_has_prev = 1;
         }
 
         s2r_pace();
