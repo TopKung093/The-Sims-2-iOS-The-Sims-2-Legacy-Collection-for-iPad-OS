@@ -63,7 +63,7 @@ vec4 ff_sphere(vec3 r)
     return vec4(r.x / m + 0.5, r.y / m + 0.5, 0.0, 1.0);
 }
 
-void ff_light(int i, int type, vec3 nrm, vec3 V, vec3 ec, inout vec3 amb, inout vec3 dif, inout vec3 spe)
+void ff_light(int i, int type, vec3 nrm, vec3 V, vec3 ec, bool backdrop, inout vec3 amb, inout vec3 dif, inout vec3 spe)
 {
     vec3 L;
     float att;
@@ -82,11 +82,26 @@ void ff_light(int i, int type, vec3 nrm, vec3 V, vec3 ec, inout vec3 amb, inout 
             att *= rho > sp.x ? 1.0 : rho <= sp.y ? 0.0 : pow(max((rho - sp.y) / max(sp.x - sp.y, 1e-6), 0.0), sp.z);
         }
     }
+#if defined(ENABLE_BACKDROP_FOG) && (ENABLE_BACKDROP_FOG != 0)
+    float nl;
+    if (backdrop) {
+        // Half-Lambert soft-wrap lighting for far neighbor houses/trees (no harsh terminator, no specular/rim).
+        float hl = dot(nrm, L) * 0.5 + 0.5;
+        nl = hl * hl;
+    } else {
+        nl = max(dot(nrm, L), 0.0);
+    }
+    amb += att * ff_light_ambient[i].rgb;
+    dif += att * nl * ff_light_diffuse[i].rgb;
+    if (FF_SPECULAR != 0 && nl > 0.0 && !backdrop)
+        spe += att * pow(max(dot(nrm, normalize(L + V)), 0.0), ff_mat_power.x) * ff_light_specular[i].rgb;
+#else
     float nl = max(dot(nrm, L), 0.0);
     amb += att * ff_light_ambient[i].rgb;
     dif += att * nl * ff_light_diffuse[i].rgb;
     if (FF_SPECULAR != 0 && nl > 0.0)
         spe += att * pow(max(dot(nrm, normalize(L + V)), 0.0), ff_mat_power.x) * ff_light_specular[i].rgb;
+#endif
 }
 
 int ff_dims(int set)
@@ -151,6 +166,13 @@ void main()
 #endif
     gl_Position.xy += port_flip.yz * gl_Position.w;
 
+    float eye_dist = length(ec);
+#if defined(ENABLE_BACKDROP_FOG) && (ENABLE_BACKDROP_FOG != 0)
+    bool is_backdrop = (FF_POST == 0) && (port_fog.w > 0.5) && (eye_dist >= port_fog.z);
+#else
+    bool is_backdrop = false;
+#endif
+
     vec4 c0 = FF_C0 != 0 ? s2r_decode(ff_in_c0, S2R_IN_4) : vec4(1.0);
     vec4 c1 = FF_C1 != 0 ? s2r_decode(ff_in_c1, S2R_IN_5) : vec4(0.0);
     vec4 diffuse = c0, specular = c1;
@@ -162,14 +184,14 @@ void main()
         vec3 amb = ff_global_ambient.rgb, dif = vec3(0.0), spe = vec3(0.0);
         if (FF_NORMAL != 0) {
             vec3 V = FF_LOCALVIEWER != 0 ? normalize(-ec) : vec3(0.0, 0.0, -1.0);
-            if (FF_LIGHT_0 != 0) ff_light(0, FF_LIGHT_0, nrm, V, ec, amb, dif, spe);
-            if (FF_LIGHT_1 != 0) ff_light(1, FF_LIGHT_1, nrm, V, ec, amb, dif, spe);
-            if (FF_LIGHT_2 != 0) ff_light(2, FF_LIGHT_2, nrm, V, ec, amb, dif, spe);
-            if (FF_LIGHT_3 != 0) ff_light(3, FF_LIGHT_3, nrm, V, ec, amb, dif, spe);
-            if (FF_LIGHT_4 != 0) ff_light(4, FF_LIGHT_4, nrm, V, ec, amb, dif, spe);
-            if (FF_LIGHT_5 != 0) ff_light(5, FF_LIGHT_5, nrm, V, ec, amb, dif, spe);
-            if (FF_LIGHT_6 != 0) ff_light(6, FF_LIGHT_6, nrm, V, ec, amb, dif, spe);
-            if (FF_LIGHT_7 != 0) ff_light(7, FF_LIGHT_7, nrm, V, ec, amb, dif, spe);
+            if (FF_LIGHT_0 != 0) ff_light(0, FF_LIGHT_0, nrm, V, ec, is_backdrop, amb, dif, spe);
+            if (FF_LIGHT_1 != 0) ff_light(1, FF_LIGHT_1, nrm, V, ec, is_backdrop, amb, dif, spe);
+            if (FF_LIGHT_2 != 0) ff_light(2, FF_LIGHT_2, nrm, V, ec, is_backdrop, amb, dif, spe);
+            if (FF_LIGHT_3 != 0) ff_light(3, FF_LIGHT_3, nrm, V, ec, is_backdrop, amb, dif, spe);
+            if (FF_LIGHT_4 != 0) ff_light(4, FF_LIGHT_4, nrm, V, ec, is_backdrop, amb, dif, spe);
+            if (FF_LIGHT_5 != 0) ff_light(5, FF_LIGHT_5, nrm, V, ec, is_backdrop, amb, dif, spe);
+            if (FF_LIGHT_6 != 0) ff_light(6, FF_LIGHT_6, nrm, V, ec, is_backdrop, amb, dif, spe);
+            if (FF_LIGHT_7 != 0) ff_light(7, FF_LIGHT_7, nrm, V, ec, is_backdrop, amb, dif, spe);
         } else {
             if (FF_LIGHT_0 != 0) amb += ff_light_ambient[0].rgb;
             if (FF_LIGHT_1 != 0) amb += ff_light_ambient[1].rgb;
@@ -181,18 +203,19 @@ void main()
             if (FF_LIGHT_7 != 0) amb += ff_light_ambient[7].rgb;
         }
         diffuse = clamp(vec4(me.rgb + ma.rgb * amb + md.rgb * dif, md.a), 0.0, 1.0);
-        specular = clamp(vec4(ms.rgb * spe, ms.a), 0.0, 1.0);
+        specular = is_backdrop ? vec4(0.0) : clamp(vec4(ms.rgb * spe, ms.a), 0.0, 1.0);
     }
     io_10_0 = diffuse;
     io_10_1 = specular;
 
     // The fog coordinate (d3d9_ff.c FFOG_*): the pixel half applies the formula.
-    if (FF_FOG_COORD == 1) io_11_0 = vec4(c1.a);
-    else if (FF_FOG_COORD == 2) io_11_0 = vec4(abs(ec.z));
-    else if (FF_FOG_COORD == 3) io_11_0 = vec4(length(ec));
-    else if (FF_FOG_COORD == 4) io_11_0 = vec4(clip_z);
-    else if (FF_FOG_COORD == 5) io_11_0 = vec4(pos.z);
-    else io_11_0 = vec4(0.0);
+    float fog_c = 0.0;
+    if (FF_FOG_COORD == 1) fog_c = c1.a;
+    else if (FF_FOG_COORD == 2) fog_c = abs(ec.z);
+    else if (FF_FOG_COORD == 3) fog_c = eye_dist;
+    else if (FF_FOG_COORD == 4) fog_c = clip_z;
+    else if (FF_FOG_COORD == 5) fog_c = pos.z;
+    io_11_0 = vec4(fog_c, is_backdrop ? 1.0 : 0.0, 0.0, 0.0);
 
     const vec4 none = vec4(0.0, 0.0, 0.0, 1.0);
     io_5_0 = (FF_OUT_TEX & 1) != 0 ? ff_texcoord(0, FF_TC_SET_0, FF_TC_MODE_0, FF_TC_COUNT_0, ec, nrm,

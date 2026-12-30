@@ -1369,6 +1369,11 @@ static gl_stage *stage_get(int pixel, const s2r_lib_shader *lib, uint64_t varian
             s2r_shader_defines(defines + n, sizeof defines - n, 0, modes, 0, 0, 0);
         }
     }
+    {
+        size_t dlen = strlen(defines);
+        if (dlen + 36 < sizeof defines)
+            snprintf(defines + dlen, sizeof defines - dlen, "#define ENABLE_BACKDROP_FOG %d\n", ENABLE_BACKDROP_FOG ? 1 : 0);
+    }
     char *src = s2r_gles_program_text(body, defines);
     if (pixel && s2r_ui_fsr()) {
         /* UI FSR 1: the interface's 2D reads through EASU (port_vpos.w, set per draw) */
@@ -1751,11 +1756,13 @@ static void setup_vertices(s2r_device *d, const s2r_draw *draw, int32_t base_shi
 /* ------------------------------------------------------------- samplers */
 static GLenum gl_cmp(uint32_t f) { return f >= 1 && f <= 8 ? GL_NEVER + f - 1 : GL_ALWAYS; }
 
-static GLuint sampler_for(const uint32_t *ss, uint32_t levels, uint32_t first_level)
+static GLuint sampler_for(const uint32_t *ss, uint32_t levels, uint32_t first_level, int allow_aniso_floor)
 {
     uint32_t mag = ss[5], min = ss[6], mip = levels > 1 ? ss[7] : 0;
     uint32_t au = ss[1], av = ss[2], aw = ss[3];
     uint32_t aniso = (min == 3 || mag == 3) ? (ss[10] ? ss[10] : 1) : 1;
+    if (allow_aniso_floor && G.has_aniso && levels > 1 && mip > 0 && min != 1 && aniso < BACKDROP_ANISO_LEVEL)
+        aniso = BACKDROP_ANISO_LEVEL;
     uint32_t max_level = first_level;                     /* s2r_stage_first_level */
     float bias;
     memcpy(&bias, &ss[8], 4);
@@ -1907,13 +1914,15 @@ static void bind_textures(s2r_device *d, const s2r_draw *draw, const s2r_target 
         if (sample_resolved) {
             if (!ms_finished) { finish_ms_target(); ms_finished = 1; }
             bind_unit_texture(unit, g->target, g->name);
-            GLuint sampler = sampler_for(d->dev->st.ss[stage], img->levels, s2r_stage_first_level(d, stage, img->levels));
+            int aniso_floor = !draw->ui && !d->dev->ui_draw;
+            GLuint sampler = sampler_for(d->dev->st.ss[stage], img->levels, s2r_stage_first_level(d, stage, img->levels), aniso_floor);
             if (G.sampler_unit[unit] != sampler) { glBindSampler(unit, sampler); G.sampler_unit[unit] = sampler; }
             continue;
         }
         if (bound && color0_bound && color[0].level == 0 && !(depth_img == img && img->depth_stencil) && pass_samples <= 1 && want == GL_TEXTURE_2D && !feedback_disabled && feedback_snapshot(img, g)) {
             bind_unit_texture(unit, GL_TEXTURE_2D, G.feedback_tex);
-            GLuint sampler = sampler_for(d->dev->st.ss[stage], img->levels, s2r_stage_first_level(d, stage, img->levels));
+            int aniso_floor = !draw->ui && !d->dev->ui_draw;
+            GLuint sampler = sampler_for(d->dev->st.ss[stage], img->levels, s2r_stage_first_level(d, stage, img->levels), aniso_floor);
             if (G.sampler_unit[unit] != sampler) { glBindSampler(unit, sampler); G.sampler_unit[unit] = sampler; }
             continue;
         }
@@ -1922,7 +1931,7 @@ static void bind_textures(s2r_device *d, const s2r_draw *draw, const s2r_target 
             continue;
         }
         bind_unit_texture(unit, g->target, g->name);
-        GLuint sampler = sampler_for(d->dev->st.ss[stage], img->levels, s2r_stage_first_level(d, stage, img->levels));
+        GLuint sampler = sampler_for(d->dev->st.ss[stage], img->levels, s2r_stage_first_level(d, stage, img->levels), !draw->ui && !d->dev->ui_draw);
         if (G.sampler_unit[unit] != sampler) { glBindSampler(unit, sampler); G.sampler_unit[unit] = sampler; }
     }
 }

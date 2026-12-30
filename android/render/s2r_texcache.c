@@ -22,6 +22,9 @@
 #ifndef GL_COMPRESSED_RGBA_ASTC_4x4_KHR
 #define GL_COMPRESSED_RGBA_ASTC_4x4_KHR 0x93B0
 #endif
+#ifndef GL_COMPRESSED_RGBA_ASTC_6x6_KHR
+#define GL_COMPRESSED_RGBA_ASTC_6x6_KHR 0x93B4
+#endif
 
 /* S2TC_ENC_* of a converted texture's storage. */
 static int encoding_of(GLenum storage)
@@ -30,6 +33,7 @@ static int encoding_of(GLenum storage)
     case GL_COMPRESSED_RGB8_ETC2: return S2TC_ENC_ETC2_RGB;
     case GL_COMPRESSED_RGBA8_ETC2_EAC: return S2TC_ENC_ETC2_RGBA;
     case GL_COMPRESSED_RGBA_ASTC_4x4_KHR: return S2TC_ENC_ASTC_4x4;
+    case GL_COMPRESSED_RGBA_ASTC_6x6_KHR: return S2TC_ENC_ASTC_6x6;
     default: return 0;
     }
 }
@@ -70,7 +74,8 @@ int s2r_texcache_upload(d3d_texture *t, uint32_t face, uint32_t level, uint32_t 
             d3d_texcache_report();
             return 0;
         }
-        GLenum storage = format == S2TC_FORMAT_ASTC ? GL_COMPRESSED_RGBA_ASTC_4x4_KHR :
+        GLenum storage = format == S2TC_FORMAT_ASTC ?
+            (e->encoding == S2TC_ENC_ASTC_6x6 ? GL_COMPRESSED_RGBA_ASTC_6x6_KHR : GL_COMPRESSED_RGBA_ASTC_4x4_KHR) :
             source == S2TC_SRC_DXT1 && e->encoding == S2TC_ENC_ETC2_RGB ? GL_COMPRESSED_RGB8_ETC2 : GL_COMPRESSED_RGBA8_ETC2_EAC;
         /* Nothing is in the RGBA8 image yet: it is created again in the converted format. */
         t->cache_state = D3D_TEXCACHE_COMPRESSED;

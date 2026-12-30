@@ -36,7 +36,7 @@
 
 enum { S2TC_FORMAT_ETC2 = 1, S2TC_FORMAT_ASTC = 2 };          /* the whole cache */
 enum { S2TC_SRC_DXT1 = 1, S2TC_SRC_DXT3 = 3, S2TC_SRC_DXT5 = 5 };
-enum { S2TC_ENC_ETC2_RGB = 1, S2TC_ENC_ETC2_RGBA = 2, S2TC_ENC_ASTC_4x4 = 3 };
+enum { S2TC_ENC_ETC2_RGB = 1, S2TC_ENC_ETC2_RGBA = 2, S2TC_ENC_ASTC_4x4 = 3, S2TC_ENC_ASTC_6x6 = 4 };
 
 typedef struct {
     uint32_t magic, version, format, flags;      /* flags bit 0: complete */
@@ -158,6 +158,7 @@ static inline uint32_t s2tc_dxt_bytes(int source, uint32_t w, uint32_t h)
 
 static inline uint32_t s2tc_encoded_bytes(int encoding, uint32_t w, uint32_t h)
 {
+    if (encoding == S2TC_ENC_ASTC_6x6) return ((w + 5u) / 6u) * ((h + 5u) / 6u) * 16u;
     return ((w + 3) / 4) * ((h + 3) / 4) * (encoding == S2TC_ENC_ETC2_RGB ? 8u : 16u);
 }
 

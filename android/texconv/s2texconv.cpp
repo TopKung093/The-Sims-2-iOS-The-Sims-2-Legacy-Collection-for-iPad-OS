@@ -573,17 +573,35 @@ void decode_dxt(int source, const uint8_t *src, uint32_t width, uint32_t height,
 /* -------------------------------------------------------------- encoders */
 
 #ifndef S2TC_NO_ASTC
+static int astc_encoding_choice()
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *blk = getenv("S2TC_ASTC_BLOCK");
+        cached = (blk && !strcmp(blk, "6x6")) ? S2TC_ENC_ASTC_6x6 : S2TC_ENC_ASTC_4x4;
+    }
+    return cached;
+}
+
 struct AstcContext {
-    astcenc_context *context = nullptr;
-    ~AstcContext() { if (context) astcenc_context_free(context); }
-    astcenc_context *get()
+    astcenc_context *ctx4 = nullptr;
+    astcenc_context *ctx6 = nullptr;
+    ~AstcContext()
     {
-        if (context) return context;
+        if (ctx4) astcenc_context_free(ctx4);
+        if (ctx6) astcenc_context_free(ctx6);
+    }
+    astcenc_context *get(int encoding)
+    {
+        bool is6 = (encoding == S2TC_ENC_ASTC_6x6);
+        astcenc_context *&slot = is6 ? ctx6 : ctx4;
+        if (slot) return slot;
         astcenc_config config;
         unsigned flags = ASTCENC_FLG_USE_DECODE_UNORM8 | ASTCENC_FLG_USE_ALPHA_WEIGHT;
-        if (astcenc_config_init(ASTCENC_PRF_LDR, 4, 4, 1, ASTCENC_PRE_FAST, flags, &config) != ASTCENC_SUCCESS) return nullptr;
-        if (astcenc_context_alloc(&config, 1, &context, nullptr) != ASTCENC_SUCCESS) context = nullptr;
-        return context;
+        unsigned bw = is6 ? 6u : 4u, bh = is6 ? 6u : 4u;
+        if (astcenc_config_init(ASTCENC_PRF_LDR, bw, bh, 1, ASTCENC_PRE_FAST, flags, &config) != ASTCENC_SUCCESS) return nullptr;
+        if (astcenc_context_alloc(&config, 1, &slot, nullptr) != ASTCENC_SUCCESS) slot = nullptr;
+        return slot;
     }
 };
 
@@ -610,8 +628,8 @@ int encode_rgba(int encoding, const uint8_t *rgba, uint32_t w, uint32_t h, uint8
 #ifdef S2TC_NO_ASTC
     return -1;
 #else
-    if (encoding != S2TC_ENC_ASTC_4x4) return -1;
-    astcenc_context *context = astc_context.get();
+    if (encoding != S2TC_ENC_ASTC_4x4 && encoding != S2TC_ENC_ASTC_6x6) return -1;
+    astcenc_context *context = astc_context.get(encoding);
     if (!context) return -1;
     bool opaque = true;
     for (size_t i = 0, n = static_cast<size_t>(w) * h; i < n && opaque; ++i) opaque = rgba[i * 4 + 3] == 255;
@@ -623,7 +641,7 @@ int encode_rgba(int encoding, const uint8_t *rgba, uint32_t w, uint32_t h, uint8
     void *slices[] = {const_cast<uint8_t *>(rgba)};
     image.data = slices;
     const astcenc_swizzle swizzle{ASTCENC_SWZ_R, ASTCENC_SWZ_G, ASTCENC_SWZ_B, opaque ? ASTCENC_SWZ_1 : ASTCENC_SWZ_A};
-    astcenc_error status = astcenc_compress_image(context, &image, &swizzle, out, s2tc_encoded_bytes(S2TC_ENC_ASTC_4x4, w, h), 0);
+    astcenc_error status = astcenc_compress_image(context, &image, &swizzle, out, s2tc_encoded_bytes(encoding, w, h), 0);
     astcenc_compress_reset(context);
     return status == ASTCENC_SUCCESS ? 0 : -1;
 #endif
@@ -682,7 +700,11 @@ bool convert_level(Cache &cache, const Level &level, std::vector<uint8_t> &rgba,
     if (!cache.claim(key)) return true;
     rgba.resize(static_cast<size_t>(level.width) * level.height * 4);
     decode_dxt(level.source, level.data, level.width, level.height, rgba.data());
+#ifdef S2TC_NO_ASTC
     int encoding = S2TC_ENC_ASTC_4x4;
+#else
+    int encoding = astc_encoding_choice();
+#endif
     if (cache.format == S2TC_FORMAT_ETC2) {
         bool opaque = true;
         for (size_t i = 3; i < rgba.size() && opaque; i += 4) opaque = rgba[i] == 255;

@@ -99,10 +99,43 @@ static int fog_state(s2r_device *d, int vs_major, int ps_major, uint32_t *coord,
     const uint32_t *rs = st->rs;
     *coord = S2R_FOGC_NONE;
     *depth = 0;
-    if (!rs[28] || ps_major >= 3 || vs_major >= 3) return S2R_FOG_OFF;
+    if (ps_major >= 3 || vs_major >= 3) return S2R_FOG_OFF;
+    const float *proj = st->transforms[3];
+    int ortho = proj[3] == 0.0f && proj[7] == 0.0f && proj[11] == 0.0f && proj[15] == 1.0f;
+#if ENABLE_BACKDROP_FOG
+    int is_world_bb = !d->dev->ui_draw && d->dev->rt[0] == d->dev->backbuffer && !pretransformed(st) && !ortho;
+    if (!rs[28] || !fog_enabled()) {
+        if (!is_world_bb) return S2R_FOG_OFF;
+        float fstart = BACKDROP_FOG_START;
+        float fend = BACKDROP_FOG_END;
+        float fspan = fend - fstart;
+        if (fspan <= 1e-3f) return S2R_FOG_OFF;
+        if (vs_major) *depth = 1;
+        else *coord = S2R_FOGC_RANGE;
+        params[0] = fend;
+        params[1] = 1.0f / fspan;
+        params[2] = fstart; /* reused by ff.vert to gate Half-Lambert & drop specular beyond fogStart */
+        params[3] = 1.0f;   /* backdrop fog / Half-Lambert active */
+        if (rs[28] && rs[34]) {
+            uint32_t c = rs[34];
+            color[0] = ((c >> 16) & 255) / 255.0f;
+            color[1] = ((c >> 8) & 255) / 255.0f;
+            color[2] = (c & 255) / 255.0f;
+            color[3] = 1.0f;
+        } else {
+            color[0] = BACKDROP_FOG_COLOR_R;
+            color[1] = BACKDROP_FOG_COLOR_G;
+            color[2] = BACKDROP_FOG_COLOR_B;
+            color[3] = 1.0f;
+        }
+        return S2R_FOG_LINEAR;
+    }
+#else
+    if (!rs[28]) return S2R_FOG_OFF;
     static int seen;
     if (!seen) { seen = 1; S2R_LOG("the game enables Direct3D fog (table %u, vertex %u)%s", rs[35], rs[140], fog_enabled() ? "" : ", not applied as the GLES layer"); }
     if (!fog_enabled()) return S2R_FOG_OFF;
+#endif
     uint32_t table = rs[35], vertex = rs[140];
     int transformed = !vs_major && pretransformed(st);
     int formula, ffp = 1;
@@ -117,8 +150,6 @@ static int fog_state(s2r_device *d, int vs_major, int ps_major, uint32_t *coord,
         }
     } else {
         formula = table == 1 ? S2R_FOG_EXP : table == 2 ? S2R_FOG_EXP2 : S2R_FOG_LINEAR;
-        const float *p = st->transforms[3];
-        int ortho = p[3] == 0.0f && p[7] == 0.0f && p[11] == 0.0f && p[15] == 1.0f;
         if (vs_major) *depth = 1;
         else *coord = transformed ? S2R_FOGC_TRANSFORMED : ortho ? S2R_FOGC_ORTHO : S2R_FOGC_DEPTH;
     }

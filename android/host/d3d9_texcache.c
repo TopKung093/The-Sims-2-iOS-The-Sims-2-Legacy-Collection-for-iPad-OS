@@ -38,6 +38,9 @@
 #ifndef GL_COMPRESSED_RGBA_ASTC_4x4_KHR
 #define GL_COMPRESSED_RGBA_ASTC_4x4_KHR 0x93B0
 #endif
+#ifndef GL_COMPRESSED_RGBA_ASTC_6x6_KHR
+#define GL_COMPRESSED_RGBA_ASTC_6x6_KHR 0x93B4
+#endif
 
 d3d_texcache_stats d3d_texcache_counts;
 
@@ -209,7 +212,8 @@ static int read_exact(uint8_t *out, size_t bytes, uint64_t offset)
 const uint8_t *d3d_texcache_blocks(const s2tc_entry *e, int encoding, size_t *bytes)
 {
     if (state != 1 || !e) return NULL;
-    int astc_entry = e->encoding == S2TC_ENC_ASTC_4x4, astc_storage = encoding == S2TC_ENC_ASTC_4x4;
+    int astc_entry = (e->encoding == S2TC_ENC_ASTC_4x4 || e->encoding == S2TC_ENC_ASTC_6x6);
+    int astc_storage = (encoding == S2TC_ENC_ASTC_4x4 || encoding == S2TC_ENC_ASTC_6x6);
     if (astc_entry != astc_storage) return NULL;
     if (e->encoding == encoding) {
         uint8_t *buf = scratch_for(e->bytes);
@@ -420,11 +424,18 @@ int d3d_texcache_upload(d3d_texture *t, uint32_t face, uint32_t level, uint32_t 
             d3d_texcache_report();
             return 0;
         }
+        if (format == S2TC_FORMAT_ASTC && e->encoding == S2TC_ENC_ASTC_6x6) {
+            storage = GL_COMPRESSED_RGBA_ASTC_6x6_KHR;
+            encoding = S2TC_ENC_ASTC_6x6;
+        }
         /* Nothing is in the RGBA8 storage yet: recreate it compressed. */
         t->cache_state = D3D_TEXCACHE_COMPRESSED;
         t->gl_internal = storage;
         d3d_texture_storage(t);
         ++c->compressed_textures;
+    } else if (t->gl_internal == GL_COMPRESSED_RGBA_ASTC_6x6_KHR) {
+        storage = GL_COMPRESSED_RGBA_ASTC_6x6_KHR;
+        encoding = S2TC_ENC_ASTC_6x6;
     }
     d3d_gl_upload_unit();
     glBindTexture(GL_TEXTURE_2D, t->gl);

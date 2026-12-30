@@ -31,10 +31,10 @@ static int index_report(const char *path)
               (entries.empty() || fread(entries.data(), sizeof(s2tc_entry), entries.size(), f) == entries.size());
     fclose(f);
     if (!ok) { fprintf(stderr, "%s: index unreadable\n", path); return 2; }
-    unsigned long long by_source[8] = {}, by_encoding[4] = {}, bytes = 0;
+    unsigned long long by_source[8] = {}, by_encoding[5] = {}, bytes = 0;
     for (const s2tc_entry &e : entries) {
         ++by_source[e.source & 7];
-        ++by_encoding[e.encoding & 3];
+        if (e.encoding < 5) ++by_encoding[e.encoding];
         bytes += e.bytes;
     }
     uint32_t covered = s2tc_covered(h.sources);
@@ -42,17 +42,17 @@ static int index_report(const char *path)
            static_cast<unsigned long long>(h.entry_count), static_cast<unsigned long long>(h.textures),
            static_cast<unsigned long long>(h.file_size), h.sources, (covered & 2u) ? " DXT1" : "", (covered & 8u) ? " DXT3" : "",
            (covered & 32u) ? " DXT5" : "");
-    printf("levels by source: DXT1 %llu, DXT3 %llu, DXT5 %llu, other %llu; by encoding: ETC2 RGB %llu, ETC2 RGBA %llu, ASTC 4x4 %llu; "
+    printf("levels by source: DXT1 %llu, DXT3 %llu, DXT5 %llu, other %llu; by encoding: ETC2 RGB %llu, ETC2 RGBA %llu, ASTC 4x4 %llu, ASTC 6x6 %llu; "
            "blocks %llu bytes\n", by_source[1], by_source[3], by_source[5],
            static_cast<unsigned long long>(entries.size()) - by_source[1] - by_source[3] - by_source[5], by_encoding[1], by_encoding[2],
-           by_encoding[3], bytes);
+           by_encoding[3], by_encoding[4], bytes);
     return 0;
 }
 
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s scan|convert|remove|index GAME|CACHE_FILE [etc2|astc] [THREADS] [dxt1,dxt3,dxt5]\n", argv[0]);
+        fprintf(stderr, "usage: %s scan|convert|remove|index GAME|CACHE_FILE [etc2|astc|astc6x6] [THREADS] [dxt1,dxt3,dxt5]\n", argv[0]);
         return 2;
     }
     const char *command = argv[1], *game = argv[2];
@@ -79,7 +79,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "unknown command\n");
         return 2;
     }
-    int format = !strcmp(argv[3], "astc") ? 2 : 1;
+    int is_astc6 = !strcmp(argv[3], "astc6x6");
+    if (is_astc6) setenv("S2TC_ASTC_BLOCK", "6x6", 1);
+    int format = (!strcmp(argv[3], "astc") || is_astc6) ? 2 : 1;
     int threads = argc > 4 ? atoi(argv[4]) : 0;
     unsigned sources = 0;      /* S2TC_SOURCE_BIT (s2tc.h): DXT1 2, DXT3 8, DXT5 32 */
     if (argc > 5) {

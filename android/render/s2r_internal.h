@@ -333,6 +333,30 @@ typedef struct s2r_ff_uniforms {
 } s2r_ff_uniforms;
 void s2r_ff_uniforms_fill(s2r_device *d, const s2r_draw *draw, s2r_ff_uniforms *u);
 
+/* Feature flag for Static Backdrop Fog + Half-Lambert soft-wrap lighting (ANGLE GLES 3.0 -> Metal).
+ * Set to 0 to compare Before/After FPS & visuals with zero runtime overhead. */
+#ifndef ENABLE_BACKDROP_FOG
+#define ENABLE_BACKDROP_FOG 1
+#endif
+#ifndef BACKDROP_FOG_START
+#define BACKDROP_FOG_START 140.0f
+#endif
+#ifndef BACKDROP_FOG_END
+#define BACKDROP_FOG_END 420.0f
+#endif
+#ifndef BACKDROP_FOG_COLOR_R
+#define BACKDROP_FOG_COLOR_R 0.72f
+#endif
+#ifndef BACKDROP_FOG_COLOR_G
+#define BACKDROP_FOG_COLOR_G 0.81f
+#endif
+#ifndef BACKDROP_FOG_COLOR_B
+#define BACKDROP_FOG_COLOR_B 0.92f
+#endif
+#ifndef BACKDROP_ANISO_LEVEL
+#define BACKDROP_ANISO_LEVEL 4u
+#endif
+
 /* The port uniform block of every program (binding 3): flip and half pixel,
  * alpha reference, fog colour, VPOS fix, fog parameters. */
 typedef struct s2r_port_block { float flip[4], alpha[4], fog_color[4], vpos[4], fog[4]; } s2r_port_block;

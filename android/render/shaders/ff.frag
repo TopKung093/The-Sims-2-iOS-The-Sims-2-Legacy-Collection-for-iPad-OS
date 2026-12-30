@@ -270,7 +270,11 @@ void main()
         t = FF_TEX_7 != 0 ? ff_tex7(ff_project(io_5_7, FF_PROJ_7)) : vec4(0.0, 0.0, 0.0, 1.0);
         ff_stage(false, FF_COP_7, FF_CA1_7, FF_CA2_7, FF_AOP_7, FF_AA1_7, FF_AA2_7, FF_TEMP_7, t, v_diffuse, v_specular, current, temp);
     }
+#if defined(ENABLE_BACKDROP_FOG) && (ENABLE_BACKDROP_FOG != 0)
+    if (FF_ADD_SPECULAR != 0 && io_11_0.y <= 0.5) current.rgb = clamp(current.rgb + v_specular.rgb, 0.0, 1.0);
+#else
     if (FF_ADD_SPECULAR != 0) current.rgb = clamp(current.rgb + v_specular.rgb, 0.0, 1.0);
+#endif
     if (FF_FOG != 0) {
         // d3d9_ff.c: f = (end - c) * scale (linear), exp(-d c), exp(-(d c)^2) on the fog coordinate.
         float c = io_11_0.x;
