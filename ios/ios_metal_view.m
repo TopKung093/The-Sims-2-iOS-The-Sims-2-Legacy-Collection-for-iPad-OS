@@ -24,10 +24,6 @@ static BOOL is_town_placement_mode(void) {
     return tool == 2 || tool == 7;
 }
 
-static BOOL is_holding_town_lot(void) {
-    return is_town_mode() && s2_touch_tool() == 7;
-}
-
 static BOOL is_inventory_buy_like_mode(void) {
     unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
     int tool = s2_touch_tool();
@@ -57,9 +53,11 @@ static BOOL is_pan1_allowed_state(void) {
         return NO;
     }
     if (ctx == S2_TOUCH_TOWN) {
-        /* Allow 1-finger camera pan only with navigation/default (0/1).
-         * Preserve 1-finger drag/placement for lot placement/moving (7),
+        /* Allow 1-finger camera pan with navigation/default (0/1) and empty-handed MoveLot
+         * (7, subkind 2; gated further by townMoveLotHeld once a lot is picked up).
+         * Preserve 1-finger drag for PlaceNewLot/PlaceLotFromInventory (7, subkind 1),
          * neighborhood decor (2), bulldoze/evict/package (5), etc. */
+        if (tool == 7) return (s2_ios_town_tool_subkind() == 2);
         return (tool == 0 || tool == 1);
     }
     if (ctx == S2_TOUCH_LIVE) return YES;
@@ -216,6 +214,9 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @property (nonatomic, assign) uint64_t secondFingerStartNs;
 @property (nonatomic, assign) CGPoint secondFingerStartPt;
 @property (nonatomic, assign) BOOL wasInventoryBuyLikeMode;
+@property (nonatomic, assign) BOOL townMoveLotHeld;
+@property (nonatomic, assign) uint64_t lastTownToolToken;
+@property (nonatomic, assign) uint64_t lastTownLotMoveNs;
 @property (nonatomic, assign) BOOL cameraOrbitMode;
 @property (nonatomic, assign) BOOL pointerButtonDown;
 @property (nonatomic, assign) int pointerButtonIndex;
@@ -235,10 +236,12 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 - (void)applyRenderScalePct:(int)pct;
 - (void)resetTouchState;
 - (void)syncInventoryBuyLikeMode;
+- (void)syncTownToolState;
 - (CGPoint)normPoint:(CGPoint)pt;
 - (void)mapPoint:(CGPoint)pt toX:(int *)gx y:(int *)gy;
 - (BOOL)isPointInsideGameViewport:(CGPoint)pt;
 - (BOOL)isEffectivelyHoldingInventoryObject;
+- (BOOL)isEffectivelyHoldingTownLot;
 - (BOOL)isHoldingAnyObject;
 - (BOOL)isObjectPlacementModeActive;
 - (void)armInventoryPickupGrace;
@@ -582,6 +585,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     [self mapPoint:prevPt toX:&x0 y:&y0];
     [self mapPoint:pt toX:&x1 y:&y1];
+    if (x0 == x1 && y0 == y1) return;
     /* Single-lock atomic move: clamps both endpoints against live screen size and never doubles the delta. */
     void_input_mouse_move_to(x0, y0, x1, y1);
 }
@@ -797,6 +801,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     [self releaseVirtualHoldIfNeeded];
     self.topEdgeGuardTouch = NO;
     [self setInvHolding:NO reason:"reset"];
+    self.townMoveLotHeld = NO;
+    self.lastTownLotMoveNs = 0;
     self.invPickupGraceUntilNs = 0;
     self.pan1PickSeq = 0;
     self.pendingInvTapSeq = 0;
@@ -824,6 +830,23 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
 }
 
+- (void)syncTownToolState {
+    int sub = is_town_mode() ? s2_ios_town_tool_subkind() : 0;
+    uint64_t tok = s2_touch_tool_token();
+    if (sub != 2 || tok != self.lastTownToolToken) {
+        self.townMoveLotHeld = NO;
+        self.lastTownToolToken = tok;
+    }
+}
+
+- (BOOL)isEffectivelyHoldingTownLot {
+    if (!is_town_mode() || s2_touch_tool() != 7) return NO;
+    int sub = s2_ios_town_tool_subkind();
+    if (sub == 1) return YES; /* PlaceNewLot / PlaceLotFromInventory */
+    if (sub == 2) return self.townMoveLotHeld; /* MoveLot only after picking up a lot */
+    return NO;
+}
+
 - (BOOL)isEffectivelyHoldingInventoryObject {
     int eng = s2_ios_inv_tool_holding();
     BOOL inGrace = self.pickupClickPending || (self.pendingInvTapSeq != 0) ||
@@ -832,7 +855,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 }
 
 - (BOOL)isHoldingAnyObject {
-    if (is_holding_object() || is_holding_town_lot()) return YES;
+    if (is_holding_object() || [self isEffectivelyHoldingTownLot]) return YES;
     return (s2_touch_tool() == 8 || is_inventory_buy_like_mode()) && [self isEffectivelyHoldingInventoryObject];
 }
 
@@ -1043,6 +1066,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     atomic_store(&g_preview_touch_state, (void_monotonic_ns() & ~UINT64_C(1)) | 1u);
     if (self.onCanvasTouchBegan) self.onCanvasTouchBegan();
     [self syncInventoryBuyLikeMode];
+    [self syncTownToolState];
     self.touchSeq++;
     self.longPressShiftSeq++;
     self.longPressShiftFired = NO;
@@ -1063,6 +1087,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     if (self.buyAnchorTouch && all.count >= 3) {
         self.buyCancelled = YES;
         [self setInvHolding:NO reason:"3finger_cancel"];
+        self.townMoveLotHeld = NO;
         self.pan1PickSeq = 0;
         self.pendingInvTapSeq = 0;
         [self releasePendingPickupClickIfNeeded];
@@ -1093,6 +1118,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.catalogRegionTouch = NO;
         self.suppressTap2 = YES;
         [self setInvHolding:NO reason:"3finger_reset"];
+        self.townMoveLotHeld = NO;
         self.pan1PickSeq = 0;
         self.pendingInvTapSeq = 0;
         self.secondFingerTouch = nil;
@@ -1188,12 +1214,13 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     self.catalogRegionTouch = placementMode && (pt.y >= self.bounds.size.height * 0.62);
     BOOL effInvHold = [self isEffectivelyHoldingInventoryObject];
     BOOL isInvWorldTouch = (s2_inv_should_anchor_world_touch(s2_touch_tool(), self.catalogRegionTouch, effInvHold) != 0);
-    BOOL isTownLotWorldTouch = is_holding_town_lot() && !self.catalogRegionTouch;
+    BOOL isTownLotWorldTouch = [self isEffectivelyHoldingTownLot] && !self.catalogRegionTouch;
     if (is_holding_object() || isInvWorldTouch || isTownLotWorldTouch) {
         unfreeze_held_object();
         [self warpCursorTo:pt];
         self.buyAnchorTouch = t;
         self.buyAnchorStartNs = void_monotonic_ns();
+        self.lastTownLotMoveNs = 0;
         self.buyRotateLocked = NO;
         self.buyCancelled = NO;
         return;
@@ -1298,6 +1325,15 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         if (!self.buyCancelled) {
             unfreeze_held_object();
             CGPoint cur = [self.buyAnchorTouch locationInView:self];
+            if ([self isEffectivelyHoldingTownLot]) {
+                uint64_t nowNs = void_monotonic_ns();
+                if (nowNs - self.lastTownLotMoveNs < 16ull * NSEC_PER_MSEC) {
+                    if (self.buyRotateLocked) self.lastBuyPt = cur;
+                    self.lastTouchPt = cur;
+                    return;
+                }
+                self.lastTownLotMoveNs = nowNs;
+            }
             if (self.buyRotateLocked) {
                 [self moveCursorFrom:self.lastBuyPt to:cur];
                 self.lastBuyPt = cur;
@@ -1493,19 +1529,22 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         return;
     }
     BOOL effInvHold = [self isEffectivelyHoldingInventoryObject];
-    if (((s2_touch_tool() == 8 && (effInvHold || self.pendingInvTapSeq != 0)) || is_holding_town_lot()) &&
+    BOOL effTownHold = [self isEffectivelyHoldingTownLot];
+    if (((s2_touch_tool() == 8 && (effInvHold || self.pendingInvTapSeq != 0)) || effTownHold) &&
         pickIsWorld && !self.draggingLeft && !self.pan1Engaged && moved1 >= 10.0) {
         /* Inventory or Neighborhood Lot tool dragging on lower 3D world strip: promote to buyAnchorTouch so
          * 2nd-finger rotate (0xBE) and 3-finger cancel work identically across the whole map. */
         self.buyAnchorTouch = t;
         self.buyAnchorStartNs = self.primaryTouchStartNs;
+        self.lastTownLotMoveNs = 0;
         self.buyRotateLocked = NO;
         self.buyCancelled = NO;
         self.catalogRegionTouch = NO;
         [self moveCursorFrom:prevPt to:pt];
         return;
     }
-    BOOL pan1ToolAllowed = (s2_inv_can_pan1_with_pending(is_pan1_allowed_state(), s2_touch_tool(), effInvHold, self.pendingInvTapSeq != 0) != 0);
+    BOOL townBlocked = effTownHold;
+    BOOL pan1ToolAllowed = !townBlocked && (s2_inv_can_pan1_with_pending(is_pan1_allowed_state(), s2_touch_tool(), effInvHold, self.pendingInvTapSeq != 0) != 0);
     BOOL canPan1 = moved1 >= 14.0 &&
         !is_holding_object() &&
         !inCatalog &&
@@ -1578,15 +1617,18 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.pan1PickResult = 0;
         self.pan1PickSeq = 0;
         self.pendingInvTapSeq = 0;
+        self.lastTownLotMoveNs = 0;
         BOOL liftInBottomPanel = (pt.y >= self.bounds.size.height * 0.62);
         s2_inv_lift_action_t liftAct = s2_inv_on_buy_anchor_lift_ex(wasCancel, flushedPickup, moved >= 10.0, liftInBottomPanel);
         if (liftAct == S2_INV_LIFT_CLEAR_NOW) {
             [self setInvHolding:NO reason:"buy_anchor_clear"];
+            self.townMoveLotHeld = NO;
         } else if (liftAct == S2_INV_LIFT_KEEP && self.invHoldingItem) {
             ilog("[inv-state] hold=1 keep reason=buy_anchor_flushed_keep bottom=%d moved=%.1f tool=%d ctx=%X",
                  liftInBottomPanel ? 1 : 0, moved, s2_touch_tool(), s2_touch_context());
         }
         if (wasCancel) {
+            self.townMoveLotHeld = NO;
             [self restoreSavedDirectUiCursorIfIdle];
             return;
         }
@@ -1639,6 +1681,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
                 [self scheduleAutoButtonUp:1 afterMs:35];
                 self.pendingInvTapSeq = 0;
                 [self setInvHolding:NO reason:"tap2_right_click"];
+                self.townMoveLotHeld = NO;
                 ilog("[tap2] right click (%d ms)", (int)elapsedMs);
             }
             [self endAllCameraGestures];
@@ -1689,6 +1732,12 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         return;
     }
     int curTool = s2_touch_tool();
+    if (is_town_mode() && curTool == 7 && s2_ios_town_tool_subkind() == 2 && moved < 10.0) {
+        BOOL pickWorld = pickDone ? (((pickResult & 3) == 2) || ((pickResult & 8192) != 0))
+                                  : (pt.y < self.bounds.size.height * 0.62);
+        self.townMoveLotHeld = pickWorld;
+        self.lastTownToolToken = s2_touch_tool_token();
+    }
     BOOL inInvCtx = is_live_mode() || curTool == 8 || is_inventory_buy_like_mode();
     if (moved < 10.0 && !pickDone && inInvCtx && pickSeq != 0) {
         /* Async s2_touch_pick has not returned yet: keep current hold state and resolve on callback

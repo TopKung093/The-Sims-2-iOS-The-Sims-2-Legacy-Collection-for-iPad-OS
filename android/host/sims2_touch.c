@@ -743,6 +743,8 @@ int s2_touch_object_cost(void) { return atomic_load(&shown_cost); }
 #ifdef __APPLE__
 static _Atomic int inv_tool_holding = -1; /* -1 = unknown, 0 = empty, 1 = holding object */
 int s2_ios_inv_tool_holding(void) { return atomic_load(&inv_tool_holding); }
+static _Atomic int town_tool_subkind = 0; /* 0 = none, 1 = PlaceNewLot/PlaceLotFromInventory, 2 = MoveLot */
+int s2_ios_town_tool_subkind(void) { return atomic_load(&town_tool_subkind); }
 #endif
 
 static void touch_tool_clear(void)
@@ -755,6 +757,7 @@ static void touch_tool_clear(void)
     atomic_store(&shown_object, 0);atomic_store(&preview_object, 0);
 #ifdef __APPLE__
     atomic_store(&inv_tool_holding, -1);
+    atomic_store(&town_tool_subkind, 0);
 #endif
 }
 
@@ -3828,17 +3831,17 @@ void s2_touch_pump(void)
 #ifdef __APPLE__
     static unsigned inv_diag_ctx = ~0u;
     static uint32_t inv_diag_tool = 0, inv_diag_vt = 0, inv_diag_obj = ~0u;
-    static int inv_diag_kind = -99, inv_diag_hold = -99;
+    static int inv_diag_kind = -99, inv_diag_hold = -99, inv_diag_town_sub = -99;
 #endif
     if (strncmp(type, ".?AVcTSUserTool", 15)) {
 #ifdef __APPLE__
         unsigned cur_ctx = s2_touch_context();
         uint32_t d_vt = (tool && void_vm_readable(tool, 4)) ? MEM32(tool) : 0;
         if (cur_ctx != inv_diag_ctx || tool != inv_diag_tool || d_vt != inv_diag_vt ||
-            0 != inv_diag_kind || 0 != inv_diag_obj || -1 != inv_diag_hold) {
+            0 != inv_diag_kind || 0 != inv_diag_obj || -1 != inv_diag_hold || 0 != inv_diag_town_sub) {
             inv_diag_ctx = cur_ctx; inv_diag_tool = tool; inv_diag_vt = d_vt;
-            inv_diag_kind = 0; inv_diag_obj = 0; inv_diag_hold = -1;
-            void_log("[inv-diag] ctx=%X tool=%08X vt=%08X type=%s kind=%d obj=%08X invHold=-1",
+            inv_diag_kind = 0; inv_diag_obj = 0; inv_diag_hold = -1; inv_diag_town_sub = 0;
+            void_log("[inv-diag] ctx=%X tool=%08X vt=%08X type=%s kind=%d obj=%08X invHold=-1 townSub=0",
                 cur_ctx, tool, d_vt, type, 0, 0u);
         }
 #endif
@@ -3865,13 +3868,20 @@ void s2_touch_pump(void)
     {
         int cur_inv_hold = (kind == 8) ? touch_inventory_holding(tool) : -1;
         atomic_store(&inv_tool_holding, cur_inv_hold);
+        int cur_town_sub = 0;
+        if (kind == 7) {
+            cur_town_sub = !strcmp(type, ".?AVcTSUserToolMoveLot@@") ? 2 : 1;
+        }
+        atomic_store(&town_tool_subkind, cur_town_sub);
         unsigned cur_ctx = s2_touch_context();
         if (cur_ctx != inv_diag_ctx || tool != inv_diag_tool || vtable != inv_diag_vt ||
-            kind != inv_diag_kind || object != inv_diag_obj || cur_inv_hold != inv_diag_hold) {
+            kind != inv_diag_kind || object != inv_diag_obj || cur_inv_hold != inv_diag_hold ||
+            cur_town_sub != inv_diag_town_sub) {
             inv_diag_ctx = cur_ctx; inv_diag_tool = tool; inv_diag_vt = vtable;
             inv_diag_kind = kind; inv_diag_obj = object; inv_diag_hold = cur_inv_hold;
-            void_log("[inv-diag] ctx=%X tool=%08X vt=%08X type=%s kind=%d obj=%08X invHold=%d",
-                cur_ctx, tool, vtable, type, kind, object, cur_inv_hold);
+            inv_diag_town_sub = cur_town_sub;
+            void_log("[inv-diag] ctx=%X tool=%08X vt=%08X type=%s kind=%d obj=%08X invHold=%d townSub=%d",
+                cur_ctx, tool, vtable, type, kind, object, cur_inv_hold, cur_town_sub);
         }
     }
 #endif
