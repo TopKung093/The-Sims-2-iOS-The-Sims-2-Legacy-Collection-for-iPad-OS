@@ -192,6 +192,17 @@ static uint32_t mouse_key_state(void)
 
 static void pend(uint32_t msg, uint32_t wparam, uint32_t lparam)
 {
+#ifdef __APPLE__
+    /* Coalesce consecutive WM_MOUSEMOVE entries with identical button/modifier state so
+     * 120Hz touch drags do not queue multiple redundant raycasts/road-snaps per game tick. */
+    if (msg == 0x0200u && pending_count > 0 &&
+        pending[pending_count - 1].msg == 0x0200u &&
+        pending[pending_count - 1].wparam == wparam &&
+        pending[pending_count - 1].warp_hwnd == 0) {
+        pending[pending_count - 1].lparam = lparam;
+        return;
+    }
+#endif
     if (pending_count < pending_limit()) pending[pending_count++] = (pending_t){msg, wparam, lparam, 0};
 }
 
