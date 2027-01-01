@@ -750,7 +750,7 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
         void (^stripEnded)(void) = ^{
             Sims2TouchpadOverlayView *ss = weakSelf;
             if (!ss) return;
-            if (ss.cam2Mode == Sims2TpCam2ModeNone && !ss.pitchStrip.activeTouch) {
+            if (ss.cam2Mode == Sims2TpCam2ModeNone && !ss.pitchStrip.activeTouch && ss.zoomRepeatDir == 0) {
                 [ss releaseCamContactIfNeeded];
             }
         };
@@ -786,6 +786,10 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
         [zIn addTarget:self action:@selector(stopZoomRepeat) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit)];
         [zOut addTarget:self action:@selector(onZoomOutDown) forControlEvents:UIControlEventTouchDown];
         [zOut addTarget:self action:@selector(stopZoomRepeat) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel | UIControlEventTouchDragExit)];
+        zIn.layer.cornerRadius = 12.0;
+        zIn.layer.masksToBounds = YES;
+        zOut.layer.cornerRadius = 12.0;
+        zOut.layer.masksToBounds = YES;
         self.zoomInBtn = zIn;
         self.zoomOutBtn = zOut;
 
@@ -803,7 +807,7 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
             [zIn.widthAnchor constraintEqualToConstant:40.0],
             [zIn.heightAnchor constraintEqualToConstant:40.0],
             [zSep.widthAnchor constraintEqualToConstant:20.0],
-            [zSep.heightAnchor constraintEqualToConstant:0.75],
+            [zSep.heightAnchor constraintEqualToConstant:1.0],
             [zOut.widthAnchor constraintEqualToConstant:40.0],
             [zOut.heightAnchor constraintEqualToConstant:40.0],
             [zStack.topAnchor constraintEqualToAnchor:zpill.contentView.topAnchor constant:4.0],
@@ -1207,16 +1211,32 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
 
 - (void)fireZoomStep:(int)dir {
     if (!is_world_camera_context()) return;
-    void_input_mouse_wheel(dir > 0 ? 120 : -120);
+    [self ensureCamContact];
+    /* Native continuous camera zoom works directly on town_camera and lot_camera
+     * regardless of where the virtual cursor is positioned (HUD/catalog/edge).
+     * Positive zoom moves closer (distance * expf(-zoom)), negative zooms out. */
+    float step = (dir > 0) ? 0.16f : -0.16f;
+    if (!s2_touch_camera(0.0f, 0.0f, 0.0f, step, 0.0f)) {
+        void_input_mouse_wheel(dir > 0 ? 120 : -120);
+    }
+}
+
+- (void)updateZoomButtonHighlight:(int)dir {
+    UIColor *activeBg = [UIColor colorWithRed:0.18 green:0.90 blue:0.42 alpha:0.24];
+    self.zoomInBtn.backgroundColor = (dir > 0) ? activeBg : [UIColor clearColor];
+    self.zoomOutBtn.backgroundColor = (dir < 0) ? activeBg : [UIColor clearColor];
+    self.zoomInBtn.transform = (dir > 0) ? CGAffineTransformMakeScale(0.92, 0.92) : CGAffineTransformIdentity;
+    self.zoomOutBtn.transform = (dir < 0) ? CGAffineTransformMakeScale(0.92, 0.92) : CGAffineTransformIdentity;
 }
 
 - (void)startZoomRepeatWithDir:(int)dir {
     [self stopZoomRepeat];
     self.zoomRepeatDir = dir;
+    [self updateZoomButtonHighlight:dir];
     [self fireZoomStep:dir];
     if (self.onOverlayTouchBegan) self.onOverlayTouchBegan();
     __weak typeof(self) weakSelf = self;
-    self.zoomRepeatTimer = [NSTimer scheduledTimerWithTimeInterval:0.09 repeats:YES block:^(NSTimer *timer) {
+    NSTimer *t = [NSTimer timerWithTimeInterval:0.085 repeats:YES block:^(NSTimer *timer) {
         (void)timer;
         Sims2TouchpadOverlayView *ss = weakSelf;
         if (!ss || ss.hidden || ss.zoomRepeatDir == 0) {
@@ -1225,16 +1245,23 @@ typedef NS_ENUM(NSInteger, Sims2TpCam2Mode) {
         }
         [ss fireZoomStep:ss.zoomRepeatDir];
     }];
+    [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
+    self.zoomRepeatTimer = t;
 }
 
 - (void)onZoomInDown { [self startZoomRepeatWithDir:1]; }
 - (void)onZoomOutDown { [self startZoomRepeatWithDir:-1]; }
 
 - (void)stopZoomRepeat {
+    BOOL wasActive = (self.zoomRepeatDir != 0) || (self.zoomRepeatTimer != nil);
     self.zoomRepeatDir = 0;
     if (self.zoomRepeatTimer) {
         [self.zoomRepeatTimer invalidate];
         self.zoomRepeatTimer = nil;
+    }
+    [self updateZoomButtonHighlight:0];
+    if (wasActive && self.cam2Mode == Sims2TpCam2ModeNone && !self.pitchStrip.activeTouch) {
+        [self releaseCamContactIfNeeded];
     }
 }
 

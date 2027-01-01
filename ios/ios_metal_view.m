@@ -13,6 +13,21 @@ static BOOL is_live_mode(void) {
     return ctx == S2_TOUCH_LIVE;
 }
 
+static BOOL is_town_mode(void) {
+    unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
+    return ctx == S2_TOUCH_TOWN;
+}
+
+static BOOL is_town_placement_mode(void) {
+    if (!is_town_mode()) return NO;
+    int tool = s2_touch_tool();
+    return tool == 2 || tool == 7;
+}
+
+static BOOL is_holding_town_lot(void) {
+    return is_town_mode() && s2_touch_tool() == 7;
+}
+
 static BOOL is_inventory_buy_like_mode(void) {
     unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
     int tool = s2_touch_tool();
@@ -21,7 +36,7 @@ static BOOL is_inventory_buy_like_mode(void) {
 }
 
 static BOOL is_object_placement_mode(void) {
-    return is_buy_or_build_mode() || is_inventory_buy_like_mode();
+    return is_buy_or_build_mode() || is_inventory_buy_like_mode() || is_town_placement_mode();
 }
 
 static BOOL is_holding_object(void) {
@@ -35,12 +50,17 @@ static BOOL is_world_camera_context(void) {
 
 static BOOL is_pan1_allowed_state(void) {
     unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
-    if (ctx == S2_TOUCH_TOWN) return YES;
     int tool = s2_touch_tool();
     if (tool == 2 || tool == 8) {
         /* Never 1-finger camera pan while holding an object (2) or using the Inventory
          * Hand/Object tool (8); use 2-finger pan/twist/pinch/tilt for camera control. */
         return NO;
+    }
+    if (ctx == S2_TOUCH_TOWN) {
+        /* Allow 1-finger camera pan only with navigation/default (0/1).
+         * Preserve 1-finger drag/placement for lot placement/moving (7),
+         * neighborhood decor (2), bulldoze/evict/package (5), etc. */
+        return (tool == 0 || tool == 1);
     }
     if (ctx == S2_TOUCH_LIVE) return YES;
     if (ctx == S2_TOUCH_BUY || ctx == S2_TOUCH_BUILD) {
@@ -802,7 +822,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 }
 
 - (BOOL)isHoldingAnyObject {
-    if (is_holding_object()) return YES;
+    if (is_holding_object() || is_holding_town_lot()) return YES;
     return (s2_touch_tool() == 8 || is_inventory_buy_like_mode()) && [self isEffectivelyHoldingInventoryObject];
 }
 
@@ -1158,7 +1178,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     self.catalogRegionTouch = placementMode && (pt.y >= self.bounds.size.height * 0.62);
     BOOL effInvHold = [self isEffectivelyHoldingInventoryObject];
     BOOL isInvWorldTouch = (s2_inv_should_anchor_world_touch(s2_touch_tool(), self.catalogRegionTouch, effInvHold) != 0);
-    if (is_holding_object() || isInvWorldTouch) {
+    BOOL isTownLotWorldTouch = is_holding_town_lot() && !self.catalogRegionTouch;
+    if (is_holding_object() || isInvWorldTouch || isTownLotWorldTouch) {
         unfreeze_held_object();
         [self warpCursorTo:pt];
         self.buyAnchorTouch = t;
@@ -1233,11 +1254,11 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             ilog("[cheat] direct long-press Shift+click fired");
         });
     } else {
-        BOOL allowAutoDrag = !placementMode || (curTool == 3 || curTool == 4 || curTool == 5 || curTool == 7);
+        BOOL allowAutoDrag = !placementMode || (curTool == 3 || curTool == 4 || curTool == 5 || (curTool == 7 && !is_town_mode()));
         if (allowAutoDrag) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 int laterTool = s2_touch_tool();
-                BOOL laterAllow = !is_object_placement_mode() || (laterTool == 3 || laterTool == 4 || laterTool == 5 || laterTool == 7);
+                BOOL laterAllow = !is_object_placement_mode() || (laterTool == 3 || laterTool == 4 || laterTool == 5 || (laterTool == 7 && !is_town_mode()));
                 if (self.touchSeq == seq && laterAllow && !self.multiTouchActive && !self.draggingLeft && !self.pan1Engaged &&
                     !self.rot2Engaged && !self.tilt2Engaged) {
                     [self warpCursorTo:self.startPt];
@@ -1413,9 +1434,9 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         ((self.pan1PickResult & 64) != 0) ||
         (((self.pan1PickResult & 3) == 1) && !(self.pan1PickResult & 8192) && (self.startPt.y >= self.bounds.size.height * 0.62))
     );
-    BOOL pickIsLiveCatalogThumb = self.pan1PickDone && is_live_mode() && ((self.pan1PickResult & 64) != 0);
+    BOOL pickIsCatalogThumb = self.pan1PickDone && (is_live_mode() || is_town_mode()) && ((self.pan1PickResult & 64) != 0);
     BOOL inBottomZone = (self.startPt.y >= self.bounds.size.height * 0.62);
-    BOOL inCatalog = !pickIsWorld && ((placementMode && pickIsCatalogUI) || pickIsLiveCatalogThumb);
+    BOOL inCatalog = !pickIsWorld && ((placementMode && pickIsCatalogUI) || pickIsCatalogThumb);
     static uint32_t lastDiagSeq = UINT32_MAX;
     if (inCatalog && !self.draggingLeft && !is_holding_object()) {
         if (moved1 >= 10.0) {
@@ -1462,9 +1483,10 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         return;
     }
     BOOL effInvHold = [self isEffectivelyHoldingInventoryObject];
-    if (s2_touch_tool() == 8 && (effInvHold || self.pendingInvTapSeq != 0) && pickIsWorld && !self.draggingLeft && !self.pan1Engaged && moved1 >= 10.0) {
-        /* Inventory tool dragging on lower 3D world strip while holding an item: promote to buyAnchorTouch so
-         * 2nd-finger rotate (0xBE) and 3-finger cancel work identically across the whole lot. */
+    if (((s2_touch_tool() == 8 && (effInvHold || self.pendingInvTapSeq != 0)) || is_holding_town_lot()) &&
+        pickIsWorld && !self.draggingLeft && !self.pan1Engaged && moved1 >= 10.0) {
+        /* Inventory or Neighborhood Lot tool dragging on lower 3D world strip: promote to buyAnchorTouch so
+         * 2nd-finger rotate (0xBE) and 3-finger cancel work identically across the whole map. */
         self.buyAnchorTouch = t;
         self.buyAnchorStartNs = self.primaryTouchStartNs;
         self.buyRotateLocked = NO;
@@ -1478,7 +1500,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         !is_holding_object() &&
         !inCatalog &&
         pan1ToolAllowed &&
-        (self.pan1PickDone ? (pickIsWorld || !pickIsCatalogUI) : (!inBottomZone || !is_lot_mode()));
+        (self.pan1PickDone ? (pickIsWorld || !pickIsCatalogUI) : (!inBottomZone || !is_world_camera_context()));
     if (canPan1) {
         if (self.draggingLeft) {
             void_input_mouse_button(0, 0);
