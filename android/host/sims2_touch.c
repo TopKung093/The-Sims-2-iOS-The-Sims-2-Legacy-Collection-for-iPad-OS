@@ -747,6 +747,8 @@ static _Atomic int town_tool_subkind = 0; /* 0 = none, 1 = PlaceNewLot/PlaceLotF
 int s2_ios_town_tool_subkind(void) { return atomic_load(&town_tool_subkind); }
 static _Atomic int unlisted_build_tool = 0; /* 1 when an unlisted cTSUserTool* is active in Buy/Build */
 int s2_ios_unlisted_build_tool(void) { return atomic_load(&unlisted_build_tool); }
+static _Atomic int build_tool_subkind = 0; /* 0 = drag/default, 1 = hover-to-place & click-to-place (CurvedPool/PoolCorner) */
+int s2_ios_build_tool_subkind(void) { return atomic_load(&build_tool_subkind); }
 static _Atomic int focused_text_editable = 0; /* 1 when focused Sims 2 window is an editable text box */
 int s2_ios_focused_text_editable(void) { return atomic_load(&focused_text_editable); }
 #endif
@@ -763,6 +765,7 @@ static void touch_tool_clear(void)
     atomic_store(&inv_tool_holding, -1);
     atomic_store(&town_tool_subkind, 0);
     atomic_store(&unlisted_build_tool, 0);
+    atomic_store(&build_tool_subkind, 0);
 #endif
 }
 
@@ -3808,6 +3811,7 @@ void s2_touch_pump(void)
         s2_ios_ui_rects_clear();
         atomic_store(&focused_text_editable, 0);
         atomic_store(&unlisted_build_tool, 0);
+        atomic_store(&build_tool_subkind, 0);
 #endif
         atomic_store(&shown_height_tool, 0); atomic_store(&shown_cost, -1); atomic_store(&shown_tool, 0); atomic_store(&shown_fill_kind, 0); s2_touch_input_context(0); return;
     }
@@ -3844,7 +3848,7 @@ void s2_touch_pump(void)
 #ifdef __APPLE__
     static unsigned inv_diag_ctx = ~0u;
     static uint32_t inv_diag_tool = 0, inv_diag_vt = 0, inv_diag_obj = ~0u;
-    static int inv_diag_kind = -99, inv_diag_hold = -99, inv_diag_town_sub = -99, inv_diag_unlisted = -99;
+    static int inv_diag_kind = -99, inv_diag_hold = -99, inv_diag_town_sub = -99, inv_diag_unlisted = -99, inv_diag_build_sub = -99;
 #endif
     if (strncmp(type, ".?AVcTSUserTool", 15)) {
 #ifdef __APPLE__
@@ -3852,11 +3856,11 @@ void s2_touch_pump(void)
         uint32_t d_vt = (tool && void_vm_readable(tool, 4)) ? MEM32(tool) : 0;
         if (cur_ctx != inv_diag_ctx || tool != inv_diag_tool || d_vt != inv_diag_vt ||
             0 != inv_diag_kind || 0 != inv_diag_obj || -1 != inv_diag_hold ||
-            0 != inv_diag_town_sub || 0 != inv_diag_unlisted) {
+            0 != inv_diag_town_sub || 0 != inv_diag_unlisted || 0 != inv_diag_build_sub) {
             inv_diag_ctx = cur_ctx; inv_diag_tool = tool; inv_diag_vt = d_vt;
             inv_diag_kind = 0; inv_diag_obj = 0; inv_diag_hold = -1;
-            inv_diag_town_sub = 0; inv_diag_unlisted = 0;
-            void_log("[inv-diag] ctx=%X tool=%08X vt=%08X type=%s kind=%d obj=%08X invHold=-1 townSub=0 unlisted=0",
+            inv_diag_town_sub = 0; inv_diag_unlisted = 0; inv_diag_build_sub = 0;
+            void_log("[inv-diag] ctx=%X tool=%08X vt=%08X type=%s kind=%d obj=%08X invHold=-1 townSub=0 unlisted=0 buildSub=0",
                 cur_ctx, tool, d_vt, type, 0, 0u);
         }
 #endif
@@ -3896,14 +3900,22 @@ void s2_touch_pump(void)
             cur_unlisted = 1;
         }
         atomic_store(&unlisted_build_tool, cur_unlisted);
+        int cur_build_sub = 0;
+        if ((cur_mode == S2_TOUCH_BUILD || cur_mode == S2_TOUCH_BUY) &&
+            (strstr(type, "CurvedPool") || strstr(type, "PoolCorner"))) {
+            cur_build_sub = 1; /* Hover-to-move, click-to-place, LeftDown would rotate */
+        }
+        atomic_store(&build_tool_subkind, cur_build_sub);
         if (cur_ctx != inv_diag_ctx || tool != inv_diag_tool || vtable != inv_diag_vt ||
             kind != inv_diag_kind || object != inv_diag_obj || cur_inv_hold != inv_diag_hold ||
-            cur_town_sub != inv_diag_town_sub || cur_unlisted != inv_diag_unlisted) {
+            cur_town_sub != inv_diag_town_sub || cur_unlisted != inv_diag_unlisted ||
+            cur_build_sub != inv_diag_build_sub) {
             inv_diag_ctx = cur_ctx; inv_diag_tool = tool; inv_diag_vt = vtable;
             inv_diag_kind = kind; inv_diag_obj = object; inv_diag_hold = cur_inv_hold;
             inv_diag_town_sub = cur_town_sub; inv_diag_unlisted = cur_unlisted;
-            void_log("[inv-diag] ctx=%X tool=%08X vt=%08X type=%s kind=%d obj=%08X invHold=%d townSub=%d unlisted=%d",
-                cur_ctx, tool, vtable, type, kind, object, cur_inv_hold, cur_town_sub, cur_unlisted);
+            inv_diag_build_sub = cur_build_sub;
+            void_log("[inv-diag] ctx=%X tool=%08X vt=%08X type=%s kind=%d obj=%08X invHold=%d townSub=%d unlisted=%d buildSub=%d",
+                cur_ctx, tool, vtable, type, kind, object, cur_inv_hold, cur_town_sub, cur_unlisted, cur_build_sub);
         }
     }
 #endif
