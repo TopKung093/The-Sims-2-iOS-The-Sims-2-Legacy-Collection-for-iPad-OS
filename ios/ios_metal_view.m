@@ -1132,7 +1132,8 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.buyAnchorTouch = nil;
     }
     if (all.count == 2 && self.draggingLeft && self.primaryDragTouch && !self.pan1Engaged &&
-        (is_holding_object() || is_inventory_buy_like_mode() || self.catalogRegionTouch)) {
+        (is_holding_object() || is_inventory_buy_like_mode() || self.catalogRegionTouch ||
+         (is_buy_or_build_mode() && s2_touch_tool() == 3))) {
         uint64_t heldMs = (void_monotonic_ns() - self.primaryTouchStartNs) / 1000000ull;
         CGPoint cur = self.lastTouchPt;
         CGFloat moved = hypot(cur.x - self.startPt.x, cur.y - self.startPt.y);
@@ -1531,6 +1532,16 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.buyCancelled = NO;
         self.catalogRegionTouch = NO;
         [self moveCursorFrom:prevPt to:pt];
+        return;
+    }
+    if (!self.draggingLeft && !self.pan1Engaged && !self.multiTouchActive &&
+        is_buy_or_build_mode() && s2_touch_tool() == 3 &&
+        !inCatalog && (!inBottomZone || pickIsWorld) && moved1 >= 10.0) {
+        /* Start pool/wall/floor/deck drag immediately on movement instead of waiting 160ms. */
+        [self warpCursorTo:self.startPt];
+        void_input_mouse_button(0, 1);
+        self.draggingLeft = YES;
+        [self moveCursorFrom:self.startPt to:pt];
         return;
     }
     BOOL townBlocked = effTownHold;
