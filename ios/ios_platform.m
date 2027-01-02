@@ -35,6 +35,7 @@ void ios_audio_set_paused(int paused);
 int s2_ios_inv_tool_holding(void);
 int s2_ios_town_tool_subkind(void);
 int s2_ios_unlisted_build_tool(void);
+int s2_ios_build_tool_subkind(void);
 int s2_ios_focused_text_editable(void);
 int s2_ios_point_hits_game_ui(int gx, int gy);
 uint64_t s2_ios_cheats_execute(const char *command);
