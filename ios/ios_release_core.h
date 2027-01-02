@@ -9,11 +9,11 @@ extern "C" {
 #endif
 
 /* --------------------------------------------------------------------------
- * Part 1: MetalFX Spatial Upscaling + Smart Frame Generation (30->60)
+ * Part 1: MetalFX Spatial Upscaling + Performance Modes (Native / Eco 30)
  * -------------------------------------------------------------------------- */
 typedef enum {
     S2_PERF_60_NATIVE = 0,
-    S2_PERF_30_TO_60_FG = 1,
+    S2_PERF_30_TO_60_FG = 1, /* Legacy saved value; resolves cleanly to S2_PERF_60_NATIVE */
     S2_PERF_30_ECO = 2
 } s2_perf_mode_t;
 
@@ -25,10 +25,10 @@ typedef enum {
 } s2_thermal_state_t;
 
 typedef struct {
-    int base_sim_fps;       /* Internal simulation / render FPS (half refresh in FG, 30 Eco/Critical, or native target) */
+    int base_sim_fps;       /* Internal simulation / render FPS (30 Eco/Critical, or native target) */
     int display_fps;        /* DisplayLink / output FPS (30, 60, or 120) */
-    int frame_gen_active;   /* 1 when GPU motion-compensated Frame Gen pass is enabled */
-    int bypassed_for_power; /* 1 when FG was requested but bypassed due to LPM or thermal */
+    int frame_gen_active;   /* Always 0 (Frame Gen removed) */
+    int bypassed_for_power; /* Always 0 (Frame Gen removed) */
     int enforce_metalfx;    /* 1 when MetalFX Spatial Upscaling should stay active for thermal/battery efficiency */
 } s2_perf_resolved_t;
 
@@ -36,8 +36,7 @@ typedef struct {
  * Quality (2) = 70%, Balanced (3) = 65%, Ultra Quality (1) = 75% (0.65x-0.75x sweet spot). */
 int s2_ios_metalfx_mode_pct(int upscaling_mode);
 
-/* Resolve active simulation FPS, display output FPS, and Frame Gen enablement.
- * When FG is active, base_sim_fps locks to half the display refresh rate (30->60 / 60->120). */
+/* Resolve active simulation FPS and display output FPS with thermal & display-Hz clamping. */
 s2_perf_resolved_t s2_ios_resolve_perf_mode(s2_perf_mode_t requested,
                                             int manual_target_fps,
                                             int display_max_hz,

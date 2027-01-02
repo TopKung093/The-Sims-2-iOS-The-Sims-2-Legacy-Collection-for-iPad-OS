@@ -10,7 +10,7 @@
 #include <unistd.h>
 
 /* --------------------------------------------------------------------------
- * Part 1: MetalFX Spatial Upscaling + Smart Frame Generation (30->60)
+ * Part 1: MetalFX Spatial Upscaling + Performance Modes (Native / Eco 30)
  * -------------------------------------------------------------------------- */
 int s2_ios_metalfx_mode_pct(int upscaling_mode) {
     switch (upscaling_mode) {
@@ -29,6 +29,7 @@ s2_perf_resolved_t s2_ios_resolve_perf_mode(s2_perf_mode_t requested,
                                             int low_power_mode,
                                             s2_thermal_state_t thermal_state,
                                             int fg_supported) {
+    (void)fg_supported;
     s2_perf_resolved_t r;
     r.base_sim_fps = 60;
     r.display_fps = 60;
@@ -47,33 +48,8 @@ s2_perf_resolved_t s2_ios_resolve_perf_mode(s2_perf_mode_t requested,
         return r;
     }
 
-    if (requested == S2_PERF_30_TO_60_FG) {
-        /* Automatic half-rate Frame Generation:
-         * 60Hz display  -> locks base game to 30 FPS, interpolates up to 60 FPS
-         * 120Hz display -> locks base game to 60 FPS, interpolates up to 120 FPS
-         * Keeps MetalFX Spatial Upscaling enabled for thermal & battery headroom. */
-        r.enforce_metalfx = 1;
-        if (thermal_state >= S2_THERMAL_CRITICAL) {
-            r.base_sim_fps = 30;
-            r.display_fps = 30;
-            r.frame_gen_active = 0;
-            r.bypassed_for_power = 1;
-            return r;
-        }
-        if (constrained || !fg_supported) {
-            r.base_sim_fps = 60;
-            r.display_fps = 60;
-            r.frame_gen_active = 0;
-            r.bypassed_for_power = constrained ? 1 : 0;
-            return r;
-        }
-        r.base_sim_fps = max_hz / 2; /* 30 on 60Hz, 60 on 120Hz */
-        r.display_fps = max_hz;      /* 60 on 60Hz, 120 on 120Hz */
-        r.frame_gen_active = 1;
-        return r;
-    }
-
-    /* S2_PERF_60_NATIVE (also respects manual 30/60/120 target clamped to display max_hz when not constrained) */
+    /* S2_PERF_60_NATIVE (and legacy S2_PERF_30_TO_60_FG fallback):
+     * respects manual 30/60/120 target clamped to display max_hz when not constrained. */
     int fps = (manual_target_fps == 30 || manual_target_fps == 60 || manual_target_fps == 120)
                   ? manual_target_fps
                   : 60;

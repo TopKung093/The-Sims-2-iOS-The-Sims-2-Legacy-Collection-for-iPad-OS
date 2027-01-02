@@ -152,7 +152,7 @@ static void test_touch_placed_object_cancel_and_mode_switch(void) {
     CHECK(sm.phase == S2_TSM_IDLE && sm.primary_id == 0);
 }
 
-static void test_upscaling_coords_and_framegen(void) {
+static void test_upscaling_coords_and_perf_modes(void) {
     g_tests_run++;
 
     /* MetalFX render scale percentages: 0.65x-0.75x sweet spot across iPad (2x) and iPhone (3x) */
@@ -190,32 +190,27 @@ static void test_upscaling_coords_and_framegen(void) {
     s2_ios_map_touch_to_game(683.0, 512.0, 1366.0, 1024.0, 2732, 1536, &gx, &gy);
     CHECK(gx == 1366 && gy == 768); /* Exact center */
 
-    /* Frame Gen + Low Power Mode + Thermal bypass resolution (auto half-rate lock: 30->60 / 60->120) */
+    /* Performance mode + Low Power Mode + Thermal clamping (Frame Gen removed; legacy FG falls back to Native) */
     s2_perf_resolved_t r;
 
-    /* 60Hz display: locks base to 30 FPS -> 60 FPS interpolated output + MetalFX enforced */
+    /* Legacy saved FG mode falls back cleanly to Native FPS with frame_gen_active == 0 */
     r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 60, 0, S2_THERMAL_NOMINAL, 1);
-    CHECK(r.base_sim_fps == 30 && r.display_fps == 60 && r.frame_gen_active == 1 && r.enforce_metalfx == 1 && r.bypassed_for_power == 0);
+    CHECK(r.base_sim_fps == 60 && r.display_fps == 60 && r.frame_gen_active == 0 && r.bypassed_for_power == 0);
 
-    /* 120Hz ProMotion display: locks base to 60 FPS -> 120 FPS interpolated output + MetalFX enforced */
-    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 120, 0, S2_THERMAL_NOMINAL, 1);
-    CHECK(r.base_sim_fps == 60 && r.display_fps == 120 && r.frame_gen_active == 1 && r.enforce_metalfx == 1 && r.bypassed_for_power == 0);
+    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 120, 120, 0, S2_THERMAL_NOMINAL, 1);
+    CHECK(r.base_sim_fps == 120 && r.display_fps == 120 && r.frame_gen_active == 0 && r.bypassed_for_power == 0);
 
-    /* Low Power Mode: bypasses FG cleanly while keeping smooth 60 FPS + MetalFX */
-    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 120, 1, S2_THERMAL_NOMINAL, 1);
-    CHECK(r.base_sim_fps == 60 && r.display_fps == 60 && r.frame_gen_active == 0 && r.enforce_metalfx == 1 && r.bypassed_for_power == 1);
+    /* Low Power Mode: clamps 120 FPS down to 60 FPS */
+    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 120, 120, 1, S2_THERMAL_NOMINAL, 1);
+    CHECK(r.base_sim_fps == 60 && r.display_fps == 60 && r.frame_gen_active == 0);
 
-    /* Serious thermal: bypasses FG cleanly while keeping 60 FPS + MetalFX */
-    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 120, 0, S2_THERMAL_SERIOUS, 1);
-    CHECK(r.base_sim_fps == 60 && r.display_fps == 60 && r.frame_gen_active == 0 && r.bypassed_for_power == 1);
+    /* Serious thermal: clamps 120 FPS down to 60 FPS */
+    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 120, 120, 0, S2_THERMAL_SERIOUS, 1);
+    CHECK(r.base_sim_fps == 60 && r.display_fps == 60 && r.frame_gen_active == 0);
 
     /* Critical thermal: drops to 30 FPS for device safety */
     r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 120, 0, S2_THERMAL_CRITICAL, 1);
-    CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0 && r.bypassed_for_power == 1);
-
-    /* Unsupported GPU: stays smooth 60 FPS without FG */
-    r = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 60, 0, S2_THERMAL_NOMINAL, 0);
-    CHECK(r.base_sim_fps == 60 && r.display_fps == 60 && r.frame_gen_active == 0 && r.bypassed_for_power == 0);
+    CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0);
 
     r = s2_ios_resolve_perf_mode(S2_PERF_30_ECO, 60, 60, 0, S2_THERMAL_NOMINAL, 1);
     CHECK(r.base_sim_fps == 30 && r.display_fps == 30 && r.frame_gen_active == 0 && r.enforce_metalfx == 1);
@@ -663,7 +658,7 @@ static void test_split_touchpad_helpers(void) {
 int main(void) {
     test_touch_inventory_drag_and_rotate();
     test_touch_placed_object_cancel_and_mode_switch();
-    test_upscaling_coords_and_framegen();
+    test_upscaling_coords_and_perf_modes();
     test_toolbar_autohide_timer();
     test_save_paths_and_atomic_flush();
     test_virtual_cursor_math_helpers();

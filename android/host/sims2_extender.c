@@ -162,10 +162,31 @@ static void limit_to_one_cpu(void)
     void_log("[ts2extender] could not set the guest CPU affinity");
 }
 
+#ifdef __APPLE__
+static void ios_apply_default_imposter_quality(void)
+{
+    const char *q = getenv("S2_IMPOSTER_QUALITY");
+    if (q && *q) {
+        double parsed = 0;
+        if (number(q, 0, 3, &parsed) && parsed == (int)parsed) {
+            imposter_quality = (int)parsed;
+        }
+    } else if (!imposter_quality) {
+        imposter_quality = 3; /* High (1024x1024, 64/64) */
+    }
+    void_log("[ts2extender] iOS Lot Imposter Quality=%d (%s)",
+             imposter_quality,
+             imposter_quality == 3 ? "High 1024x1024" : (imposter_quality == 2 ? "Medium 512x512" : (imposter_quality == 1 ? "Low 512x512" : "Default")));
+}
+#endif
+
 void s2_extender_init(const char *profile)
 {
 #ifdef VOID_RELEASE
     (void)profile;
+#ifdef __APPLE__
+    ios_apply_default_imposter_quality();
+#endif
 #else
     const char *option = getenv("PORT_OPTION_TS2_EXTENDER");
     enabled = option && boolean(option) == 1;
@@ -178,6 +199,9 @@ void s2_extender_init(const char *profile)
     orbit_x = orbit_y = 1;
     if (!enabled) {
         void_log("[ts2extender] off");
+#ifdef __APPLE__
+        ios_apply_default_imposter_quality();
+#endif
         return;
     }
     s2_extender_flags = S2_EXTENDER_RNG | S2_EXTENDER_PINK | S2_EXTENDER_MAKEUP | S2_EXTENDER_POOL |
@@ -198,6 +222,9 @@ void s2_extender_init(const char *profile)
         read_ini(file);
         fclose(file);
     }
+#ifdef __APPLE__
+    ios_apply_default_imposter_quality();
+#endif
     if (assets && *assets) {
         for (unsigned i = 0; i < sizeof package_names / sizeof package_names[0]; ++i) {
             len = snprintf(package_paths[i], sizeof package_paths[i], "%s/%s", assets, package_names[i]);

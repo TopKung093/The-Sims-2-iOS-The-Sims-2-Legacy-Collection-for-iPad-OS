@@ -32,12 +32,15 @@ void s2_ios_set_aspect_mode(int mode);
 void s2_ios_set_ui_scale_mode(int large);
 void s2_ios_update_physical_size(int w, int h);
 void ios_audio_set_paused(int paused);
-void s2_ios_framegen_set_display_hz(int hz);
-void s2_ios_framegen_set_active(int active);
-int s2_ios_framegen_supported(void);
 int s2_ios_inv_tool_holding(void);
 int s2_ios_town_tool_subkind(void);
+int s2_ios_unlisted_build_tool(void);
+int s2_ios_focused_text_editable(void);
 int s2_ios_point_hits_game_ui(int gx, int gy);
+uint64_t s2_ios_cheats_execute(const char *command);
+uint64_t s2_ios_cheats_status(unsigned serial);
+void s2_ios_cheats_cancel(void);
+int s2_ios_cheats_testing_enabled(void);
 extern const char *void_command_line;
 
 static CAMetalLayer *g_metal_layer = nil;
@@ -86,7 +89,7 @@ int s2_ios_consume_memory_trim(void) {
 
 static NSString * const kSims2PrefResScale = @"s2_ios_res_scale_v1";
 static NSString * const kSims2PrefTargetFps = @"s2_ios_target_fps_v1";
-static NSString * const kSims2PrefPerfMode = @"s2_ios_perf_mode_v1";            /* 0=60 Native, 1=30->60 FG, 2=30 Eco */
+static NSString * const kSims2PrefPerfMode = @"s2_ios_perf_mode_v1";            /* 0=Native FPS, 2=30 Eco (legacy 1 maps to Native) */
 static NSString * const kSims2PrefAspectMode = @"s2_ios_aspect_mode_v1";        /* 0=Full Screen, 1=4:3, 2=16:9 */
 static NSString * const kSims2PrefUpscaling = @"s2_ios_upscaling_v1";           /* Legacy bool fallback */
 static NSString * const kSims2PrefUpscalingMode = @"s2_ios_upscaling_mode_v2";  /* 0=Off, 1=Ultra Quality..5=Ultra Performance */
@@ -131,7 +134,6 @@ static s2_perf_mode_t load_saved_perf_mode(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     if (![ud objectForKey:kSims2PrefPerfMode]) return S2_PERF_60_NATIVE;
     NSInteger v = [ud integerForKey:kSims2PrefPerfMode];
-    if (v == S2_PERF_30_TO_60_FG) return S2_PERF_30_TO_60_FG;
     if (v == S2_PERF_30_ECO) return S2_PERF_30_ECO;
     return S2_PERF_60_NATIVE;
 }
@@ -354,13 +356,11 @@ static void start_game_once(void) {
 
             int maxHz = (int)[UIScreen mainScreen].maximumFramesPerSecond;
             if (maxHz < 60) maxHz = 60;
-            s2_ios_framegen_set_display_hz(maxHz);
 
             s2_perf_mode_t bootPerf = load_saved_perf_mode();
             s2_perf_resolved_t perfRes = s2_ios_resolve_perf_mode(
                 bootPerf, load_saved_target_fps(), maxHz, current_low_power_mode(),
-                current_thermal_state(), s2_ios_framegen_supported());
-            s2_ios_framegen_set_active(perfRes.frame_gen_active);
+                current_thermal_state(), 0);
 
             int bootUpscalingMode = load_saved_upscaling_mode();
             if (perfRes.enforce_metalfx && bootUpscalingMode == 0) {
@@ -389,6 +389,7 @@ static void start_game_once(void) {
             setenv("S2_FXAA", fxaaBuf, 1);
             setenv("S2_MSAA", msaaBuf, 1);
             setenv("S2_UI_SCALE", uiBuf, 1);
+            setenv("S2_IMPOSTER_QUALITY", "3", 1); /* High: 1024x1024 lot imposter textures, 64/64 detail */
             setenv("PORT_OPTION_ADAPTIVE_UI", "1", 1);
             setenv("PORT_OPTION_UI_FSR", "1", 1);
 
@@ -484,9 +485,14 @@ static void start_game_once(void) {
 @property (nonatomic, assign) BOOL toolbarInitializedPos;
 @property (nonatomic, strong) NSLayoutConstraint *toolbarLeftConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *toolbarTopConstraint;
-@property (nonatomic, assign) BOOL cheatConsoleOpen;
-@property (nonatomic, assign) BOOL cheatObservedFocusedText;
-@property (nonatomic, assign) uint32_t cheatToggleSeq;
+@property (nonatomic, assign) BOOL wasTextBoxFocused;
+@property (nonatomic, assign) BOOL autoKeyboardActive;
+@property (nonatomic, assign) int lastLiveTestingCheats;
+@property (nonatomic, assign) uint64_t lastTestingPollNs;
+@property (nonatomic, assign) uint32_t cheatRunGeneration;
+@property (nonatomic, strong) UIVisualEffectView *toastContainer;
+@property (nonatomic, strong) UILabel *toastLabel;
+@property (nonatomic, assign) uint32_t toastSeq;
 @property (nonatomic, assign) double currentResScale;
 @property (nonatomic, assign) int currentTargetFps;
 @property (nonatomic, assign) s2_perf_mode_t currentPerfMode;
@@ -553,7 +559,8 @@ static UIColor *s2_toolbar_emerald(void) {
 }
 
 - (void)updateCheatsBtnAppearance {
-    [self setBtnHighlighted:self.cheatsBtn active:self.cheatConsoleOpen tint:s2_toolbar_emerald()];
+    Sims2MetalView *v = [self.view isKindOfClass:[Sims2MetalView class]] ? (Sims2MetalView *)self.view : nil;
+    [self setBtnHighlighted:self.cheatsBtn active:(v && v.testingCheatsEnabled) tint:s2_toolbar_emerald()];
 }
 
 - (void)updateOrbitBtnAppearance {
@@ -562,27 +569,12 @@ static UIColor *s2_toolbar_emerald(void) {
 }
 
 - (void)updatePerfBtnAppearanceWithResolved:(s2_perf_resolved_t)res {
+    (void)res;
     UIButtonConfiguration *cfg = [self.perfBtn.configuration copy];
     if (!cfg) return;
     cfg.title = nil; /* Strictly icon-only: zero text labels or numbers */
     UIColor *emerald = s2_toolbar_emerald();
-    if (self.currentPerfMode == S2_PERF_30_TO_60_FG) {
-        if (res.frame_gen_active) {
-            cfg.image = [UIImage systemImageNamed:@"sparkles"];
-            cfg.baseForegroundColor = [UIColor systemCyanColor];
-            cfg.background.backgroundColor = [[UIColor systemCyanColor] colorWithAlphaComponent:0.18];
-            cfg.background.strokeColor = [[UIColor systemCyanColor] colorWithAlphaComponent:0.42];
-            self.perfBtn.accessibilityLabel = (res.display_fps >= 100)
-                ? @"Frame Generation Active: 60 to 120 FPS"
-                : @"Frame Generation Active: 30 to 60 FPS";
-        } else {
-            cfg.image = [UIImage systemImageNamed:@"flame"];
-            cfg.baseForegroundColor = [UIColor systemOrangeColor];
-            cfg.background.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.20];
-            cfg.background.strokeColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.45];
-            self.perfBtn.accessibilityLabel = @"Frame Generation Bypassed for Power or Thermal";
-        }
-    } else if (self.currentPerfMode == S2_PERF_30_ECO) {
+    if (self.currentPerfMode == S2_PERF_30_ECO) {
         cfg.image = [UIImage systemImageNamed:@"leaf.fill"];
         cfg.baseForegroundColor = emerald;
         cfg.background.backgroundColor = [emerald colorWithAlphaComponent:0.18];
@@ -605,13 +597,11 @@ static UIColor *s2_toolbar_emerald(void) {
 
 - (void)applyPerformanceMode {
     int maxHz = [self displayMaxHz];
-    s2_ios_framegen_set_display_hz(maxHz);
     s2_perf_resolved_t res = s2_ios_resolve_perf_mode(
         self.currentPerfMode, self.currentTargetFps, maxHz,
-        current_low_power_mode(), current_thermal_state(),
-        s2_ios_framegen_supported());
+        current_low_power_mode(), current_thermal_state(), 0);
     if (res.enforce_metalfx && self.currentUpscalingMode == 0) {
-        /* Keep MetalFX Spatial Upscaling active to prevent overheating & battery drain at 60 FPS. */
+        /* Keep MetalFX Spatial Upscaling active to prevent overheating & battery drain. */
         self.currentUpscalingMode = 2;
         [[NSUserDefaults standardUserDefaults] setInteger:2 forKey:kSims2PrefUpscalingMode];
         [[NSUserDefaults standardUserDefaults] setInteger:1 forKey:kSims2PrefUpscaling];
@@ -621,13 +611,12 @@ static UIColor *s2_toolbar_emerald(void) {
         [(Sims2MetalView *)self.view applyRenderScalePct:s2_ios_metalfx_mode_pct(2)];
     }
     s2_ios_set_fps_limit(res.base_sim_fps);
-    s2_ios_framegen_set_active(res.frame_gen_active);
     [self applyDisplayLinkFrameRate:res.display_fps];
     [self updatePerfBtnAppearanceWithResolved:res];
     if (self.gfxBtn) self.gfxBtn.menu = [self buildGfxMenu];
-    void_log("[perf] mode=%d maxHz=%d base=%d display=%d fg=%d mfx=%d bypass=%d",
+    void_log("[perf] mode=%d maxHz=%d base=%d display=%d mfx=%d",
              (int)self.currentPerfMode, maxHz, res.base_sim_fps, res.display_fps,
-             res.frame_gen_active, res.enforce_metalfx, res.bypassed_for_power);
+             res.enforce_metalfx);
 }
 
 - (void)onThermalOrPowerStateChanged:(NSNotification *)note {
@@ -703,12 +692,62 @@ static UIColor *s2_toolbar_emerald(void) {
             [self syncCursorOverlay];
         }
         if (!void_android_game_started()) return;
-        if ([self.view isKindOfClass:[Sims2MetalView class]]) [(Sims2MetalView *)self.view syncInventoryBuyLikeMode];
+        Sims2MetalView *mv = [self.view isKindOfClass:[Sims2MetalView class]] ? (Sims2MetalView *)self.view : nil;
+        if (mv) {
+            [mv syncInventoryBuyLikeMode];
+
+            /* Auto-popup iOS keyboard when tapping any editable Sims 2 text box (CAS name,
+             * Neighborhood/Family/Lot name, Save dialog, etc.) and auto-dismiss on blur. */
+            BOOL editableNow = (s2_ios_focused_text_editable() != 0);
+            if (editableNow && !self.wasTextBoxFocused) {
+                self.wasTextBoxFocused = YES;
+                [mv clearCheatPreview];
+                if (![mv isFirstResponder]) {
+                    [mv becomeFirstResponder];
+                }
+                self.autoKeyboardActive = YES;
+            } else if (!editableNow && self.wasTextBoxFocused) {
+                self.wasTextBoxFocused = NO;
+                if (self.autoKeyboardActive) {
+                    self.autoKeyboardActive = NO;
+                    if ([mv isFirstResponder]) {
+                        [mv resignFirstResponder];
+                    }
+                }
+            }
+
+            /* Periodically sync live testingCheatsEnabled state from Sims 2 memory (~300ms). */
+            if (now >= self.lastTestingPollNs + 300000000ULL) {
+                self.lastTestingPollNs = now;
+                int liveTC = s2_ios_cheats_testing_enabled();
+                if (self.lastLiveTestingCheats < 0) {
+                    self.lastLiveTestingCheats = liveTC;
+                    if (liveTC && !mv.testingCheatsEnabled) {
+                        mv.testingCheatsEnabled = YES;
+                        [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"s2_ios_testing_cheats_v1"];
+                        [self.touchpadOverlay updateTestingCheatsVisible:YES];
+                        [self updateCheatsBtnAppearance];
+                        if (self.cheatsBtn) self.cheatsBtn.menu = [self buildCheatsMenu];
+                        if (self.gfxBtn) self.gfxBtn.menu = [self buildGfxMenu];
+                    }
+                } else if (liveTC != self.lastLiveTestingCheats) {
+                    self.lastLiveTestingCheats = liveTC;
+                    BOOL enabled = (liveTC != 0);
+                    if (mv.testingCheatsEnabled != enabled) {
+                        mv.testingCheatsEnabled = enabled;
+                        [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:@"s2_ios_testing_cheats_v1"];
+                        [self.touchpadOverlay updateTestingCheatsVisible:enabled];
+                        [self updateCheatsBtnAppearance];
+                        if (self.cheatsBtn) self.cheatsBtn.menu = [self buildCheatsMenu];
+                        if (self.gfxBtn) self.gfxBtn.menu = [self buildGfxMenu];
+                    }
+                }
+            }
+        }
         int maxHz = [self displayMaxHz];
         s2_perf_resolved_t res = s2_ios_resolve_perf_mode(
             self.currentPerfMode, self.currentTargetFps, maxHz,
-            current_low_power_mode(), current_thermal_state(),
-            s2_ios_framegen_supported());
+            current_low_power_mode(), current_thermal_state(), 0);
         int eff = res.display_fps;
         if (eff <= 0) eff = 60;
         if (eff != self.appliedDisplayFps) {
@@ -736,8 +775,13 @@ static UIColor *s2_toolbar_emerald(void) {
     [self stopAllVirtualControlsForReset];
     Sims2MetalView *v = (Sims2MetalView *)self.view;
     if ([v isKindOfClass:[Sims2MetalView class]]) {
+        if (self.autoKeyboardActive && [v isFirstResponder]) {
+            [v resignFirstResponder];
+        }
         [v resetTouchState];
     }
+    self.autoKeyboardActive = NO;
+    self.wasTextBoxFocused = NO;
     [self setDisplayLinkPaused:YES];
 }
 
@@ -840,11 +884,9 @@ static UIColor *s2_toolbar_emerald(void) {
     __weak typeof(self) weakSelf = self;
     BOOL mfxActive = (self.currentUpscalingMode > 0);
     BOOL isPad = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad);
-    NSString *fgTitle = ([self displayMaxHz] >= 120) ? @"FG 60→120 (MetalFX)" : @"FG 30→60 (MetalFX)";
 
     NSArray<NSDictionary *> *perfPresets = @[
         @{ @"title": @"Native FPS", @"val": @(S2_PERF_60_NATIVE) },
-        @{ @"title": fgTitle,       @"val": @(S2_PERF_30_TO_60_FG) },
         @{ @"title": @"Eco 30",     @"val": @(S2_PERF_30_ECO) },
     ];
     NSMutableArray<UIAction *> *perfActions = [NSMutableArray array];
@@ -857,7 +899,7 @@ static UIColor *s2_toolbar_emerald(void) {
         act.state = (self.currentPerfMode == val) ? UIMenuElementStateOn : UIMenuElementStateOff;
         [perfActions addObject:act];
     }
-    UIMenu *perfMenu = [UIMenu menuWithTitle:(self.currentPerfMode == S2_PERF_60_NATIVE ? @"Native" : (self.currentPerfMode == S2_PERF_30_TO_60_FG ? @"FG" : @"Eco"))
+    UIMenu *perfMenu = [UIMenu menuWithTitle:(self.currentPerfMode == S2_PERF_30_ECO ? @"Eco" : @"Native")
                                        image:[UIImage systemImageNamed:@"bolt.fill"]
                                   identifier:nil
                                      options:0
@@ -1032,14 +1074,516 @@ static UIColor *s2_toolbar_emerald(void) {
         if (!ss || ![ss.view isKindOfClass:[Sims2MetalView class]]) return;
         Sims2MetalView *mv = (Sims2MetalView *)ss.view;
         BOOL next = !mv.testingCheatsEnabled;
-        mv.testingCheatsEnabled = next;
-        [[NSUserDefaults standardUserDefaults] setBool:next forKey:@"s2_ios_testing_cheats_v1"];
-        if (mv.onTestingCheatsChanged) mv.onTestingCheatsChanged(next);
-        ss.gfxBtn.menu = [ss buildGfxMenu];
+        [ss applyTestingCheatsUIState:next];
+        if (void_android_game_started()) {
+            [ss runCheatCommand:(next ? @"boolProp testingCheatsEnabled true" : @"boolProp testingCheatsEnabled false")
+                          label:(next ? @"Testing Cheats: On" : @"Testing Cheats: Off")];
+        }
     }];
     shiftToggle.state = cheatsOn ? UIMenuElementStateOn : UIMenuElementStateOff;
 
     return [UIMenu menuWithTitle:@"" children:@[perfMenu, upscaleMenu, resMenu, aaMenu, fpsMenu, aspectMenu, uiScaleMenu, shiftToggle]];
+}
+
+- (void)applyTestingCheatsUIState:(BOOL)enabled {
+    Sims2MetalView *mv = [self.view isKindOfClass:[Sims2MetalView class]] ? (Sims2MetalView *)self.view : nil;
+    if (mv) mv.testingCheatsEnabled = enabled;
+    self.lastLiveTestingCheats = enabled ? 1 : 0;
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:@"s2_ios_testing_cheats_v1"];
+    [self.touchpadOverlay updateTestingCheatsVisible:enabled];
+    [self updateCheatsBtnAppearance];
+    if (self.cheatsBtn) self.cheatsBtn.menu = [self buildCheatsMenu];
+    if (self.gfxBtn) self.gfxBtn.menu = [self buildGfxMenu];
+}
+
+- (void)showToast:(NSString *)message isError:(BOOL)isError {
+    if (!message || message.length == 0) return;
+    if (!self.toastContainer) {
+        UIVisualEffectView *box = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+        box.translatesAutoresizingMaskIntoConstraints = NO;
+        box.userInteractionEnabled = NO;
+        box.layer.cornerRadius = 15.0;
+        box.layer.masksToBounds = YES;
+        box.layer.borderWidth = 0.75;
+        box.alpha = 0.0;
+
+        UILabel *lbl = [[UILabel alloc] init];
+        lbl.translatesAutoresizingMaskIntoConstraints = NO;
+        lbl.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+        lbl.textAlignment = NSTextAlignmentCenter;
+        lbl.numberOfLines = 1;
+        lbl.lineBreakMode = NSLineBreakByTruncatingTail;
+        [box.contentView addSubview:lbl];
+        [self.view addSubview:box];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [lbl.topAnchor constraintEqualToAnchor:box.contentView.topAnchor constant:7.0],
+            [lbl.bottomAnchor constraintEqualToAnchor:box.contentView.bottomAnchor constant:-7.0],
+            [lbl.leadingAnchor constraintEqualToAnchor:box.contentView.leadingAnchor constant:14.0],
+            [lbl.trailingAnchor constraintEqualToAnchor:box.contentView.trailingAnchor constant:-14.0],
+            [box.centerXAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.centerXAnchor],
+            [box.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:62.0],
+            [box.widthAnchor constraintLessThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.widthAnchor multiplier:0.75],
+        ]];
+        self.toastContainer = box;
+        self.toastLabel = lbl;
+    }
+
+    UIColor *accent = isError ? [UIColor systemOrangeColor] : s2_toolbar_emerald();
+    self.toastLabel.text = message;
+    self.toastLabel.textColor = isError ? [UIColor colorWithRed:1.0 green:0.86 blue:0.65 alpha:1.0] : [UIColor whiteColor];
+    self.toastContainer.layer.borderColor = [accent colorWithAlphaComponent:0.55].CGColor;
+    [self.view bringSubviewToFront:self.toastContainer];
+
+    uint32_t seq = ++self.toastSeq;
+    [UIView animateWithDuration:0.18 delay:0.0 options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState) animations:^{
+        self.toastContainer.alpha = 1.0;
+    } completion:nil];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1900 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        Sims2ViewController *ss = weakSelf;
+        if (!ss || ss.toastSeq != seq) return;
+        [UIView animateWithDuration:0.25 delay:0.0 options:(UIViewAnimationOptionCurveEaseIn | UIViewAnimationOptionBeginFromCurrentState) animations:^{
+            ss.toastContainer.alpha = 0.0;
+        } completion:nil];
+    });
+}
+
+- (void)pollCheatSerial:(unsigned)serial
+                command:(NSString *)cmd
+                  label:(NSString *)label
+             generation:(uint32_t)gen
+               attempts:(int)attemptsLeft
+          silentSuccess:(BOOL)silentSuccess
+             completion:(void (^)(BOOL ok, unsigned status))completion {
+    if (self.cheatRunGeneration != gen) return;
+    uint64_t st = s2_ios_cheats_status(serial);
+    unsigned status = (unsigned)(st & 0xFFu);
+    if (status == S2_SLIDER_IN_PROGRESS && attemptsLeft > 0) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            [weakSelf pollCheatSerial:serial
+                              command:cmd
+                                label:label
+                           generation:gen
+                             attempts:(attemptsLeft - 1)
+                        silentSuccess:silentSuccess
+                           completion:completion];
+        });
+        return;
+    }
+    BOOL ok = (status == S2_SLIDER_CHANGED);
+    if (ok) {
+        int parsed = s2_cheat_parse_testing_cheats(cmd.UTF8String);
+        if (parsed == 0 || parsed == 1) {
+            [self applyTestingCheatsUIState:(parsed == 1)];
+        }
+        if (!silentSuccess) {
+            [self showToast:[NSString stringWithFormat:@"✓ %@", label] isError:NO];
+        }
+    } else if (!completion) {
+        NSString *msg = (status == S2_SLIDER_REJECTED)
+            ? [NSString stringWithFormat:@"Not available on this screen: %@", label]
+            : [NSString stringWithFormat:@"Could not apply: %@", label];
+        [self showToast:msg isError:YES];
+    }
+    if (completion) completion(ok, status);
+}
+
+- (void)dispatchCheatCommand:(NSString *)cmd
+                       label:(NSString *)label
+                  generation:(uint32_t)gen
+                 busyRetries:(int)busyRetries
+               silentSuccess:(BOOL)silentSuccess
+                  completion:(void (^)(BOOL ok, unsigned status))completion {
+    if (self.cheatRunGeneration != gen) return;
+    if (!void_android_game_started()) {
+        [self showToast:@"Game is still loading..." isError:YES];
+        if (completion) completion(NO, S2_SLIDER_REJECTED);
+        return;
+    }
+    uint64_t res = s2_ios_cheats_execute(cmd.UTF8String);
+    unsigned serial = (unsigned)(res >> 32);
+    unsigned status = (unsigned)(res & 0xFFu);
+    if (status == S2_SLIDER_BUSY && busyRetries > 0) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            [weakSelf dispatchCheatCommand:cmd
+                                     label:label
+                                generation:gen
+                               busyRetries:(busyRetries - 1)
+                             silentSuccess:silentSuccess
+                                completion:completion];
+        });
+        return;
+    }
+    if (status == S2_SLIDER_IN_PROGRESS) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            [weakSelf pollCheatSerial:serial
+                              command:cmd
+                                label:label
+                           generation:gen
+                             attempts:60
+                        silentSuccess:silentSuccess
+                           completion:completion];
+        });
+        return;
+    }
+    BOOL ok = (status == S2_SLIDER_CHANGED);
+    if (ok) {
+        int parsed = s2_cheat_parse_testing_cheats(cmd.UTF8String);
+        if (parsed == 0 || parsed == 1) {
+            [self applyTestingCheatsUIState:(parsed == 1)];
+        }
+        if (!silentSuccess) {
+            [self showToast:[NSString stringWithFormat:@"✓ %@", label] isError:NO];
+        }
+    } else if (!completion) {
+        NSString *msg = (status == S2_SLIDER_REJECTED)
+            ? [NSString stringWithFormat:@"Not available on this screen: %@", label]
+            : [NSString stringWithFormat:@"Could not apply: %@", label];
+        [self showToast:msg isError:YES];
+    }
+    if (completion) completion(ok, status);
+}
+
+- (void)runCheatCommand:(NSString *)cmd label:(NSString *)label {
+    [self noteToolbarActivity];
+    uint32_t gen = ++self.cheatRunGeneration;
+    [self dispatchCheatCommand:cmd label:label generation:gen busyRetries:4 silentSuccess:NO completion:nil];
+}
+
+- (void)runCheatSequenceStep:(NSArray<NSString *> *)cmds
+                       index:(NSUInteger)idx
+                       label:(NSString *)label
+                  generation:(uint32_t)gen {
+    if (self.cheatRunGeneration != gen) return;
+    if (idx >= cmds.count) {
+        [self showToast:[NSString stringWithFormat:@"✓ %@", label] isError:NO];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [self dispatchCheatCommand:cmds[idx]
+                         label:label
+                    generation:gen
+                   busyRetries:6
+                 silentSuccess:YES
+                    completion:^(BOOL ok, unsigned status) {
+        Sims2ViewController *ss = weakSelf;
+        if (!ss || ss.cheatRunGeneration != gen) return;
+        if (!ok) {
+            if (idx > 0) {
+                [ss showToast:[NSString stringWithFormat:@"✓ Applied %lu/%lu (%@)", (unsigned long)idx, (unsigned long)cmds.count, label] isError:NO];
+            } else {
+                NSString *msg = (status == S2_SLIDER_REJECTED)
+                    ? [NSString stringWithFormat:@"Not available on this screen: %@", label]
+                    : [NSString stringWithFormat:@"Could not apply: %@", label];
+                [ss showToast:msg isError:YES];
+            }
+            return;
+        }
+        [ss runCheatSequenceStep:cmds index:(idx + 1) label:label generation:gen];
+    }];
+}
+
+- (void)runCheatSequence:(NSArray<NSString *> *)cmds label:(NSString *)label {
+    [self noteToolbarActivity];
+    if (!cmds || cmds.count == 0) return;
+    uint32_t gen = ++self.cheatRunGeneration;
+    [self runCheatSequenceStep:cmds index:0 label:label generation:gen];
+}
+
+- (UIAction *)cheatActionWithTitle:(NSString *)title command:(NSString *)cmd {
+    __weak typeof(self) weakSelf = self;
+    return [UIAction actionWithTitle:title image:nil identifier:nil handler:^(__kindof UIAction *action) {
+        (void)action;
+        [weakSelf runCheatCommand:cmd label:title];
+    }];
+}
+
+- (UIMenu *)cheatSubmenuWithTitle:(NSString *)title symbol:(NSString *)symbol pairs:(NSArray<NSArray<NSString *> *> *)pairs {
+    NSMutableArray<UIMenuElement *> *items = [NSMutableArray arrayWithCapacity:pairs.count];
+    for (NSArray<NSString *> *p in pairs) {
+        if (p.count >= 2) {
+            [items addObject:[self cheatActionWithTitle:p[0] command:p[1]]];
+        }
+    }
+    return [UIMenu menuWithTitle:title
+                           image:(symbol ? [UIImage systemImageNamed:symbol] : nil)
+                      identifier:nil
+                         options:0
+                        children:items];
+}
+
+- (UIMenu *)buildCheatsMenu {
+    __weak typeof(self) weakSelf = self;
+    Sims2MetalView *mvForMenu = [self.view isKindOfClass:[Sims2MetalView class]] ? (Sims2MetalView *)self.view : nil;
+    BOOL cheatsOn = mvForMenu ? mvForMenu.testingCheatsEnabled : [[NSUserDefaults standardUserDefaults] boolForKey:@"s2_ios_testing_cheats_v1"];
+
+    /* Pinned Quick Actions */
+    UIAction *testingAct = [UIAction actionWithTitle:@"Testing Cheats (Debug + Shift)"
+                                               image:[UIImage systemImageNamed:@"wand.and.stars"]
+                                          identifier:nil
+                                             handler:^(__kindof UIAction *action) {
+        (void)action;
+        Sims2ViewController *ss = weakSelf;
+        if (!ss) return;
+        Sims2MetalView *mv = [ss.view isKindOfClass:[Sims2MetalView class]] ? (Sims2MetalView *)ss.view : nil;
+        BOOL next = !(mv && mv.testingCheatsEnabled);
+        [ss runCheatCommand:(next ? @"boolProp testingCheatsEnabled true" : @"boolProp testingCheatsEnabled false")
+                      label:(next ? @"Testing Cheats: On" : @"Testing Cheats: Off")];
+    }];
+    testingAct.state = cheatsOn ? UIMenuElementStateOn : UIMenuElementStateOff;
+
+    UIAction *quickMotherlode = [UIAction actionWithTitle:@"Motherlode (+§50,000)"
+                                                    image:[UIImage systemImageNamed:@"dollarsign.circle.fill"]
+                                               identifier:nil
+                                                  handler:^(__kindof UIAction *action) {
+        (void)action;
+        [weakSelf runCheatCommand:@"motherlode" label:@"Motherlode (+§50,000)"];
+    }];
+    UIAction *quickMaxMotives = [UIAction actionWithTitle:@"Max Motives (Full Needs)"
+                                                    image:[UIImage systemImageNamed:@"heart.fill"]
+                                               identifier:nil
+                                                  handler:^(__kindof UIAction *action) {
+        (void)action;
+        [weakSelf runCheatCommand:@"maxMotives" label:@"Max Motives"];
+    }];
+    UIMenu *quickSection = [UIMenu menuWithTitle:@""
+                                           image:nil
+                                      identifier:nil
+                                         options:UIMenuOptionsDisplayInline
+                                        children:@[testingAct, quickMotherlode, quickMaxMotives]];
+
+    /* 1. Money & Career */
+    NSMutableArray<NSString *> *ml5 = [NSMutableArray arrayWithCapacity:5];
+    for (int i = 0; i < 5; ++i) [ml5 addObject:@"motherlode"];
+    NSMutableArray<NSString *> *ml20 = [NSMutableArray arrayWithCapacity:20];
+    for (int i = 0; i < 20; ++i) [ml20 addObject:@"motherlode"];
+    UIAction *actMl5 = [UIAction actionWithTitle:@"Motherlode ×5 (+§250,000)" image:nil identifier:nil handler:^(__kindof UIAction *action) {
+        (void)action;
+        [weakSelf runCheatSequence:ml5 label:@"Motherlode ×5 (+§250,000)"];
+    }];
+    UIAction *actMl20 = [UIAction actionWithTitle:@"Motherlode ×20 (+§1,000,000)" image:nil identifier:nil handler:^(__kindof UIAction *action) {
+        (void)action;
+        [weakSelf runCheatSequence:ml20 label:@"Motherlode ×20 (+§1,000,000)"];
+    }];
+    UIMenu *moneyMenu = [UIMenu menuWithTitle:@"Money & Career"
+                                        image:[UIImage systemImageNamed:@"dollarsign.circle.fill"]
+                                   identifier:nil
+                                      options:0
+                                     children:@[
+        [self cheatActionWithTitle:@"Kaching (+§1,000)" command:@"kaching"],
+        [self cheatActionWithTitle:@"Motherlode (+§50,000)" command:@"motherlode"],
+        actMl5,
+        actMl20,
+        [self cheatActionWithTitle:@"Free Real Estate — On" command:@"freeRealEstate on"],
+        [self cheatActionWithTitle:@"Free Real Estate — Off" command:@"freeRealEstate off"],
+        [self cheatActionWithTitle:@"Unlock Career Rewards" command:@"unlockCareerRewards"],
+    ]];
+
+    /* 2. Needs & Aspiration */
+    UIMenu *needsMenu = [self cheatSubmenuWithTitle:@"Needs & Aspiration" symbol:@"heart.circle.fill" pairs:@[
+        @[@"Max Motives (Fill All Needs)", @"maxMotives"],
+        @[@"Motive Decay — Off (Freeze)", @"motiveDecay off"],
+        @[@"Motive Decay — On (Normal)", @"motiveDecay on"],
+        @[@"Aspiration — Platinum (5)", @"aspirationLevel 5"],
+        @[@"Aspiration — Normal (3)", @"aspirationLevel 3"],
+        @[@"Aspiration — Low (0)", @"aspirationLevel 0"],
+        @[@"Aspiration Points (+50,000)", @"aspirationPoints 50000"],
+        @[@"Aspiration Points (+500,000)", @"aspirationPoints 500000"],
+        @[@"Lock Aspiration — On", @"lockAspiration on"],
+        @[@"Lock Aspiration — Off", @"lockAspiration off"],
+    ]];
+
+    /* 3. Build & Placement */
+    UIMenu *roofMenu = [self cheatSubmenuWithTitle:@"Roof Slope Angle" symbol:@"house.fill" pairs:@[
+        @[@"All Roofs — 15° (Flat)", @"roofSlopeAngle 15"],
+        @[@"All Roofs — 30°", @"roofSlopeAngle 30"],
+        @[@"All Roofs — 45° (Default)", @"roofSlopeAngle 45"],
+        @[@"All Roofs — 60°", @"roofSlopeAngle 60"],
+        @[@"All Roofs — 75° (Steep)", @"roofSlopeAngle 75"],
+        @[@"Single Roof — 15°", @"individualRoofSlopeAngle 15"],
+        @[@"Single Roof — 30°", @"individualRoofSlopeAngle 30"],
+        @[@"Single Roof — 45°", @"individualRoofSlopeAngle 45"],
+        @[@"Single Roof — 60°", @"individualRoofSlopeAngle 60"],
+    ]];
+    UIMenu *floorsMenu = [self cheatSubmenuWithTitle:@"Max Building Floors" symbol:@"building.2.fill" pairs:@[
+        @[@"Up to 10 Floors", @"setHighestAllowedLevel 10"],
+        @[@"Up to 16 Floors", @"setHighestAllowedLevel 16"],
+        @[@"Default (5 Floors)", @"setHighestAllowedLevel 5"],
+    ]];
+    UIMenu *specialBuildMenu = [self cheatSubmenuWithTitle:@"Dorm & Apartment Tools" symbol:@"key.fill" pairs:@[
+        @[@"Unlock Dorm Build/Buy", @"boolProp dormSpecificToolsDisabled false"],
+        @[@"Lock Dorm Build/Buy", @"boolProp dormSpecificToolsDisabled true"],
+        @[@"Unlock Apartment Base Tools", @"boolProp aptBaseLotSpecificToolsDisabled false"],
+        @[@"Lock Apartment Base Tools", @"boolProp aptBaseLotSpecificToolsDisabled true"],
+        @[@"Unlock Apartment Sub-Lot Tools", @"boolProp aptSubLotSpecificToolsDisabled false"],
+        @[@"Lock Apartment Sub-Lot Tools", @"boolProp aptSubLotSpecificToolsDisabled true"],
+        @[@"Show Catalog EP Flags — On", @"boolProp showCatalogePFlags true"],
+        @[@"Show Catalog EP Flags — Off", @"boolProp showCatalogePFlags false"],
+    ]];
+    UIMenu *buildMenu = [UIMenu menuWithTitle:@"Build & Placement"
+                                        image:[UIImage systemImageNamed:@"hammer.fill"]
+                                   identifier:nil
+                                      options:0
+                                     children:@[
+        [self cheatActionWithTitle:@"Move Objects — On" command:@"moveObjects on"],
+        [self cheatActionWithTitle:@"Move Objects — Off" command:@"moveObjects off"],
+        [self cheatActionWithTitle:@"Free Placement (Snap Off)" command:@"boolProp snapObjectsToGrid false"],
+        [self cheatActionWithTitle:@"Grid Placement (Snap On)" command:@"boolProp snapObjectsToGrid true"],
+        [self cheatActionWithTitle:@"45° Object Rotation — On" command:@"boolProp allow45DegreeAngleOfRotation true"],
+        [self cheatActionWithTitle:@"45° Object Rotation — Off" command:@"boolProp allow45DegreeAngleOfRotation false"],
+        [self cheatActionWithTitle:@"Quarter-Tile Placement — On" command:@"setQuarterTilePlacement on"],
+        [self cheatActionWithTitle:@"Quarter-Tile Placement — Off" command:@"setQuarterTilePlacement off"],
+        [self cheatActionWithTitle:@"Constrain Floor Elevation — Off" command:@"boolProp constrainFloorElevation false"],
+        [self cheatActionWithTitle:@"Constrain Floor Elevation — On" command:@"boolProp constrainFloorElevation true"],
+        [self cheatActionWithTitle:@"Unlock Road/Edge Tiles — On" command:@"boolProp lockTiles false"],
+        [self cheatActionWithTitle:@"Unlock Road/Edge Tiles — Off" command:@"boolProp lockTiles true"],
+        [self cheatActionWithTitle:@"Delete In-Use Objects — On" command:@"boolProp allowInUseObjectsToBeDeleted true"],
+        [self cheatActionWithTitle:@"Delete In-Use Objects — Off" command:@"boolProp allowInUseObjectsToBeDeleted false"],
+        floorsMenu,
+        roofMenu,
+        specialBuildMenu,
+    ]];
+
+    /* 4. Sims, Aging & Family */
+    UIMenu *heightMenu = [self cheatSubmenuWithTitle:@"Sim Height (Stretch)" symbol:@"figure.stand" pairs:@[
+        @[@"Short (0.75)", @"stretchSkeleton 0.75"],
+        @[@"Normal (1.0)", @"stretchSkeleton 1.0"],
+        @[@"Tall (1.2)", @"stretchSkeleton 1.2"],
+        @[@"Giant (1.5)", @"stretchSkeleton 1.5"],
+    ]];
+    UIMenu *limitsMenu = [self cheatSubmenuWithTitle:@"Party & Sim Limits" symbol:@"person.3.fill" pairs:@[
+        @[@"Max Visiting Sims — 16", @"intProp maxNumOfVisitingSims 16"],
+        @[@"Max Visiting Sims — 30", @"intProp maxNumOfVisitingSims 30"],
+        @[@"Max Visiting Sims — Default (8)", @"intProp maxNumOfVisitingSims 8"],
+        @[@"Max Total Sims — 20", @"uintProp maxTotalSims 20"],
+        @[@"Max Total Humans — 16", @"uintProp maxTotalHumans 16"],
+    ]];
+    UIMenu *simsMenu = [UIMenu menuWithTitle:@"Sims, Aging & Family"
+                                       image:[UIImage systemImageNamed:@"person.2.fill"]
+                                  identifier:nil
+                                     options:0
+                                    children:@[
+        [self cheatActionWithTitle:@"Aging — Off" command:@"aging off"],
+        [self cheatActionWithTitle:@"Aging — On" command:@"aging on"],
+        [self cheatActionWithTitle:@"Age Sims Cheat (Click Sim) — On" command:@"ageSimsCheat on"],
+        [self cheatActionWithTitle:@"Age Sims Cheat — Off" command:@"ageSimsCheat off"],
+        [self cheatActionWithTitle:@"Force Twins (Next Birth)" command:@"forceTwins"],
+        [self cheatActionWithTitle:@"Add Neighbor to Family — On" command:@"addNeighborToFamilyCheat on"],
+        [self cheatActionWithTitle:@"Add Neighbor to Family — Off" command:@"addNeighborToFamilyCheat off"],
+        [self cheatActionWithTitle:@"CAS Face Blend Limits — Off" command:@"faceBlendLimits off"],
+        [self cheatActionWithTitle:@"CAS Face Blend Limits — On" command:@"faceBlendLimits on"],
+        heightMenu,
+        limitsMenu,
+    ]];
+
+    /* 5. Pets */
+    UIMenu *petsMenu = [self cheatSubmenuWithTitle:@"Pets" symbol:@"pawprint.fill" pairs:@[
+        @[@"Control Pets — On", @"boolProp controlPets on"],
+        @[@"Control Pets — Off", @"boolProp controlPets off"],
+        @[@"Cancel Pet Actions — On", @"boolProp petActionCancel true"],
+        @[@"Cancel Pet Actions — Off", @"boolProp petActionCancel false"],
+        @[@"Disable Puppy/Kitten Aging — On", @"boolProp disablePuppyKittenAging true"],
+        @[@"Disable Puppy/Kitten Aging — Off", @"boolProp disablePuppyKittenAging false"],
+        @[@"Pets Free Will — Off", @"boolProp petsFreeWill false"],
+        @[@"Pets Free Will — On", @"boolProp petsFreeWill true"],
+        @[@"Max Total Pets — 10", @"uintProp maxTotalPets 10"],
+    ]];
+
+    /* 6. Neighborhood & Lot Zoning */
+    UIMenu *zoningMenu = [self cheatSubmenuWithTitle:@"Change Lot Zoning" symbol:@"signpost.right.fill" pairs:@[
+        @[@"Residential", @"changeLotZoning residential"],
+        @[@"Community", @"changeLotZoning community"],
+        @[@"Apartment Base", @"changeLotZoning apartmentbase"],
+        @[@"Hotel", @"changeLotZoning hotel"],
+        @[@"University Dorm", @"changeLotZoning dorm"],
+        @[@"Greek House", @"changeLotZoning greek"],
+        @[@"Secret Society", @"changeLotZoning secretsociety"],
+    ]];
+    UIMenu *aptClassMenu = [self cheatSubmenuWithTitle:@"Apartment Class" symbol:@"star.fill" pairs:@[
+        @[@"High Class", @"changeLotClassification high"],
+        @[@"Medium Class", @"changeLotClassification medium"],
+        @[@"Low Class", @"changeLotClassification low"],
+        @[@"Clear Lot Class", @"clearLotClassValue"],
+    ]];
+    UIMenu *nhoodDecorMenu = [self cheatSubmenuWithTitle:@"Neighborhood Decor" symbol:@"tree.fill" pairs:@[
+        @[@"Lot Imposters — On", @"boolProp displayLotImposters true"],
+        @[@"Lot Imposters — Off", @"boolProp displayLotImposters false"],
+        @[@"Neighborhood Props — On", @"boolProp displayNeighborhoodProps true"],
+        @[@"Neighborhood Props — Off", @"boolProp displayNeighborhoodProps false"],
+        @[@"Neighborhood Roads — On", @"boolProp displayNeighborhoodRoads true"],
+        @[@"Neighborhood Roads — Off", @"boolProp displayNeighborhoodRoads false"],
+        @[@"Neighborhood Flora — On", @"boolProp displayNeighborhoodFlora true"],
+        @[@"Neighborhood Flora — Off", @"boolProp displayNeighborhoodFlora false"],
+        @[@"Neighborhood Water — On", @"boolProp displayNeighborhoodWater true"],
+        @[@"Neighborhood Water — Off", @"boolProp displayNeighborhoodWater false"],
+        @[@"High-Detail Nhood Cars — On", @"boolProp carsCompact true"],
+        @[@"High-Detail Nhood Cars — Off", @"boolProp carsCompact false"],
+        @[@"Lot Terrain Lighting — On", @"boolProp lotTerrainLighting true"],
+        @[@"Lot Terrain Lighting — Off", @"boolProp lotTerrainLighting false"],
+    ]];
+    UIMenu *nhoodMenu = [UIMenu menuWithTitle:@"Neighborhood & Lots"
+                                        image:[UIImage systemImageNamed:@"map.fill"]
+                                   identifier:nil
+                                      options:0
+                                     children:@[
+        zoningMenu,
+        aptClassMenu,
+        [self cheatActionWithTitle:@"Modify Nhood Terrain — On" command:@"modifyNeighborhoodTerrain on"],
+        [self cheatActionWithTitle:@"Modify Nhood Terrain — Off" command:@"modifyNeighborhoodTerrain off"],
+        nhoodDecorMenu,
+    ]];
+
+    /* 7. Time & Speed */
+    UIMenu *timeMenu = [self cheatSubmenuWithTitle:@"Time & Speed" symbol:@"clock.fill" pairs:@[
+        @[@"Set Hour — Morning (06:00)", @"setHour 6"],
+        @[@"Set Hour — Noon (12:00)", @"setHour 12"],
+        @[@"Set Hour — Evening (18:00)", @"setHour 18"],
+        @[@"Set Hour — Night (23:00)", @"setHour 23"],
+        @[@"Slow Motion — Off (0)", @"slowMotion 0"],
+        @[@"Slow Motion — Half (4)", @"slowMotion 4"],
+        @[@"Slow Motion — Ultra Slow (8)", @"slowMotion 8"],
+        @[@"Bug Jar Time Decay — Off", @"bugJarTimeDecay off"],
+        @[@"Bug Jar Time Decay — On", @"bugJarTimeDecay on"],
+    ]];
+
+    /* 8. Visuals, HUD & Camera */
+    UIMenu *visualsMenu = [self cheatSubmenuWithTitle:@"Visuals, HUD & Camera" symbol:@"camera.fill" pairs:@[
+        @[@"Toggle PlumbBob (Diamond)", @"plumbBobToggle"],
+        @[@"Thought Bubbles — Off", @"showHeadlines off"],
+        @[@"Thought Bubbles — On", @"showHeadlines on"],
+        @[@"Censor Blur — Off (0)", @"intProp censorGridSize 0"],
+        @[@"Censor Blur — Default (8)", @"intProp censorGridSize 8"],
+        @[@"All Object Lights — Always On", @"boolProp allObjectLightsOn true"],
+        @[@"All Object Lights — Auto", @"boolProp allObjectLightsOn false"],
+        @[@"Sim Shadows — On", @"boolProp simShadows true"],
+        @[@"Sim Shadows — Off", @"boolProp simShadows false"],
+        @[@"Object Shadows — On", @"boolProp objectShadows true"],
+        @[@"Object Shadows — Off", @"boolProp objectShadows false"],
+        @[@"Use Shaders — On", @"boolProp useShaders true"],
+        @[@"Use Shaders — Off", @"boolProp useShaders false"],
+        @[@"Bump Mapping — On", @"boolProp bumpMapping true"],
+        @[@"Bump Mapping — Off", @"boolProp bumpMapping false"],
+        @[@"Sim Routing Paths — On", @"boolProp displayPaths true"],
+        @[@"Sim Routing Paths — Off", @"boolProp displayPaths false"],
+        @[@"Lot Water — On", @"boolProp lotWater true"],
+        @[@"Lot Water — Off", @"boolProp lotWater false"],
+        @[@"Nhood Water Reflections — On", @"boolProp nhoodWaterReflection true"],
+        @[@"Nhood Water Reflections — Off", @"boolProp nhoodWaterReflection false"],
+        @[@"Camera Drift — Off (Snap)", @"boolProp cameraDriftCamEnabled false"],
+        @[@"Camera Drift — On (Smooth)", @"boolProp cameraDriftCamEnabled true"],
+        @[@"Simple Terrain — Off", @"boolProp simpleTerrain false"],
+        @[@"Simple Terrain — On", @"boolProp simpleTerrain true"],
+        @[@"Cars Drive on Right — On", @"boolProp carsOnRight true"],
+        @[@"Cars Drive on Right — Off", @"boolProp carsOnRight false"],
+    ]];
+
+    return [UIMenu menuWithTitle:@"Sims 2 Cheats"
+                        children:@[quickSection, moneyMenu, needsMenu, buildMenu, simsMenu, petsMenu, nhoodMenu, timeMenu, visualsMenu]];
 }
 
 - (void)updateToggleBtnAppearance {
@@ -1185,16 +1729,22 @@ static UIColor *s2_toolbar_emerald(void) {
     self.currentUpscalingMode = load_saved_upscaling_mode();
     self.currentAaMode = load_saved_aa_mode();
     self.currentUiScaleMode = load_saved_ui_scale_mode();
+    self.lastLiveTestingCheats = -1;
     s2_toolbar_sm_init(&self->_toolbarSM); /* Collapsed / hidden by default on launch */
     self.toolbarInitializedPos = NO;
+
+    Sims2MetalView *mv = (Sims2MetalView *)self.view;
+    mv.testingCheatsEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:@"s2_ios_testing_cheats_v1"];
 
     /* Purely icon-only 44x44pt SF Symbol toolbar buttons (zero text labels or numbers). */
     self.toggleBtn = [self makeToolbarIconBtn:@"rhombus.fill" accessibilityLabel:@"Show Toolbar" tag:8];
     [self.toggleBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
     [self updateToggleBtnAppearance];
 
-    self.cheatsBtn = [self makeToolbarIconBtn:@"terminal" accessibilityLabel:@"Cheats" tag:10];
-    [self.cheatsBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
+    self.cheatsBtn = [self makeToolbarIconBtn:@"terminal" accessibilityLabel:@"Cheats Menu" tag:10];
+    self.cheatsBtn.showsMenuAsPrimaryAction = YES;
+    self.cheatsBtn.menu = [self buildCheatsMenu];
+    [self updateCheatsBtnAppearance];
 
     self.perfBtn = [self makeToolbarIconBtn:@"bolt" accessibilityLabel:@"Performance Mode" tag:12];
     [self.perfBtn addTarget:self action:@selector(onHudBtn:) forControlEvents:UIControlEventTouchUpInside];
@@ -1274,8 +1824,6 @@ static UIColor *s2_toolbar_emerald(void) {
     [self.toolbarContainer addGestureRecognizer:drag];
 
     __weak typeof(self) weakSelf = self;
-    Sims2MetalView *mv = (Sims2MetalView *)self.view;
-    mv.testingCheatsEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:@"s2_ios_testing_cheats_v1"];
 
     /* Invisible full-screen Touchpad overlay (outside toolbar so toolbar auto-hide keeps it open). */
     self.touchpadOverlay = [[Sims2TouchpadOverlayView alloc] initWithGameView:mv];
@@ -1304,6 +1852,8 @@ static UIColor *s2_toolbar_emerald(void) {
         Sims2ViewController *ss = weakSelf;
         if (!ss) return;
         [ss.touchpadOverlay updateTestingCheatsVisible:enabled];
+        [ss updateCheatsBtnAppearance];
+        if (ss.cheatsBtn) ss.cheatsBtn.menu = [ss buildCheatsMenu];
         if (ss.gfxBtn) ss.gfxBtn.menu = [ss buildGfxMenu];
     };
     mv.onVirtualHoldChanged = ^(BOOL held) {
@@ -1318,16 +1868,18 @@ static UIColor *s2_toolbar_emerald(void) {
     mv.onKeyboardFocusChanged = ^(BOOL focused) {
         Sims2ViewController *ss = weakSelf;
         if (!ss) return;
+        if (focused && s2_ios_focused_text_editable()) {
+            ss.autoKeyboardActive = YES;
+        } else if (!focused) {
+            ss.autoKeyboardActive = NO;
+        }
         s2_toolbar_sm_set_keyboard_focused(&ss->_toolbarSM, focused ? 1 : 0, void_monotonic_ns());
     };
     mv.onCheatBarDismissRequested = ^{
         Sims2ViewController *ss = weakSelf;
         if (!ss) return;
-        if (ss.cheatConsoleOpen) {
-            [ss onHudBtn:ss.cheatsBtn];
-        } else {
-            [(Sims2MetalView *)ss.view resignFirstResponder];
-        }
+        ss.autoKeyboardActive = NO;
+        [(Sims2MetalView *)ss.view resignFirstResponder];
     };
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -1358,6 +1910,9 @@ static UIColor *s2_toolbar_emerald(void) {
     [self.view bringSubviewToFront:self.touchpadOverlay];
     [self.view bringSubviewToFront:self.cursorOverlay];
     [self.view bringSubviewToFront:self.toolbarContainer];
+    if (self.toastContainer) {
+        [self.view bringSubviewToFront:self.toastContainer];
+    }
 }
 
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
@@ -1389,6 +1944,7 @@ static UIColor *s2_toolbar_emerald(void) {
         case 5: pulse_key('2'); break;
         case 6: pulse_key('3'); break;
         case 7:
+            self.autoKeyboardActive = NO;
             if ([v isFirstResponder]) [v resignFirstResponder];
             else [v becomeFirstResponder];
             break;
@@ -1406,87 +1962,9 @@ static UIColor *s2_toolbar_emerald(void) {
             ilog("[hud] virtual touchpad=%d", self.padVisible);
             break;
         case 12: {
-            /* Quick toolbar cycle: 60 Native -> 30->60 FG -> 30 Eco -> 60 Native */
-            s2_perf_mode_t next = (s2_perf_mode_t)(((int)self.currentPerfMode + 1) % 3);
+            /* Quick toolbar toggle: Native FPS <-> Eco 30 */
+            s2_perf_mode_t next = (self.currentPerfMode == S2_PERF_30_ECO) ? S2_PERF_60_NATIVE : S2_PERF_30_ECO;
             [self selectPerfMode:next];
-            break;
-        }
-        case 10: {
-            self.cheatConsoleOpen = !self.cheatConsoleOpen;
-            uint32_t seq = ++self.cheatToggleSeq;
-            if (self.cheatConsoleOpen) {
-                self.cheatObservedFocusedText = NO;
-                v.cheatReturnPressed = NO;
-                [v clearCheatPreview];
-                pulse_cheat_console();
-                if (![v isFirstResponder]) {
-                    [v becomeFirstResponder];
-                } else {
-                    [v reloadInputViews];
-                }
-                __weak typeof(self) weakSelf = self;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    Sims2ViewController *ss = weakSelf;
-                    if (ss && ss.cheatToggleSeq == seq && ss.cheatConsoleOpen && (s2_touch_context() & S2_TOUCH_FOCUSED_TEXT)) {
-                        ss.cheatObservedFocusedText = YES;
-                    }
-                });
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(380 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    Sims2ViewController *ss = weakSelf;
-                    if (ss && ss.cheatToggleSeq == seq && ss.cheatConsoleOpen && (s2_touch_context() & S2_TOUCH_FOCUSED_TEXT)) {
-                        ss.cheatObservedFocusedText = YES;
-                    }
-                });
-            } else {
-                BOOL observedFocused = self.cheatObservedFocusedText;
-                BOOL returnPressed = v.cheatReturnPressed;
-                self.cheatObservedFocusedText = NO;
-                v.cheatReturnPressed = NO;
-                if ([v isFirstResponder]) {
-                    [v resignFirstResponder];
-                }
-                BOOL focusedNow = (s2_touch_context() & S2_TOUCH_FOCUSED_TEXT) != 0;
-                if (!(observedFocused && !focusedNow)) {
-                    pulse_key_ms(0x1B, 70);
-                    __weak typeof(self) weakSelf = self;
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                        Sims2ViewController *ss = weakSelf;
-                        if (!ss || ss.cheatToggleSeq != seq || ss.cheatConsoleOpen) return;
-                        BOOL stillFocused = (s2_touch_context() & S2_TOUCH_FOCUSED_TEXT) != 0;
-                        if (stillFocused) {
-                            pulse_cheat_console();
-                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                                Sims2ViewController *ss2 = weakSelf;
-                                if (!ss2 || ss2.cheatToggleSeq != seq || ss2.cheatConsoleOpen) return;
-                                if (s2_touch_context() & S2_TOUCH_FOCUSED_TEXT) {
-                                    void_input_key(0x11, 1);
-                                    void_input_key('A', 1);
-                                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                                        void_input_key('A', 0);
-                                        void_input_key(0x11, 0);
-                                        pulse_key_ms(0x08, 30);
-                                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                                            Sims2ViewController *ss3 = weakSelf;
-                                            if (!ss3 || ss3.cheatToggleSeq != seq || ss3.cheatConsoleOpen) return;
-                                            if (s2_touch_context() & S2_TOUCH_FOCUSED_TEXT) {
-                                                static const uint16_t exitCmd[4] = {'e', 'x', 'i', 't'};
-                                                void_input_text(exitCmd, 4);
-                                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                                                    pulse_key_ms(0x0D, 60);
-                                                });
-                                            }
-                                        });
-                                    });
-                                }
-                            });
-                        } else if (!observedFocused && !returnPressed) {
-                            pulse_key_ms(0x0D, 60);
-                        }
-                    });
-                }
-            }
-            [self updateCheatsBtnAppearance];
-            ilog("[hud] cheats console open=%d", self.cheatConsoleOpen);
             break;
         }
     }
