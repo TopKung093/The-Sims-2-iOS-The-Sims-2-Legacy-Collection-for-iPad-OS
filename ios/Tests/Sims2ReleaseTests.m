@@ -50,7 +50,7 @@
     XCTAssertEqual(sm.phase, S2_TSM_IDLE);
 }
 
-- (void)testUpscalingCoordinateMappingAndFrameGenBypass {
+- (void)testUpscalingCoordinateMappingAndPerfModes {
     XCTAssertEqual(s2_ios_metalfx_mode_pct(1), 75);
     XCTAssertEqual(s2_ios_metalfx_mode_pct(2), 70);
     XCTAssertEqual(s2_ios_metalfx_mode_pct(3), 65);
@@ -66,28 +66,26 @@
     XCTAssertEqual(gx, 1366);
     XCTAssertEqual(gy, 1024);
 
-    /* Frame Gen active with auto half-rate base (30->60 on 60Hz, 60->120 on 120Hz ProMotion) */
+    /* Legacy FG preference resolves cleanly to Native FPS with frame_gen_active == 0 */
     s2_perf_resolved_t ok60 = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 60, 0, S2_THERMAL_NOMINAL, 1);
-    XCTAssertEqual(ok60.base_sim_fps, 30);
+    XCTAssertEqual(ok60.base_sim_fps, 60);
     XCTAssertEqual(ok60.display_fps, 60);
-    XCTAssertEqual(ok60.frame_gen_active, 1);
-    XCTAssertEqual(ok60.enforce_metalfx, 1);
+    XCTAssertEqual(ok60.frame_gen_active, 0);
 
-    s2_perf_resolved_t ok = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 120, 0, S2_THERMAL_NOMINAL, 1);
-    XCTAssertEqual(ok.base_sim_fps, 60);
-    XCTAssertEqual(ok.display_fps, 120);
-    XCTAssertEqual(ok.frame_gen_active, 1);
-    XCTAssertEqual(ok.enforce_metalfx, 1);
+    s2_perf_resolved_t ok120 = s2_ios_resolve_perf_mode(S2_PERF_60_NATIVE, 120, 120, 0, S2_THERMAL_NOMINAL, 1);
+    XCTAssertEqual(ok120.base_sim_fps, 120);
+    XCTAssertEqual(ok120.display_fps, 120);
+    XCTAssertEqual(ok120.frame_gen_active, 0);
 
-    s2_perf_resolved_t lpm = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 120, 1, S2_THERMAL_NOMINAL, 1);
+    s2_perf_resolved_t lpm = s2_ios_resolve_perf_mode(S2_PERF_60_NATIVE, 120, 120, 1, S2_THERMAL_NOMINAL, 1);
     XCTAssertEqual(lpm.base_sim_fps, 60);
     XCTAssertEqual(lpm.frame_gen_active, 0);
-    XCTAssertEqual(lpm.bypassed_for_power, 1);
 
-    s2_perf_resolved_t hot = s2_ios_resolve_perf_mode(S2_PERF_30_TO_60_FG, 60, 120, 0, S2_THERMAL_SERIOUS, 1);
-    XCTAssertEqual(hot.base_sim_fps, 60);
-    XCTAssertEqual(hot.frame_gen_active, 0);
-    XCTAssertEqual(hot.bypassed_for_power, 1);
+    s2_perf_resolved_t eco = s2_ios_resolve_perf_mode(S2_PERF_30_ECO, 60, 120, 0, S2_THERMAL_NOMINAL, 1);
+    XCTAssertEqual(eco.base_sim_fps, 30);
+    XCTAssertEqual(eco.display_fps, 30);
+    XCTAssertEqual(eco.frame_gen_active, 0);
+    XCTAssertEqual(eco.enforce_metalfx, 1);
 }
 
 - (void)testToolbarAutoHideTimerAndKeyboardFocusLock {

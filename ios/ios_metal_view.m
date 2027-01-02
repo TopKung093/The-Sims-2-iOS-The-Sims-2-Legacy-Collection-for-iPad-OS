@@ -44,6 +44,18 @@ static BOOL is_world_camera_context(void) {
     return ctx == S2_TOUCH_TOWN || ctx == S2_TOUCH_LIVE || ctx == S2_TOUCH_BUY || ctx == S2_TOUCH_BUILD;
 }
 
+static BOOL is_build_drag_or_rotate_tool(void) {
+    if (!is_buy_or_build_mode()) return NO;
+    int tool = s2_touch_tool();
+    return tool == 3 || tool == 4 || tool == 5 || (tool == 0 && s2_ios_unlisted_build_tool() != 0);
+}
+
+static BOOL is_build_rotatable_tool(void) {
+    if (!is_buy_or_build_mode()) return NO;
+    int tool = s2_touch_tool();
+    return tool == 3 || (tool == 0 && s2_ios_unlisted_build_tool() != 0);
+}
+
 static BOOL is_pan1_allowed_state(void) {
     unsigned ctx = s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT;
     int tool = s2_touch_tool();
@@ -62,10 +74,11 @@ static BOOL is_pan1_allowed_state(void) {
     }
     if (ctx == S2_TOUCH_LIVE) return YES;
     if (ctx == S2_TOUCH_BUY || ctx == S2_TOUCH_BUILD) {
-        /* Allow 1-finger camera pan only with navigation/empty-hand (1) or default (0).
-         * Preserve native drag for held objects (2), walls/floors/pools/roofs (3),
-         * terrain brushes (4), sledgehammer/bulldoze (5), eyedropper/design (6), lot (7). */
-        return (tool == 1 || tool == 0);
+        /* Allow 1-finger camera pan only with navigation/empty-hand (1) or default (0)
+         * when no unlisted Build/Buy cTSUserTool* is active.
+         * Preserve native drag for held objects (2), walls/floors/pools/roofs/fences (3),
+         * terrain brushes (4), sledgehammer (5), eyedropper/design (6), lot (7), and unlisted tools. */
+        return (tool == 1) || (tool == 0 && !s2_ios_unlisted_build_tool());
     }
     return NO;
 }
@@ -86,23 +99,6 @@ static void pulse_key_ms(uint32_t vk, int64_t holdMs) {
 
 static void pulse_key(uint32_t vk) {
     pulse_key_ms(vk, 40);
-}
-
-static void pulse_cheat_console(void) {
-    static uint32_t cheat_seq = 0;
-    uint32_t seq = ++cheat_seq;
-    void_input_key(0x11, 1); /* VK_CONTROL down */
-    void_input_key(0x10, 1); /* VK_SHIFT down */
-    void_input_key('C', 1);  /* 'C' down */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        if (cheat_seq != seq) return;
-        void_input_key('C', 0);  /* 'C' up */
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            if (cheat_seq != seq) return;
-            void_input_key(0x10, 0); /* VK_SHIFT up */
-            void_input_key(0x11, 0); /* VK_CONTROL up */
-        });
-    });
 }
 
 static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
@@ -158,7 +154,6 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 @interface Sims2MetalView : UIView <UIKeyInput, UIGestureRecognizerDelegate>
 @property (nonatomic, assign) int renderScalePct;
 @property (nonatomic, assign) int lastSentRenderScalePct;
-@property (nonatomic, assign) BOOL cheatReturnPressed;
 @property (nonatomic, copy) void (^onCanvasTouchBegan)(void);
 @property (nonatomic, copy) void (^onKeyboardFocusChanged)(BOOL focused);
 @property (nonatomic, copy) void (^onCheatBarDismissRequested)(void);
@@ -285,7 +280,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         lbl.translatesAutoresizingMaskIntoConstraints = NO;
         lbl.font = [UIFont monospacedSystemFontOfSize:14 weight:UIFontWeightMedium];
         lbl.textColor = [UIColor whiteColor];
-        lbl.text = @"Type cheat or text...";
+        lbl.text = @"Type text...";
         lbl.alpha = 0.65;
         lbl.lineBreakMode = NSLineBreakByTruncatingHead;
         self.cheatPreviewLabel = lbl;
@@ -346,7 +341,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.cheatPreviewLabel.text = self.cheatBuffer;
         self.cheatPreviewLabel.alpha = 1.0;
     } else {
-        self.cheatPreviewLabel.text = @"Type cheat or text...";
+        self.cheatPreviewLabel.text = @"Type text...";
         self.cheatPreviewLabel.alpha = 0.65;
     }
 }
@@ -369,7 +364,6 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 }
 
 - (void)onAccessorySend {
-    self.cheatReturnPressed = YES;
     [self evaluateCheatCommand:self.cheatBuffer];
     pulse_key(0x0D);
     [self clearCheatPreview];
@@ -387,7 +381,6 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     for (NSUInteger i = 0; i < text.length; ++i) {
         unichar ch = [text characterAtIndex:i];
         if (ch == '\n' || ch == '\r') {
-            self.cheatReturnPressed = YES;
             [self evaluateCheatCommand:self.cheatBuffer];
             pulse_key(0x0D);
             [self clearCheatPreview];
@@ -845,7 +838,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 }
 
 - (BOOL)isHoldingAnyObject {
-    if (is_holding_object() || [self isEffectivelyHoldingTownLot]) return YES;
+    if (is_holding_object() || [self isEffectivelyHoldingTownLot] || is_build_rotatable_tool()) return YES;
     return (s2_touch_tool() == 8 || is_inventory_buy_like_mode()) && [self isEffectivelyHoldingInventoryObject];
 }
 
@@ -854,6 +847,20 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
 }
 
 - (void)notifyVirtualLeftClickAtGameX:(int)gx y:(int)gy {
+    if (![self isFirstResponder] && s2_ios_focused_text_editable()) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(self.pickQueue, ^{
+            int kind = s2_touch_pick(gx, gy);
+            if ((kind & 16) == 0) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                Sims2MetalView *ss = weakSelf;
+                if (ss && ![ss isFirstResponder]) {
+                    [ss clearCheatPreview];
+                    [ss becomeFirstResponder];
+                }
+            });
+        });
+    }
     int curTool = s2_touch_tool();
     BOOL inInvCtx = is_live_mode() || curTool == 8 || is_inventory_buy_like_mode();
     if (!inInvCtx) return;
@@ -1022,7 +1029,6 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             uint32_t vk = hid_to_vk(pr.key.keyCode);
             if (vk) {
                 if (vk == 0x0D) {
-                    self.cheatReturnPressed = YES;
                     [self evaluateCheatCommand:self.cheatBuffer];
                 }
                 void_input_key(vk, 1);
@@ -1112,7 +1118,11 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         self.pan1PickSeq = 0;
         self.pendingInvTapSeq = 0;
         self.secondFingerTouch = nil;
-        if (self.draggingLeft) { void_input_mouse_button(0, 0); self.draggingLeft = NO; }
+        if (self.draggingLeft) {
+            if (is_build_drag_or_rotate_tool()) pulse_key(0x1B);
+            void_input_mouse_button(0, 0);
+            self.draggingLeft = NO;
+        }
         return;
     }
     if (all.count == 2 && self.buyAnchorTouch && !self.buyCancelled) {
@@ -1133,7 +1143,7 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
     }
     if (all.count == 2 && self.draggingLeft && self.primaryDragTouch && !self.pan1Engaged &&
         (is_holding_object() || is_inventory_buy_like_mode() || self.catalogRegionTouch ||
-         (is_buy_or_build_mode() && s2_touch_tool() == 3))) {
+         is_build_rotatable_tool())) {
         uint64_t heldMs = (void_monotonic_ns() - self.primaryTouchStartNs) / 1000000ull;
         CGPoint cur = self.lastTouchPt;
         CGFloat moved = hypot(cur.x - self.startPt.x, cur.y - self.startPt.y);
@@ -1282,11 +1292,11 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
             ilog("[cheat] direct long-press Shift+click fired");
         });
     } else {
-        BOOL allowAutoDrag = !placementMode || (curTool == 3 || curTool == 4 || curTool == 5 || (curTool == 7 && !is_town_mode()));
+        BOOL allowAutoDrag = !placementMode || is_build_drag_or_rotate_tool() || (curTool == 3 || curTool == 4 || curTool == 5 || (curTool == 7 && !is_town_mode()));
         if (allowAutoDrag) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 int laterTool = s2_touch_tool();
-                BOOL laterAllow = !is_object_placement_mode() || (laterTool == 3 || laterTool == 4 || laterTool == 5 || (laterTool == 7 && !is_town_mode()));
+                BOOL laterAllow = !is_object_placement_mode() || is_build_drag_or_rotate_tool() || (laterTool == 3 || laterTool == 4 || laterTool == 5 || (laterTool == 7 && !is_town_mode()));
                 if (self.touchSeq == seq && laterAllow && !self.multiTouchActive && !self.draggingLeft && !self.pan1Engaged &&
                     !self.rot2Engaged && !self.tilt2Engaged) {
                     [self warpCursorTo:self.startPt];
@@ -1534,10 +1544,13 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         [self moveCursorFrom:prevPt to:pt];
         return;
     }
+    BOOL pickIsSliderOrDrag = self.pan1PickDone && ((self.pan1PickResult & 4) != 0);
+    BOOL wantImmediateBuildDrag = is_build_drag_or_rotate_tool() && !inCatalog && (!inBottomZone || pickIsWorld);
+    BOOL wantImmediateUiDrag = pickIsSliderOrDrag || !is_world_camera_context();
     if (!self.draggingLeft && !self.pan1Engaged && !self.multiTouchActive &&
-        is_buy_or_build_mode() && s2_touch_tool() == 3 &&
-        !inCatalog && (!inBottomZone || pickIsWorld) && moved1 >= 10.0) {
-        /* Start pool/wall/floor/deck drag immediately on movement instead of waiting 160ms. */
+        (wantImmediateBuildDrag || wantImmediateUiDrag) && moved1 >= 8.0) {
+        /* Start Build tools (pools/walls/fences/floors/roofs/terrain/sledgehammer/unlisted),
+         * sliders/scrollbars, and CAS/Options drags immediately on movement instead of waiting 160ms. */
         [self warpCursorTo:self.startPt];
         void_input_mouse_button(0, 1);
         self.draggingLeft = YES;
@@ -1768,6 +1781,30 @@ static uint32_t hid_to_vk(UIKeyboardHIDUsage code) API_AVAILABLE(ios(13.4)) {
         /* Direct Tap: immediately send a clean Left Click at the exact tap coordinates. */
         CGPoint clickPt = (moved < 10.0) ? self.startPt : pt;
         [self sendTrackedLeftClickAt:clickPt releaseAfterMs:35];
+        if (moved < 10.0 && ![self isFirstResponder]) {
+            if (pickDone && (pickResult & 16) != 0) {
+                [self clearCheatPreview];
+                [self becomeFirstResponder];
+            } else if (s2_ios_focused_text_editable()) {
+                /* Re-tapping an already-focused text box after dismissing the keyboard has no
+                 * 0->1 focus transition: verify the tap actually hit an editable text field. */
+                int gx = 0, gy = 0;
+                [self mapPoint:clickPt toX:&gx y:&gy];
+                uint32_t tapSeq = self.touchSeq;
+                __weak typeof(self) weakSelf = self;
+                dispatch_async(self.pickQueue, ^{
+                    int kind = s2_touch_pick(gx, gy);
+                    if ((kind & 16) == 0) return;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        Sims2MetalView *ss = weakSelf;
+                        if (ss && ss.touchSeq == tapSeq && ![ss isFirstResponder]) {
+                            [ss clearCheatPreview];
+                            [ss becomeFirstResponder];
+                        }
+                    });
+                });
+            }
+        }
     }
 }
 

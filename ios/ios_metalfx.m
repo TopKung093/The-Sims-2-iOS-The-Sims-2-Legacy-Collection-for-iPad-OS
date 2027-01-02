@@ -13,7 +13,6 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl32.h>
-#include <stdatomic.h>
 #include <stdint.h>
 
 /* ANGLE Metal / IOSurface interop constants (EGL_ANGLE_iosurface_client_buffer, EGL_ANGLE_device_metal). */
@@ -65,162 +64,15 @@ typedef struct {
     GLuint src_fbo;
 } s2_metalfx_gl_state;
 
-typedef struct {
-    int probed;
-    int available;
-    int disabled_runtime;
-    int has_prev;
-    uint32_t w, h;
-    EGLDisplay dpy;
-    IOSurfaceRef curr_surf;
-    IOSurfaceRef mid_surf;
-    EGLSurface curr_pbuf;
-    EGLSurface mid_pbuf;
-    GLuint curr_tex;
-    GLuint mid_tex;
-    GLuint curr_fbo;
-    GLuint src_fbo;
-} s2_fg_gl_state;
-
 static s2_metalfx_gl_state g_mfx = {0};
-static s2_fg_gl_state g_fg = {0};
-static _Atomic int g_fg_active = 0;
 static id<MTLDevice> g_mfx_device = nil;
 static id<MTLCommandQueue> g_mfx_queue = nil;
 static id<MTLTexture> g_mfx_in_mtl[S2_MFX_RING];
 static id<MTLTexture> g_mfx_out_mtl[S2_MFX_RING];
 static dispatch_semaphore_t g_mfx_inflight = nil;
-static id<MTLComputePipelineState> g_fg_pso = nil;
-static id<MTLTexture> g_fg_prev_mtl = nil;
-static id<MTLTexture> g_fg_curr_mtl = nil;
-static id<MTLTexture> g_fg_mid_mtl = nil;
 #if S2_HAS_METALFX_SDK
 static id g_mfx_scaler = nil; /* id<MTLFXSpatialScaler> on iOS 16+ */
 #endif
-
-static NSString * const kS2FrameGenMSL = @
-"#include <metal_stdlib>\n"
-"using namespace metal;\n"
-"constexpr sampler kFgLinSampler(coord::normalized, address::clamp_to_edge, filter::linear);\n"
-"/* 4 bilinear taps at (+-1, +-1) px cover a full 4x4 (16-pixel) block via hardware 2x2 filtering,\n"
-" * preventing 1x1 grass/brick/wall pixel mismatching and confetti artifacts. */\n"
-"static inline half fg_block_sad(\n"
-"    texture2d<half, access::sample> prevTex,\n"
-"    texture2d<half, access::sample> currTex,\n"
-"    float2 uv,\n"
-"    float2 offPx,\n"
-"    float2 inv)\n"
-"{\n"
-"    float2 dOff = offPx * inv;\n"
-"    float2 uP = uv - dOff;\n"
-"    float2 uC = uv + dOff;\n"
-"    float2 d0 = float2(-inv.x, -inv.y);\n"
-"    float2 d1 = float2( inv.x, -inv.y);\n"
-"    float2 d2 = float2(-inv.x,  inv.y);\n"
-"    float2 d3 = float2( inv.x,  inv.y);\n"
-"    half3 e0 = abs(currTex.sample(kFgLinSampler, uC + d0).rgb - prevTex.sample(kFgLinSampler, uP + d0).rgb);\n"
-"    half3 e1 = abs(currTex.sample(kFgLinSampler, uC + d1).rgb - prevTex.sample(kFgLinSampler, uP + d1).rgb);\n"
-"    half3 e2 = abs(currTex.sample(kFgLinSampler, uC + d2).rgb - prevTex.sample(kFgLinSampler, uP + d2).rgb);\n"
-"    half3 e3 = abs(currTex.sample(kFgLinSampler, uC + d3).rgb - prevTex.sample(kFgLinSampler, uP + d3).rgb);\n"
-"    half3 avg = (e0 + e1 + e2 + e3) * half(0.25);\n"
-"    return avg.r + avg.g + avg.b;\n"
-"}\n"
-"kernel void s2_fg_interp(\n"
-"    texture2d<half, access::sample> prevTex [[texture(0)]],\n"
-"    texture2d<half, access::sample> currTex [[texture(1)]],\n"
-"    texture2d<half, access::write> outTex [[texture(2)]],\n"
-"    uint2 gid [[thread_position_in_grid]])\n"
-"{\n"
-"    uint w = outTex.get_width();\n"
-"    uint h = outTex.get_height();\n"
-"    if (gid.x >= w || gid.y >= h) return;\n"
-"    float2 inv = float2(1.0 / float(w), 1.0 / float(h));\n"
-"    float2 uv = (float2(gid) + 0.5) * inv;\n"
-"    half4 c = currTex.sample(kFgLinSampler, uv);\n"
-"    half4 pr = prevTex.sample(kFgLinSampler, uv);\n"
-"    /* Backbuffer is stored top-down (gid.y == 0 is top of screen, gid.y == h-1 is bottom).\n"
-"     * Protect top bar (0..10%) and bottom Sims 2 HUD / catalog / town bin (72..100%) from warping. */\n"
-"    if (gid.y < (h * 10u) / 100u || gid.y > (h * 72u) / 100u) {\n"
-"        outTex.write(c, gid);\n"
-"        return;\n"
-"    }\n"
-"    half3 diff0 = abs(c.rgb - pr.rgb);\n"
-"    half sadCenter = diff0.r + diff0.g + diff0.b;\n"
-"    /* Static pixels pass current frame directly without wasting bandwidth. */\n"
-"    if (sadCenter < half(0.012)) {\n"
-"        outTex.write(c, gid);\n"
-"        return;\n"
-"    }\n"
-"    half sad0 = fg_block_sad(prevTex, currTex, uv, float2(0.0), inv);\n"
-"    if (sad0 < half(0.018)) {\n"
-"        outTex.write(c, gid);\n"
-"        return;\n"
-"    }\n"
-"    /* Coarse symmetric midpoint search with small distance regularization so uniform regions stay anchored. */\n"
-"    float2 bestOff = float2(0.0);\n"
-"    half bestRaw = sad0;\n"
-"    half bestScore = sad0;\n"
-"    const float2 coarse[12] = {\n"
-"        float2( 5.0,  0.0), float2(-5.0,  0.0), float2( 0.0,  5.0), float2( 0.0, -5.0),\n"
-"        float2( 4.0,  4.0), float2(-4.0,  4.0), float2( 4.0, -4.0), float2(-4.0, -4.0),\n"
-"        float2(12.0,  0.0), float2(-12.0, 0.0), float2( 0.0, 12.0), float2( 0.0, -12.0)\n"
-"    };\n"
-"    for (int i = 0; i < 12; ++i) {\n"
-"        float2 off = coarse[i];\n"
-"        half raw = fg_block_sad(prevTex, currTex, uv, off, inv);\n"
-"        half score = raw + half(0.0025) * half(abs(off.x) + abs(off.y));\n"
-"        if (score < bestScore) { bestScore = score; bestRaw = raw; bestOff = off; }\n"
-"    }\n"
-"    /* Medium +-2.5px refinement around best coarse motion vector. */\n"
-"    const float2 med[4] = {\n"
-"        float2( 2.5, 0.0), float2(-2.5, 0.0), float2(0.0,  2.5), float2(0.0, -2.5)\n"
-"    };\n"
-"    float2 base1 = bestOff;\n"
-"    for (int i = 0; i < 4; ++i) {\n"
-"        float2 off = base1 + med[i];\n"
-"        half raw = fg_block_sad(prevTex, currTex, uv, off, inv);\n"
-"        half score = raw + half(0.0025) * half(abs(off.x) + abs(off.y));\n"
-"        if (score < bestScore) { bestScore = score; bestRaw = raw; bestOff = off; }\n"
-"    }\n"
-"    /* Subpixel +-1.0px refinement only when match is promising. */\n"
-"    if (bestRaw < half(0.45)) {\n"
-"        const float2 fine[4] = {\n"
-"            float2( 1.0, 0.0), float2(-1.0, 0.0), float2(0.0,  1.0), float2(0.0, -1.0)\n"
-"        };\n"
-"        float2 base2 = bestOff;\n"
-"        for (int i = 0; i < 4; ++i) {\n"
-"            float2 off = base2 + fine[i];\n"
-"            half raw = fg_block_sad(prevTex, currTex, uv, off, inv);\n"
-"            half score = raw + half(0.0025) * half(abs(off.x) + abs(off.y));\n"
-"            if (score < bestScore) { bestScore = score; bestRaw = raw; bestOff = off; }\n"
-"        }\n"
-"    }\n"
-"    /* If zero motion won, avoid ghosting popups/cutaways/scene cuts. */\n"
-"    if (abs(bestOff.x) < 0.25 && abs(bestOff.y) < 0.25) {\n"
-"        if (sad0 < half(0.18) && sadCenter < half(0.24)) {\n"
-"            outTex.write(half4(mix(c.rgb, pr.rgb, half(0.35)), c.a), gid);\n"
-"        } else {\n"
-"            outTex.write(c, gid);\n"
-"        }\n"
-"        return;\n"
-"    }\n"
-"    float2 dBest = bestOff * inv;\n"
-"    half4 sp = prevTex.sample(kFgLinSampler, uv - dBest);\n"
-"    half4 sc = currTex.sample(kFgLinSampler, uv + dBest);\n"
-"    half3 cDiff = abs(sc.rgb - sp.rgb);\n"
-"    half centerErr = cDiff.r + cDiff.g + cDiff.b;\n"
-"    half matchErr = max(bestRaw, centerErr * half(0.75));\n"
-"    /* Strict validation: reject disocclusions, scene cuts, and false matches that do not\n"
-"     * beat zero-motion by at least 25%, falling back cleanly to unshifted current pixel c. */\n"
-"    if (matchErr >= half(0.24) || bestRaw >= sad0 * half(0.75)) {\n"
-"        outTex.write(c, gid);\n"
-"        return;\n"
-"    }\n"
-"    half conf = clamp((half(0.24) - matchErr) / half(0.16), half(0.0), half(1.0));\n"
-"    half3 midRgb = half(0.5) * (sc.rgb + sp.rgb);\n"
-"    half3 outRgb = mix(c.rgb, midRgb, conf);\n"
-"    outTex.write(half4(outRgb, c.a), gid);\n"
-"}\n";
 
 static IOSurfaceRef s2_mfx_create_iosurface(uint32_t w, uint32_t h) {
     uint32_t bpp = 4u;
@@ -235,32 +87,6 @@ static IOSurfaceRef s2_mfx_create_iosurface(uint32_t w, uint32_t h) {
         (__bridge id)kIOSurfacePixelFormat: @((uint32_t)0x42475241u), /* 'BGRA' / kCVPixelFormatType_32BGRA */
     };
     return IOSurfaceCreate((__bridge CFDictionaryRef)props);
-}
-
-static void s2_fg_release_targets(void) {
-    if (g_fg.src_fbo) { glDeleteFramebuffers(1, &g_fg.src_fbo); g_fg.src_fbo = 0; }
-    if (g_fg.curr_fbo) { glDeleteFramebuffers(1, &g_fg.curr_fbo); g_fg.curr_fbo = 0; }
-    if (g_fg.dpy != EGL_NO_DISPLAY) {
-        if (g_fg.curr_pbuf != EGL_NO_SURFACE) {
-            eglReleaseTexImage(g_fg.dpy, g_fg.curr_pbuf, EGL_BACK_BUFFER);
-            eglDestroySurface(g_fg.dpy, g_fg.curr_pbuf);
-            g_fg.curr_pbuf = EGL_NO_SURFACE;
-        }
-        if (g_fg.mid_pbuf != EGL_NO_SURFACE) {
-            eglReleaseTexImage(g_fg.dpy, g_fg.mid_pbuf, EGL_BACK_BUFFER);
-            eglDestroySurface(g_fg.dpy, g_fg.mid_pbuf);
-            g_fg.mid_pbuf = EGL_NO_SURFACE;
-        }
-    }
-    if (g_fg.curr_tex) { glDeleteTextures(1, &g_fg.curr_tex); g_fg.curr_tex = 0; }
-    if (g_fg.mid_tex) { glDeleteTextures(1, &g_fg.mid_tex); g_fg.mid_tex = 0; }
-    if (g_fg.curr_surf) { CFRelease(g_fg.curr_surf); g_fg.curr_surf = NULL; }
-    if (g_fg.mid_surf) { CFRelease(g_fg.mid_surf); g_fg.mid_surf = NULL; }
-    g_fg_prev_mtl = nil;
-    g_fg_curr_mtl = nil;
-    g_fg_mid_mtl = nil;
-    g_fg.w = g_fg.h = 0;
-    g_fg.has_prev = 0;
 }
 
 static void s2_mfx_release_targets(void) {
@@ -296,54 +122,13 @@ static void s2_mfx_release_targets(void) {
 void s2_ios_metalfx_reset(void) {
     @autoreleasepool {
         s2_mfx_release_targets();
-        s2_fg_release_targets();
         g_mfx.dpy = EGL_NO_DISPLAY;
         g_mfx.pbuf_cfg = NULL;
         g_mfx.disabled_runtime = 0;
-        g_fg.dpy = EGL_NO_DISPLAY;
-        g_fg.disabled_runtime = 0;
         if (!g_mfx_device || !g_mfx_queue) {
             g_mfx.probed = 0;
             g_mfx.available = 0;
-            g_fg.probed = 0;
-            g_fg.available = 0;
         }
-    }
-}
-
-static _Atomic int g_fg_display_hz = 60;
-
-void s2_ios_framegen_set_display_hz(int hz) {
-    atomic_store_explicit(&g_fg_display_hz, hz >= 100 ? 120 : 60, memory_order_release);
-}
-
-void s2_ios_framegen_set_active(int active) {
-    int want = active ? 1 : 0;
-    int prev = atomic_exchange_explicit(&g_fg_active, want, memory_order_acq_rel);
-    if (!want || prev != want) {
-        g_fg.has_prev = 0;
-    }
-}
-
-int s2_ios_framegen_active(void) {
-    return atomic_load_explicit(&g_fg_active, memory_order_acquire) ? 1 : 0;
-}
-
-int s2_ios_framegen_should_emit(uint64_t frame_dt_ns) {
-    if (!s2_ios_framegen_active()) return 0;
-    int hz = atomic_load_explicit(&g_fg_display_hz, memory_order_acquire);
-    /* Automatic half-rate FG:
-     * - 120Hz ProMotion (60->120): emit on every real frame (~16.6ms cadence).
-     * - 60Hz display (30->60):     emit on every real frame (~33.3ms cadence).
-     * Upper cap (250ms) skips stale frames after loading screens or app switches. */
-    uint64_t min_dt = (hz >= 100) ? 7000000ULL : 12000000ULL;
-    return (frame_dt_ns >= min_dt && frame_dt_ns <= 250000000ULL) ? 1 : 0;
-}
-
-int s2_ios_framegen_supported(void) {
-    @autoreleasepool {
-        id<MTLDevice> dev = g_mfx_device ? g_mfx_device : MTLCreateSystemDefaultDevice();
-        return dev ? 1 : 0;
     }
 }
 
@@ -620,164 +405,5 @@ GLuint s2_ios_metalfx_upscale(EGLDisplay dpy, EGLConfig cfg, GLuint src_tex,
     }
 #endif
     return 0;
-}
-
-static int s2_fg_probe(EGLDisplay dpy) {
-    if (g_fg.probed) return g_fg.available;
-    g_fg.probed = 1;
-    g_fg.available = 0;
-    @autoreleasepool {
-        if (!s2_mfx_ensure_metal_queue(dpy)) return 0;
-        if (!g_fg_pso) {
-            NSError *err = nil;
-            id<MTLLibrary> lib = [g_mfx_device newLibraryWithSource:kS2FrameGenMSL options:nil error:&err];
-            if (!lib) {
-                void_log("[framegen] MSL compile failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
-                return 0;
-            }
-            id<MTLFunction> fn = [lib newFunctionWithName:@"s2_fg_interp"];
-            if (!fn) return 0;
-            g_fg_pso = [g_mfx_device newComputePipelineStateWithFunction:fn error:&err];
-            if (!g_fg_pso) {
-                void_log("[framegen] compute PSO failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
-                return 0;
-            }
-        }
-        g_fg.available = 1;
-        void_log("[framegen] Metal GPU 30->60 Frame Interpolation ready on %s", g_mfx_device.name.UTF8String);
-        return 1;
-    }
-}
-
-static int s2_fg_setup(EGLDisplay dpy, EGLConfig cfg, uint32_t w, uint32_t h) {
-    @autoreleasepool {
-        s2_fg_release_targets();
-        g_fg.dpy = dpy;
-        EGLConfig use_cfg = s2_mfx_pick_pbuf_cfg(dpy, cfg);
-
-        glGenFramebuffers(1, &g_fg.src_fbo);
-        g_fg.curr_surf = s2_mfx_create_iosurface(w, h);
-        g_fg.mid_surf = s2_mfx_create_iosurface(w, h);
-        if (!g_fg.curr_surf || !g_fg.mid_surf) goto fail;
-
-        g_fg.curr_pbuf = s2_mfx_wrap_iosurface(dpy, use_cfg, g_fg.curr_surf, w, h,
-                                               EGL_IOSURFACE_WRITE_HINT_ANGLE | EGL_IOSURFACE_READ_HINT_ANGLE);
-        g_fg.mid_pbuf = s2_mfx_wrap_iosurface(dpy, use_cfg, g_fg.mid_surf, w, h,
-                                              EGL_IOSURFACE_READ_HINT_ANGLE);
-        if (g_fg.curr_pbuf == EGL_NO_SURFACE || g_fg.mid_pbuf == EGL_NO_SURFACE) goto fail;
-
-        glActiveTexture(GL_TEXTURE31);
-        glGenTextures(1, &g_fg.curr_tex);
-        glBindTexture(GL_TEXTURE_2D, g_fg.curr_tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        if (!eglBindTexImage(dpy, g_fg.curr_pbuf, EGL_BACK_BUFFER)) goto fail;
-
-        glGenTextures(1, &g_fg.mid_tex);
-        glBindTexture(GL_TEXTURE_2D, g_fg.mid_tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        if (!eglBindTexImage(dpy, g_fg.mid_pbuf, EGL_BACK_BUFFER)) goto fail;
-        glBindTexture(GL_TEXTURE_2D, 0);
-
-        glGenFramebuffers(1, &g_fg.curr_fbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, g_fg.curr_fbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_fg.curr_tex, 0);
-        GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        if (st != GL_FRAMEBUFFER_COMPLETE) goto fail;
-
-        MTLTextureDescriptor *desc =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                               width:w
-                                                              height:h
-                                                           mipmapped:NO];
-        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-        desc.storageMode = MTLStorageModeShared;
-        g_fg_curr_mtl = [g_mfx_device newTextureWithDescriptor:desc iosurface:g_fg.curr_surf plane:0];
-        g_fg_mid_mtl = [g_mfx_device newTextureWithDescriptor:desc iosurface:g_fg.mid_surf plane:0];
-
-        MTLTextureDescriptor *prevDesc =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                               width:w
-                                                              height:h
-                                                           mipmapped:NO];
-        prevDesc.usage = MTLTextureUsageShaderRead;
-        prevDesc.storageMode = MTLStorageModePrivate;
-        g_fg_prev_mtl = [g_mfx_device newTextureWithDescriptor:prevDesc];
-
-        if (!g_fg_curr_mtl || !g_fg_mid_mtl || !g_fg_prev_mtl) goto fail;
-        g_fg.w = w; g_fg.h = h;
-        g_fg.has_prev = 0;
-        while (glGetError() != GL_NO_ERROR) {}
-        return 1;
-    }
-fail:
-    g_fg.disabled_runtime = 1;
-    s2_fg_release_targets();
-    while (glGetError() != GL_NO_ERROR) {}
-    return 0;
-}
-
-GLuint s2_ios_framegen_interpolate(EGLDisplay dpy, EGLConfig cfg, GLuint curr_tex,
-                                   uint32_t w, uint32_t h) {
-    if (!s2_ios_framegen_active() || !curr_tex || !w || !h) return 0;
-    if (g_fg.disabled_runtime) return 0;
-    if (!s2_fg_probe(dpy)) return 0;
-    if (g_fg.w != w || g_fg.h != h || g_fg.dpy != dpy || !g_fg.mid_tex) {
-        if (!s2_fg_setup(dpy, cfg, w, h)) return 0;
-    }
-
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fg.src_fbo);
-    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, curr_tex, 0);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_fg.curr_fbo);
-    glDisable(GL_SCISSOR_TEST);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glBlitFramebuffer(0, 0, (GLint)w, (GLint)h, 0, 0, (GLint)w, (GLint)h,
-                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glFinish();
-
-    int produced_mid = 0;
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = [g_mfx_queue commandBuffer];
-        if (!cb) return 0;
-        if (g_fg.has_prev && g_fg_pso) {
-            id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-            if (ce) {
-                [ce setComputePipelineState:g_fg_pso];
-                [ce setTexture:g_fg_prev_mtl atIndex:0];
-                [ce setTexture:g_fg_curr_mtl atIndex:1];
-                [ce setTexture:g_fg_mid_mtl atIndex:2];
-                MTLSize tg = MTLSizeMake(16, 16, 1);
-                MTLSize groups = MTLSizeMake((w + 15u) / 16u, (h + 15u) / 16u, 1);
-                [ce dispatchThreadgroups:groups threadsPerThreadgroup:tg];
-                [ce endEncoding];
-                produced_mid = 1;
-            }
-        }
-        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
-        if (be) {
-            [be copyFromTexture:g_fg_curr_mtl
-                    sourceSlice:0
-                    sourceLevel:0
-                   sourceOrigin:MTLOriginMake(0, 0, 0)
-                     sourceSize:MTLSizeMake(w, h, 1)
-                      toTexture:g_fg_prev_mtl
-               destinationSlice:0
-               destinationLevel:0
-              destinationOrigin:MTLOriginMake(0, 0, 0)];
-            [be endEncoding];
-        }
-        [cb commit];
-        [cb waitUntilCompleted];
-    }
-    g_fg.has_prev = 1;
-    return produced_mid ? g_fg.mid_tex : 0;
 }
 

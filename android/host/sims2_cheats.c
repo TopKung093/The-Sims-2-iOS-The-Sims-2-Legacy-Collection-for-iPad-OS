@@ -189,9 +189,15 @@ static int cheat_world(unsigned context)
      * the owner still requires a live, nonmodal, uncaptured CS manager. */
     if (s2_is_castaway() && !context) return 1;
 #endif
+#ifdef __APPLE__
+    unsigned world = context & ~(S2_TOUCH_OPTIONS | S2_TOUCH_FOCUSED_TEXT);
+    return context == S2_TOUCH_OPTIONS || world == S2_TOUCH_TOWN || world == S2_TOUCH_LIVE ||
+        world == S2_TOUCH_BUY || world == S2_TOUCH_BUILD || world == S2_TOUCH_CAS;
+#else
     unsigned world = context & ~S2_TOUCH_OPTIONS;
     return context == S2_TOUCH_OPTIONS || world == S2_TOUCH_TOWN || world == S2_TOUCH_LIVE ||
         world == S2_TOUCH_BUY || world == S2_TOUCH_BUILD;
+#endif
 }
 
 static uint64_t cheat_request(const char *command)
@@ -208,8 +214,13 @@ static uint64_t cheat_request(const char *command)
     cheat_expiry.tv_sec += 2;
     if (!++cheat_serial) ++cheat_serial;
     cheat_context = context; cheat_epoch = s2_touch_layout_epoch();
-    /* The owner binds catalog reads; execution retains that catalog's manager. */
+    /* The owner binds catalog reads; execution retains that catalog's manager.
+     * On iOS, menu cheats execute directly without a prior catalog read, so always bind the live manager. */
+#ifdef __APPLE__
+    cheat_manager = 0;
+#else
     if (!command) cheat_manager = 0;
+#endif
     void_input_screen_size(&cheat_width, &cheat_height);
     cheat_command[0] = 0; if (command) strcpy(cheat_command, command);
     cheat_clear_rows(); cheat_state = CHEAT_QUEUED; cheat_result = S2_SLIDER_IN_PROGRESS;
@@ -264,10 +275,18 @@ static int cheat_valid(uint32_t manager)
         cheat_input_context() == cheat_context && cheat_world(cheat_context) &&
         s2_touch_layout_epoch() == cheat_epoch && width == cheat_width && height == cheat_height;
 #endif
+#ifdef __APPLE__
+    return manager && (!cheat_manager || manager == cheat_manager) && manager == s2_touch_owner_manager() &&
+        void_vm_readable(manager, 0x48) && !MEM32(manager + 0x34) &&
+        (s2_touch_context() & ~S2_TOUCH_FOCUSED_TEXT) == (cheat_context & ~S2_TOUCH_FOCUSED_TEXT) &&
+        cheat_world(cheat_context) &&
+        s2_touch_layout_epoch() == cheat_epoch && width == cheat_width && height == cheat_height;
+#else
     return manager && (!cheat_manager || manager == cheat_manager) && manager == s2_touch_owner_manager() &&
         void_vm_readable(manager, 0x48) && !MEM32(manager + 0x34) &&
         s2_touch_context() == cheat_context && cheat_world(cheat_context) &&
         s2_touch_layout_epoch() == cheat_epoch && width == cheat_width && height == cheat_height;
+#endif
 }
 
 static uint32_t cheat_method(uint32_t object, unsigned slot)
@@ -415,5 +434,24 @@ JNIEXPORT jobjectArray JNICALL Java_org_sims2_port_GameActivity_nativeCheatsRows
     }
     pthread_mutex_unlock(&cheat_lock);
     return result;
+}
+#endif
+
+#ifdef __APPLE__
+uint64_t s2_ios_cheats_execute(const char *command)
+{
+    return cheat_request(command);
+}
+uint64_t s2_ios_cheats_status(unsigned serial)
+{
+    return cheat_status(serial);
+}
+void s2_ios_cheats_cancel(void)
+{
+    cheat_cancel();
+}
+int s2_ios_cheats_testing_enabled(void)
+{
+    return atomic_load(&testing_cheats) != 0;
 }
 #endif
